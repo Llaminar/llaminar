@@ -7,6 +7,7 @@
  * exercise immutable recording identity, not claimed arithmetic/replay evidence.
  */
 #include "../../../utils/Qwen4ExpHCQueryFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include <gtest/gtest.h>
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -24,8 +25,10 @@ TEST(Qwen4ExpHCQueryRows, ActualCPUBranchReadOnlyAndHeadRetainOriginalAuthority)
         for(const bool counted:{false,true})
         {
             auto config=source.config;
-            config.qfn_hc_up_activation=corrected?QuantizedActivationOperandPrecision::TwoTermQ8:
-                QuantizedActivationOperandPrecision::SingleQ8;
+            qwen4exp::updateGraphExtension(config,[&](auto &ext) {
+                ext.hc_up_activation=corrected?QuantizedActivationOperandPrecision::TwoTermQ8:
+                    QuantizedActivationOperandPrecision::SingleQ8;
+            });
             auto builder=source.builder(config);
             ForwardInput input;
             input.device=DeviceId::cpu(); input.seq_len=rows; input.real_seq_len=rows;
@@ -35,7 +38,7 @@ TEST(Qwen4ExpHCQueryRows, ActualCPUBranchReadOnlyAndHeadRetainOriginalAuthority)
             const auto &up=hcQueryStage(graph,prefix+"read_up");
             const auto &params=up.getParams();
             EXPECT_EQ(params.m,rows);EXPECT_EQ(params.n,10240);EXPECT_EQ(params.k,320);
-            EXPECT_EQ(params.quantized_operand_precision,config.qfn_hc_up_activation);
+            EXPECT_EQ(params.quantized_operand_precision,qwen4exp::graphExtensionOrDefault(config).hc_up_activation);
             EXPECT_EQ(params.B,source.upBinding(site).tensor);
             ASSERT_TRUE(params.prepared_ref);
             EXPECT_EQ(params.prepared_ref->binding_id,source.upBinding(site).prepared->binding_id);
@@ -102,7 +105,10 @@ TEST(Qwen4ExpHCQueryRows, CPUAuthorityRejectsPaddedQueriesAndKeepsSingleQ8Unchan
             EXPECT_THROW(builder->append(graph,input,activation,site),std::exception);
             EXPECT_EQ(graph.size(),0u);
         }
-        auto single=source.config;single.qfn_hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
+        auto single=source.config;
+        qwen4exp::updateGraphExtension(single,[](auto &ext) {
+            ext.hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
+        });
         auto unchanged=source.builder(single);
         std::vector<int> short_rows{9};
         ForwardInput input;input.device=DeviceId::cpu();input.seq_len=512;input.real_seq_len=512;

@@ -18,6 +18,7 @@
 #include "execution/local_execution/graph/IRetainedGraphParticipants.h"
 #include "DeviceGraphOrchestratorInternal.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "PipelineForwardGraphEdges.h"
 #include "backends/BackendManager.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
@@ -74,8 +75,10 @@ void submitRetainedStoragePublication(const std::shared_ptr<IRetainedGraphStorag
 }
 std::size_t DeviceGraphOrchestrator::sparseQueryProgramCount() const
 {
-    if (!graph_builder_ || !graph_builder_->config().flash_next) return 1u;
-    const auto &model = *graph_builder_->config().flash_next;
+    if (!graph_builder_) return 1u;
+    const auto &qfn_cfg = qwen4exp::config(graph_builder_->config());
+    if (!qfn_cfg) return 1u;
+    const auto &model = *qfn_cfg;
     const auto &mixers = model.mixers();
     if (model.mainLayers() > mixers.size())
         throw std::logic_error("Sparse-query program inventory lost validated main-layer geometry");
@@ -147,7 +150,7 @@ bool DeviceGraphOrchestrator::sharedPooledQueryOnlyReader() const
     if (!declaration.coordinator)
         throw std::logic_error("Shared reader terminal lost its authored source coordinator");
     if (declaration.coordinator->device() == state_.device_id) return false;
-    const auto& cohort = graph.ngram_replicated_ple_cohort;
+    const auto& cohort = qwen4exp::graphExtensionOrDefault(graph).replicated_ple_cohort;
     if (!cohort || !injected_model_ctx_ || cohort->modelOwner() != injected_model_ctx_.get() ||
         cohort->placement() != *placement || &cohort->context() != graph.tp_ctx)
         throw std::logic_error("Shared reader terminal lost its original Rank/model/native collective");

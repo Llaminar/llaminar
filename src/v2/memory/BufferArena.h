@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -55,6 +57,11 @@ namespace llaminar2
         /// Existing admitted model authority; required for owned CPU roots.
         std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority;
 
+        /// Number of model-private BufferId slots beyond kCoreBufferCount (0 for core-only arenas).
+        uint32_t model_private_buffer_count = 0;
+
+        /// Optional model-private diagnostic names indexed by modelBufferOrdinal(id).
+        std::vector<const char *> model_buffer_names;
     };
 
     /**
@@ -84,8 +91,12 @@ namespace llaminar2
     class BufferArena
     {
     public:
-        BufferArena() = default;
-        explicit BufferArena(const ArenaConfig &config) : config_(config) {}
+        BufferArena() : buffers_(kCoreBufferCount) {}
+        explicit BufferArena(const ArenaConfig &config)
+            : buffers_(kCoreBufferCount + validatedModelPrivateCount(config)),
+              config_(config)
+        {
+        }
         ~BufferArena() = default;
 
         // Non-copyable, movable
@@ -98,8 +109,29 @@ namespace llaminar2
          * @brief Set or update arena configuration.
          *
          * Must be called before allocate() if not passed via constructor.
+         * Rejects model-private slot counts exceeding kMaxModelPrivateBuffers.
          */
-        void setConfig(const ArenaConfig &config) { config_ = config; }
+        void setConfig(const ArenaConfig &config)
+        {
+            const size_t private_count = validatedModelPrivateCount(config);
+            config_ = config;
+            const size_t required = kCoreBufferCount + private_count;
+            if (!allocated_ && buffers_.size() < required)
+                buffers_.resize(required);
+        }
+
+        /**
+         * @brief Diagnostic name for a core or model-private BufferId in this arena.
+         */
+        [[nodiscard]] const char *bufferName(BufferId id) const noexcept
+        {
+            return ::llaminar2::bufferIdName(id, config_.model_buffer_names);
+        }
+
+        /**
+         * @brief Number of allocated metadata slots in this arena (kCoreBufferCount + model-private slots).
+         */
+        [[nodiscard]] size_t slotCapacity() const noexcept { return buffers_.size(); }
 
         /**
          * @brief Get allocation statistics.
@@ -184,9 +216,12 @@ namespace llaminar2
          * Retained shared external roots reject this operation, including same-pointer binds.
          * Unlike raw registerExternalBuffer(), this may be called at runtime for
          * dynamic-shape activations such as all-position verifier logits. The
-         * buffer slot must not be arena-owned. Rebinding resets coherence to
-         * UNINITIALIZED so the next stage write establishes authority through
-         * the normal prepareForWrite/markWritten path.
+         * buffer slot must not be arena-owned. When binding a model-private
+         * BufferId after allocate(), its slot must already have been pre-sized
+         * via ArenaConfig::model_private_buffer_count (or model_buffer_names)
+         * before allocate() because arena slot storage is fixed once allocated.
+         * Rebinding resets coherence to UNINITIALIZED so the next stage write
+         * establishes authority through the normal prepareForWrite/markWritten path.
          *
          * @param id      Unique buffer identifier
          * @param tensor  Externally-owned tensor (lifetime must outlive use)
@@ -462,11 +497,11 @@ namespace llaminar2
         template <typename Fn>
         void forEachRegistered(Fn &&fn) const
         {
-            for (size_t i = 0; i < kBufferCount; ++i)
+            for (size_t i = 0; i < buffers_.size(); ++i)
             {
                 if (buffers_[i].registered)
                 {
-                    fn(static_cast<BufferId>(i));
+                    fn(slotIndexToBufferId(i));
                 }
             }
         }
@@ -506,10 +541,24 @@ namespace llaminar2
             TensorBase *tensorBase() const;
         };
 
-        static constexpr size_t kBufferCount = static_cast<size_t>(BufferId::_COUNT);
-
-        std::array<ManagedBuffer, kBufferCount> buffers_{};
+        std::vector<ManagedBuffer> buffers_;
         bool allocated_ = false;
+
+        /// Validate that configured model-private buffer slots do not exceed kMaxModelPrivateBuffers.
+        static size_t validatedModelPrivateCount(const ArenaConfig &config)
+        {
+            const size_t count = std::max<size_t>(
+                config.model_private_buffer_count,
+                config.model_buffer_names.size());
+            if (count > kMaxModelPrivateBuffers)
+                throw std::invalid_argument(
+                    "BufferArena: model-private buffer count " + std::to_string(count) +
+                    " exceeds kMaxModelPrivateBuffers (" + std::to_string(kMaxModelPrivateBuffers) + ")");
+            return count;
+        }
+
+        /// Ensure buffers_ has a slot for @p id during pre-allocation registration; returns SIZE_MAX if invalid.
+        size_t ensureSlotForRegistration(BufferId id);
 
         // Aliasing groups: each group is a set of BufferIds that share storage
         int next_alias_group_ = 0;

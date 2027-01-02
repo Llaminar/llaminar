@@ -120,9 +120,16 @@ bool CUDAServingPLEStage::execute(IDeviceContext *)
 
 ComputeStageType CUDAServingPLEStage::type() const
 {
-    if (std::holds_alternative<Hash>(params_.operation)) return ComputeStageType::QWEN4EXP_NGRAM_HASH;
-    if (std::holds_alternative<Conv>(params_.operation)) return ComputeStageType::QWEN4EXP_PLE_CONV;
-    return ComputeStageType::QWEN4EXP_COMMIT_CONV_HISTORY;
+    if (std::holds_alternative<Hash>(params_.operation)) return ComputeStageType::MODEL_COMPUTE;
+    if (std::holds_alternative<Conv>(params_.operation)) return ComputeStageType::MODEL_COMPUTE;
+    return ComputeStageType::MODEL_STATE_UPDATE;
+}
+
+const char *CUDAServingPLEStage::stageTypeName() const
+{
+    if (std::holds_alternative<Hash>(params_.operation)) return "QWEN4EXP_NGRAM_HASH";
+    if (std::holds_alternative<Conv>(params_.operation)) return "QWEN4EXP_PLE_CONV";
+    return "QWEN4EXP_COMMIT_CONV_HISTORY";
 }
 
 std::string CUDAServingPLEStage::name() const

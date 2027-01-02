@@ -1869,6 +1869,24 @@ namespace llaminar2
         }
 
         /**
+         * @brief Number of model-private BufferIds declared by this architecture.
+         *
+         * BufferArena sizes its metadata vector once at creation to
+         * kCoreBufferCount + modelPrivateBufferCount() for O(1) direct indexing.
+         */
+        [[nodiscard]] virtual uint32_t modelPrivateBufferCount() const noexcept { return 0; }
+
+        /**
+         * @brief Diagnostic name table indexed by modelBufferOrdinal(id) for this model's private BufferIds.
+         */
+        [[nodiscard]] virtual std::span<const char *const> modelPrivateBufferNames() const noexcept { return {}; }
+
+        /**
+         * @brief Extension BufferIds owned by the arena that must be zeroed on request state reset.
+         */
+        [[nodiscard]] virtual std::vector<BufferId> resetZeroExtensionBufferIds() const { return {}; }
+
+        /**
          * @brief Validate that the admitted arena contains every core activation root required by this graph.
          *
          * Fragmented per-op graphs require the standard Q/K/V/attn_proj/gate/up/ffn_output

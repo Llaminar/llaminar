@@ -13,6 +13,7 @@
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelLoader.h"
 #include "planning/ModelMemoryProfile.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "models/nemochonk/NemoChonkConfig.h"
 #include "models/nemochonk/NemoChonkSidecarManifest.h"
@@ -593,9 +594,10 @@ namespace llaminar2
     {
         if (profile.architecture == "qwen4exp")
         {
-            if (!profile.flash_next_predictor || !profile.flash_next || profile.mtp_layer_count != 1)
+            const auto &predictor = qwen4exp::predictorMetadata(profile);
+            if (!predictor || !qwen4exp::memoryGeometry(profile) || profile.mtp_layer_count != 1)
                 return unavailable("Qwen4Exp planning metadata has no authenticated learned predictor policy");
-            return qwen4ExpManifest(*profile.flash_next_predictor, profile.mainLayerCount(),
+            return qwen4ExpManifest(*predictor, profile.mainLayerCount(),
                 [&](const std::string &name) {
                     return std::any_of(profile.tensors.begin(), profile.tensors.end(),
                         [&](const auto &tensor) { return tensor.name == name; });

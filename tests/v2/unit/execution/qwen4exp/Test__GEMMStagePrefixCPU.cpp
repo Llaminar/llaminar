@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 /** @brief Exact native countM1 is live execution state even though capacity is one. */
 TEST(GEMMStagePrefixCPU, RealPreparedFloatingFamiliesPreserveZeroOneZeroAndPoisonBytes)
@@ -153,7 +154,7 @@ TEST(GEMMStagePrefixCPU, QueryDemandKeepsOriginalRowsAndAllFloatingSourceArithme
             FP32Tensor input({std::size_t(m),k}),output({std::size_t(m),n});
             INT32Tensor replay({std::size_t(requests),3});
             ProjectionRowWorkDeclaration work{capacity,8192,2051,{}};
-            for(int request=0;request<requests;++request)work.sources.push_back({&replay,BufferId::QFN_QSA_REPLAY,
+            for(int request=0;request<requests;++request)work.sources.push_back({&replay,qwen4exp::QFN_QSA_REPLAY,
                 std::size_t(request)*3*sizeof(int),std::size_t(request*3+1)*sizeof(int)});
             GEMMStage stage({.device_id=DeviceId::cpu(),.A=&input,.B=weight,.C=&output,.m=m,.n=n,.k=k,
                 .force_decode_equivalent_verifier_prefill=m>1,

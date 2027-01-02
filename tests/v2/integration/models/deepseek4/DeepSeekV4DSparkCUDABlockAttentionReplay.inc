@@ -113,8 +113,8 @@ void replayCUDADraftBlockAttention(BufferArena &arena,
         const auto positions = observed.at("block_positions").at("values").get<std::vector<std::int32_t>>();
         ASSERT_EQ(positions.size(), static_cast<std::size_t>(m.blockSize()));
         for (int r = 0; r < m.blockSize(); ++r) ASSERT_EQ(positions[r], frontier + r);
-        ASSERT_TRUE(upload(B::DSPARK_RING, ring));
-        ASSERT_TRUE(upload(B::DSPARK_POSITIONS, positions));
+        ASSERT_TRUE(upload(deepseek4::DSPARK_RING, ring));
+        ASSERT_TRUE(upload(deepseek4::DSPARK_POSITIONS, positions));
         for (std::size_t l = 0; l < m.stages(); ++l)
         {
             SCOPED_TRACE(l);
@@ -123,17 +123,17 @@ void replayCUDADraftBlockAttention(BufferArena &arena,
             const auto kv = observed.at(prefix + "_block_kv").at("values").get<std::vector<float>>();
             ASSERT_EQ(q.size(), output.size());
             ASSERT_EQ(kv.size(), static_cast<std::size_t>(m.blockSize()) * m.kvFormat().headDim);
-            ASSERT_TRUE(upload(B::DSPARK_QUERY, q) && upload(B::DSPARK_KV, kv));
+            ASSERT_TRUE(upload(deepseek4::DSPARK_QUERY, q) && upload(deepseek4::DSPARK_KV, kv));
             ASSERT_TRUE(native[l]->launch());
-            ASSERT_TRUE(read(B::DSPARK_ATTN, output));
+            ASSERT_TRUE(read(deepseek4::DSPARK_ATTN, output));
             const auto *sinks = draft->stage(l, DrafterStageWeight::AttentionSinks).tensor;
             ASSERT_TRUE(sinks);
             runCUDADeepSeekV4DSparkBlockAttention({.blockRows = m.blockSize(), .heads = m.block().heads, .format = m.kvFormat(),
-                .window = m.window(), .scale = scale, .rope = m.rope(), .positions = static_cast<const std::int32_t *>(gpu(B::DSPARK_POSITIONS)),
-                .query = static_cast<const float *>(gpu(B::DSPARK_QUERY)), .blockKV = static_cast<const float *>(gpu(B::DSPARK_KV)),
-                .ring = static_cast<const std::uint8_t *>(gpu(B::DSPARK_RING)) + layout.stageBytes() * l,
-                .sinks = static_cast<const float *>(sinks->gpu_data_ptr()), .output = static_cast<float *>(gpu(B::DSPARK_ATTN))}, stream);
-            ASSERT_TRUE(read(B::DSPARK_ATTN, control));
+                .window = m.window(), .scale = scale, .rope = m.rope(), .positions = static_cast<const std::int32_t *>(gpu(deepseek4::DSPARK_POSITIONS)),
+                .query = static_cast<const float *>(gpu(deepseek4::DSPARK_QUERY)), .blockKV = static_cast<const float *>(gpu(deepseek4::DSPARK_KV)),
+                .ring = static_cast<const std::uint8_t *>(gpu(deepseek4::DSPARK_RING)) + layout.stageBytes() * l,
+                .sinks = static_cast<const float *>(sinks->gpu_data_ptr()), .output = static_cast<float *>(gpu(deepseek4::DSPARK_ATTN))}, stream);
+            ASSERT_TRUE(read(deepseek4::DSPARK_ATTN, control));
             ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
             EXPECT_EQ(std::memcmp(output.data(), control.data(), output.size() * sizeof(float)), 0);
             auto &same = seen[l][scenario];
@@ -152,7 +152,7 @@ void replayCUDADraftBlockAttention(BufferArena &arena,
                 EXPECT_LE(worst, 1.f) << "independent partial-window trace";
             }
         }
-        ASSERT_TRUE(read(B::DSPARK_RING, seenRing));
+        ASSERT_TRUE(read(deepseek4::DSPARK_RING, seenRing));
         ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
         EXPECT_TRUE(seenRing == ring) << "packed context is a read-only input";
     }

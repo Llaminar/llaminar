@@ -11,7 +11,10 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
+#include "models/nemochonk/NemoChonkGraphExtension.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include <fstream>
 #include <chrono>
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
@@ -2453,7 +2456,7 @@ namespace llaminar2
             if (frozen_weight_set_)
             {
                 auto weight_bindings = makeModelWeightBindings(
-                    *frozen_weight_set_, state_.device_id);
+                    *frozen_weight_set_, state_.device_id, graph_builder_->architectureName());
                 graph_builder_->setWeightBindings(weight_bindings);
                 graph_builder_->setWeights(toLegacyModelWeights(weight_bindings));
             }
@@ -2492,7 +2495,7 @@ namespace llaminar2
         frozen_weight_set_ = std::move(weight_set);
 
         auto weight_bindings = makeModelWeightBindings(
-            *frozen_weight_set_, state_.device_id);
+            *frozen_weight_set_, state_.device_id, graph_builder_->architectureName());
         graph_builder_->setWeightBindings(weight_bindings);
         graph_builder_->setWeights(toLegacyModelWeights(weight_bindings));
 
@@ -2542,7 +2545,8 @@ namespace llaminar2
         {
             return &*cached_mtp_weight_bindings_;
         }
-        cached_mtp_weight_bindings_ = makeModelWeightBindings(*weight_set, state_.device_id);
+        cached_mtp_weight_bindings_ = makeModelWeightBindings(
+            *weight_set, state_.device_id, graph_builder_ ? std::string_view(graph_builder_->architectureName()) : std::string_view{});
         cached_mtp_weight_bindings_source_ = weight_set;
         cached_mtp_weight_bindings_device_ = state_.device_id;
         return &*cached_mtp_weight_bindings_;
@@ -2568,7 +2572,7 @@ namespace llaminar2
 
         weight_set->validateForGraph();
         auto weight_bindings = makeModelWeightBindings(
-            *weight_set, state_.device_id);
+            *weight_set, state_.device_id, graph_builder_->architectureName());
         const auto &graph_config = graph_builder_->config();
         const bool requires_full_replicated_dense =
             graph_config.dense_tp_enabled &&
@@ -2958,7 +2962,13 @@ namespace llaminar2
         mtp_verifier_position_ids_dev_ = nullptr;
         mtp_verifier_request_lengths_dev_ = nullptr;
 
-        // Create BufferArena with config
+        // Create BufferArena sized once for core + model-private BufferIds
+        if (graph_builder_)
+        {
+            arena_config.model_private_buffer_count = graph_builder_->modelPrivateBufferCount();
+            const auto names = graph_builder_->modelPrivateBufferNames();
+            arena_config.model_buffer_names.assign(names.begin(), names.end());
+        }
         arena_ = std::make_unique<BufferArena>(arena_config);
 
         // Admission and allocation resolve one physical root inventory. Alias
@@ -2979,10 +2989,10 @@ namespace llaminar2
             if (!arena_->registerBuffer(entry.id, entry.descriptor))
                 throw std::logic_error("Graph arena failed to register declared root: " + entry.descriptor.name);
             LOG_DEBUG("[DeviceGraphOrchestrator] Registered arena root: '" << entry.descriptor.name
-                << "' -> " << bufferIdName(entry.id) << " [" << arena_->getRows(entry.id)
+                << "' -> " << arena_->bufferName(entry.id) << " [" << arena_->getRows(entry.id)
                 << "x" << arena_->getCols(entry.id) << "]");
         }
-        if (const auto &rows = config.deepseek_v4_serving_rows)
+        if (const auto &rows = deepseek4::graphExtensionOrDefault(config).serving_rows)
             for (const auto &entry : rows->entries())
             {
                 auto descriptor = entry.descriptor;
@@ -3404,7 +3414,7 @@ namespace llaminar2
                 if (!arena_->registerBuffer(id, BufferDescriptor{
                         .name = bufferIdName(id), .shape = {1, DeviceArgmaxArenaGeometry::partial_capacity},
                         .tensor_type = type, .device = state_.device_id,
-                        .storage = config.deepseek_v4 ? Storage::DeviceOnly : Storage::Standard}))
+                        .storage = deepseek4::config(config) ? Storage::DeviceOnly : Storage::Standard}))
                     throw std::logic_error(std::string("Failed to register argmax arena root: ") + bufferIdName(id));
             }
             // A CUDA drafter pair declares some of these roots, sized for its widest verifier, in its own cold
@@ -4838,7 +4848,7 @@ namespace llaminar2
         const bool single_gpu_compact_argmax =
             collective == MTPTerminalLogitsCollective::None &&
             (cfg.tp_ctx == nullptr || cfg.tp_ctx->degree() == 1);
-        return (cfg.flash_next != nullptr || cfg.nemochonk != nullptr) &&
+        return (qwen4exp::config(cfg) != nullptr || nemochonk::config(cfg) != nullptr) &&
                (tp_compact_argmax || single_gpu_compact_argmax) &&
                !mtp_request_penalty_policy_.enabled() &&
                mtp_diagnostic_record_mode_ != sampling_math::MTPDiagnosticRecordMode::FirstTransaction &&
@@ -5858,5 +5868,13 @@ namespace llaminar2
             "decode",
             state_.device_id.toString());
         return true;
+    }
+
+    bool DeviceGraphOrchestrator::requiresDecodeTokenIds() const
+    {
+        if (!graph_builder_)
+            return false;
+        const auto &cfg = graph_builder_->config();
+        return deepseek4::config(cfg) != nullptr || cfg.ngram_table_placement != nullptr;
     }
 } // namespace llaminar2

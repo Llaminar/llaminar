@@ -46,6 +46,7 @@
 #include <span>
 #include <set>
 #include <stdexcept>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::test
 {
@@ -1187,8 +1188,8 @@ TEST(DeepSeekV4DrafterWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrit
     constexpr auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
     auto roots = makeDSparkCommittedContextWorkspace(quote.manifest(), device);
     const auto layout = quote.manifest().contextLayout();
-    const GraphArenaStorageEntry ringRoot{BufferId::DSPARK_RING,
-        {.name = bufferIdName(BufferId::DSPARK_RING), .role = BufferRole::INOUT,
+    const GraphArenaStorageEntry ringRoot{deepseek4::DSPARK_RING,
+        {.name = deepseek4::bufferIdName(deepseek4::DSPARK_RING), .role = BufferRole::INOUT,
          .shape = {1, layout.ringBytes() / sizeof(std::int32_t)}, .tensor_type = BufferTensorType::INT32, .device = device}};
     auto targetPlan = PhysicalMemoryPlanBuilder{}.add(resource, primary, 4096).add(resource, staging, 4096);
     for (const auto &root : roots)
@@ -1244,20 +1245,20 @@ TEST(DeepSeekV4DrafterWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrit
             std::memset(t.raw_mutable_data(), fill, t.size_bytes());
             arena.markWritten(id, device, nullptr);
         };
-        initialize(BufferId::DSPARK_CONTEXT_CAPTURE, 0);
+        initialize(deepseek4::DSPARK_CONTEXT_CAPTURE, 0);
         const auto captureWidth = quote.manifest().captureWidth();
-        auto *capture = static_cast<float *>(tensor(BufferId::DSPARK_CONTEXT_CAPTURE).raw_mutable_data());
+        auto *capture = static_cast<float *>(tensor(deepseek4::DSPARK_CONTEXT_CAPTURE).raw_mutable_data());
         std::fill_n(capture, captureWidth, 1.f);
         std::fill_n(capture + captureWidth, captureWidth, -1.f);
-        arena.markWritten(BufferId::DSPARK_CONTEXT_CAPTURE, device, nullptr);
-        initialize(BufferId::DSPARK_RING, 0xA5);
+        arena.markWritten(deepseek4::DSPARK_CONTEXT_CAPTURE, device, nullptr);
+        initialize(deepseek4::DSPARK_RING, 0xA5);
         const std::array<std::int32_t, 2> positions{layout.window() - 1, layout.window()};
         const DSparkContextAppendArena operands{
-            {tensor(BufferId::DSPARK_CONTEXT_CAPTURE), BufferId::DSPARK_CONTEXT_CAPTURE},
-            {tensor(BufferId::DSPARK_CONTEXT_PROJECTED), BufferId::DSPARK_CONTEXT_PROJECTED},
-            {tensor(BufferId::DSPARK_CONTEXT_LATENT), BufferId::DSPARK_CONTEXT_LATENT},
+            {tensor(deepseek4::DSPARK_CONTEXT_CAPTURE), deepseek4::DSPARK_CONTEXT_CAPTURE},
+            {tensor(deepseek4::DSPARK_CONTEXT_PROJECTED), deepseek4::DSPARK_CONTEXT_PROJECTED},
+            {tensor(deepseek4::DSPARK_CONTEXT_LATENT), deepseek4::DSPARK_CONTEXT_LATENT},
             NativeIntInput{device, positions.data(), positions.size()},
-            {tensor(BufferId::DSPARK_RING), BufferId::DSPARK_RING}};
+            {tensor(deepseek4::DSPARK_RING), deepseek4::DSPARK_RING}};
         WorkspaceAllocator workspace(memory);
         ComputeGraph graph;
         EXPECT_THROW((void)DSparkCPUCommittedContextGraph::append(graph, std::nullopt, "invalid", sidecar, 0, operands),
@@ -1292,7 +1293,7 @@ TEST(DeepSeekV4DrafterWeightPlan, CommittedCPUContextRetainsPreparedOwnerAndWrit
             for (std::size_t stage = 0; stage < quote.manifest().stages(); ++stage)
                 std::ranges::copy(record, expected.begin() + layout.offset(stage, positions[row]));
         }
-        EXPECT_EQ(std::memcmp(tensor(BufferId::DSPARK_RING).raw_data(), expected.data(), expected.size()), 0);
+        EXPECT_EQ(std::memcmp(tensor(deepseek4::DSPARK_RING).raw_data(), expected.data(), expected.size()), 0);
     }
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, retained), quote.retainedBytes());
     EXPECT_EQ(memory->remainingAdmittedNewAllocationBytes(device, primary), targetRemaining);
@@ -1320,8 +1321,8 @@ TEST(DeepSeekV4DrafterWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealiz
     auto inventory = std::vector<GraphArenaStorageEntry>(attention.begin(), attention.end());
     inventory.insert(inventory.end(), ffn.begin(), ffn.end());
     inventory.insert(inventory.end(), head.begin(), head.end());
-    const GraphArenaStorageEntry ringRoot{B::DSPARK_RING,
-        {.name = bufferIdName(B::DSPARK_RING), .role = BufferRole::INOUT,
+    const GraphArenaStorageEntry ringRoot{deepseek4::DSPARK_RING,
+        {.name = deepseek4::bufferIdName(deepseek4::DSPARK_RING), .role = BufferRole::INOUT,
          .shape = {1, layout.ringBytes() / sizeof(std::int32_t)}, .tensor_type = BufferTensorType::INT32, .device = device}};
     const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
         .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
@@ -1423,19 +1424,19 @@ TEST(DeepSeekV4DrafterWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealiz
         std::ranges::fill(ring, 0xff);
         for (int slot = 0; slot < std::min(frontier, m.window()); ++slot)
             qat::packKVEntry(format, key.data(), ring.data() + slot * layout.entryBytes());
-        upload(B::DSPARK_RING, std::as_bytes(std::span(ring)));
+        upload(deepseek4::DSPARK_RING, std::as_bytes(std::span(ring)));
         ASSERT_TRUE(executor.execute(graph, context.get()));
-        EXPECT_EQ(std::memcmp(tensor(B::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
-        EXPECT_NE(std::memcmp(tensor(B::DSPARK_TRUNK).raw_data(), trunk.data(), trunk.size() * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(tensor(deepseek4::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
+        EXPECT_NE(std::memcmp(tensor(deepseek4::DSPARK_TRUNK).raw_data(), trunk.data(), trunk.size() * sizeof(float)), 0);
         // The separate recorded kernel replay owns numerical correctness. Here
         // compare the graph's pointer/position handoff at the producer seam.
         runCPUDeepSeekV4DSparkBlockAttention({.blockRows = rows, .heads = g.heads, .format = format, .window = m.window(),
             .scale = 1.f / std::sqrt(static_cast<float>(format.headDim)), .rope = m.rope(), .positions = positions.data(),
-            .query = readF(B::DSPARK_QUERY), .blockKV = readF(B::DSPARK_KV), .ring = ring.data(),
+            .query = readF(deepseek4::DSPARK_QUERY), .blockKV = readF(deepseek4::DSPARK_KV), .ring = ring.data(),
             .sinks = sinks.data(), .output = expected.data()}, decoded);
-        EXPECT_EQ(std::memcmp(tensor(B::DSPARK_ATTN).raw_data(), expected.data(), expected.size() * sizeof(float)), 0);
-        const auto *ids = readF(B::DSPARK_ROUTE_IDS), *weights = readF(B::DSPARK_ROUTE_WEIGHTS);
-        const auto *routed = readF(B::DSPARK_ROUTED), *shared = readF(B::DSPARK_SHARED), *merged = readF(B::DSPARK_COMBINED);
+        EXPECT_EQ(std::memcmp(tensor(deepseek4::DSPARK_ATTN).raw_data(), expected.data(), expected.size() * sizeof(float)), 0);
+        const auto *ids = readF(deepseek4::DSPARK_ROUTE_IDS), *weights = readF(deepseek4::DSPARK_ROUTE_WEIGHTS);
+        const auto *routed = readF(deepseek4::DSPARK_ROUTED), *shared = readF(deepseek4::DSPARK_SHARED), *merged = readF(deepseek4::DSPARK_COMBINED);
         ASSERT_EQ(g.selectedExperts, 2);
         for (int row = 0; row < rows; ++row)
         {
@@ -1449,14 +1450,14 @@ TEST(DeepSeekV4DrafterWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealiz
         EXPECT_GT(shared[0], 0.f);
         for (int i = 0; i < rows * m.hidden(); ++i) EXPECT_EQ(merged[i], routed[i] + shared[i]);
         const auto readI = [&](B id) { return static_cast<const std::int32_t *>(tensor(id).raw_data()); };
-        const auto *input = readI(B::DSPARK_BLOCK_IDS), *support = readI(B::DSPARK_SUPPORT), *proposal = readI(B::DSPARK_PROPOSALS);
-        const auto *probabilities = readF(B::DSPARK_PROBABILITY), *confidence = readF(B::DSPARK_CONFIDENCE);
+        const auto *input = readI(deepseek4::DSPARK_BLOCK_IDS), *support = readI(deepseek4::DSPARK_SUPPORT), *proposal = readI(deepseek4::DSPARK_PROPOSALS);
+        const auto *probabilities = readF(deepseek4::DSPARK_PROBABILITY), *confidence = readF(deepseek4::DSPARK_CONFIDENCE);
         const double firstMass = 1.0 / (1.0 + std::exp(-0.25));
         int previous = first;
         for (int row = 0; row < rows; ++row)
         {
             EXPECT_EQ(input[row], row == 0 ? first : m.noiseToken());
-            EXPECT_EQ(readI(B::DSPARK_POSITIONS)[row], positions[row]);
+            EXPECT_EQ(readI(deepseek4::DSPARK_POSITIONS)[row], positions[row]);
             const int a = (previous + 1) % m.markovRank(), b = (previous + 2) % m.markovRank();
             EXPECT_EQ(support[2 * row], a);
             EXPECT_EQ(support[2 * row + 1], b);
@@ -1472,10 +1473,10 @@ TEST(DeepSeekV4DrafterWeightPlan, PreparedCPUProposalUsesOriginalTargetAndRealiz
         // must not write the inactive second slot or read a stochastic seed.
         const std::vector<std::int32_t> guardIds(2 * rows, -431);
         const std::vector<float> guardMass(2 * rows, -431.f);
-        upload(B::DSPARK_SUPPORT, std::as_bytes(std::span(guardIds)));
-        upload(B::DSPARK_PROBABILITY, std::as_bytes(std::span(guardMass)));
+        upload(deepseek4::DSPARK_SUPPORT, std::as_bytes(std::span(guardIds)));
+        upload(deepseek4::DSPARK_PROBABILITY, std::as_bytes(std::span(guardMass)));
         ASSERT_TRUE(executor.execute(greedy, context.get()));
-        EXPECT_EQ(std::memcmp(tensor(B::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
+        EXPECT_EQ(std::memcmp(tensor(deepseek4::DSPARK_RING).raw_data(), ring.data(), ring.size()), 0);
         previous = first;
         for (int row = 0; row < rows; ++row)
         {
@@ -1604,7 +1605,7 @@ TEST(DeepSeekV4DrafterWeightPlan, CPUCanonicalStorageBindsItsExactPMAAndRetiresT
         std::set<BufferId> unique;
         for (const auto &entry : storage.entries())
         {
-            EXPECT_TRUE(unique.insert(entry.id).second) << bufferIdName(entry.id);
+            EXPECT_TRUE(unique.insert(entry.id).second) << deepseek4::bufferIdName(entry.id);
             arenaBytes += CPUTensorStorageDeclaration::fromDescriptor(entry.descriptor, owner).physicalBytes();
         }
         ASSERT_GT(bytes, arenaBytes);
@@ -1656,11 +1657,11 @@ TEST(DeepSeekV4DrafterWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuf
     const auto device = DeviceId::cpu();
     const int rows = m.window() + 3, hc = 4, hidden = m.hidden();
     const auto root = [&](B id, int n, int width) -> GraphArenaStorageEntry {
-        return {id, {.name = bufferIdName(id), .role = BufferRole::INOUT,
+        return {id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::INOUT,
             .shape = {static_cast<std::size_t>(n), static_cast<std::size_t>(width)},
             .tensor_type = BufferTensorType::FP32, .device = device}};
     };
-    const std::array entries{root(B::HIDDEN_STATE, rows, hc * hidden), root(B::DSPARK_CONTEXT_CAPTURE, m.window(), m.captureWidth())};
+    const std::array entries{root(B::HIDDEN_STATE, rows, hc * hidden), root(deepseek4::DSPARK_CONTEXT_CAPTURE, m.window(), m.captureWidth())};
     const PhysicalMemoryResource resource{.world_rank = 0, .device = device,
         .total_bytes = 16u << 20, .admission_available_bytes = 16u << 20};
     PhysicalMemoryPlanBuilder plan;
@@ -1675,7 +1676,7 @@ TEST(DeepSeekV4DrafterWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuf
     for (const auto &entry : entries) ASSERT_TRUE(arena.registerBuffer(entry.id, entry.descriptor));
     ASSERT_TRUE(arena.allocate());
     const auto view = [&](B id) { return FloatBinding(dynamic_cast<TensorBase &>(*arena.getTensor(id)), id); };
-    const auto trunk = view(B::HIDDEN_STATE), tape = view(B::DSPARK_CONTEXT_CAPTURE);
+    const auto trunk = view(B::HIDDEN_STATE), tape = view(deepseek4::DSPARK_CONTEXT_CAPTURE);
     auto *trunkData = static_cast<float *>(trunk.tensor->raw_mutable_data());
     auto *tapeData = static_cast<float *>(tape.tensor->raw_mutable_data());
     const auto layers = m.targetLayers();
@@ -1711,7 +1712,7 @@ TEST(DeepSeekV4DrafterWeightPlan, CPUHCTapePublishesOnlySelectedLayersAndLiveSuf
         live = total;
         constexpr float untouched = -345.f;
         std::fill_n(tapeData, tape.tensor->numel(), untouched);
-        arena.markWritten(B::DSPARK_CONTEXT_CAPTURE, device, nullptr);
+        arena.markWritten(deepseek4::DSPARK_CONTEXT_CAPTURE, device, nullptr);
         ASSERT_TRUE(executor.execute(graph, context.get()));
         EXPECT_EQ(signature, graph.getNode(node)->stage->graphCaptureVariantSignature());
         const int retained = std::min(total, m.window());

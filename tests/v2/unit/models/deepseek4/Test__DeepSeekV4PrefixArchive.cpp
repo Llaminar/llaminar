@@ -37,6 +37,7 @@
 #include <memory>
 #include <random>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2
 {
@@ -212,18 +213,18 @@ std::unique_ptr<DeepSeekV4AuxiliaryState> owner(IKVCache &cache, const Inputs &i
     {
         Owner::Layer layer;
         layer.layer = static_cast<int>(l);
-        layer.ring = {b.ring[l].get(), BufferId::DSV4_RAW_RING, 0};
+        layer.ring = {b.ring[l].get(), deepseek4::DSV4_RAW_RING, 0};
         if (kRatios[l])
         {
-            layer.compKV = {b.compKV[l].get(), BufferId::DSV4_COMP_RING_KV, 0};
-            layer.compScore = {b.compScore[l].get(), BufferId::DSV4_COMP_RING_SCORE, 0};
-            layer.compPool = {b.compPool[l].get(), BufferId::DSV4_COMP_POOL, 0};
+            layer.compKV = {b.compKV[l].get(), deepseek4::DSV4_COMP_RING_KV, 0};
+            layer.compScore = {b.compScore[l].get(), deepseek4::DSV4_COMP_RING_SCORE, 0};
+            layer.compPool = {b.compPool[l].get(), deepseek4::DSV4_COMP_POOL, 0};
         }
         if (kRatios[l] == 4)
         {
-            layer.idxKV = {b.idxKV[l].get(), BufferId::DSV4_IDX_RING_KV, 0};
-            layer.idxScore = {b.idxScore[l].get(), BufferId::DSV4_IDX_RING_SCORE, 0};
-            layer.idxPool = {b.idxPool[l].get(), BufferId::DSV4_IDX_POOL, 0};
+            layer.idxKV = {b.idxKV[l].get(), deepseek4::DSV4_IDX_RING_KV, 0};
+            layer.idxScore = {b.idxScore[l].get(), deepseek4::DSV4_IDX_RING_SCORE, 0};
+            layer.idxPool = {b.idxPool[l].get(), deepseek4::DSV4_IDX_POOL, 0};
         }
         params.layers.push_back(layer);
     }

@@ -8,6 +8,7 @@
  */
 #include "PooledImmutableLocalHotPhaseStage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2 {
 namespace {
 using Action=qwen4exp::PooledImmutableLocalHotAction;
@@ -37,10 +38,10 @@ void PooledImmutableLocalHotBeginStage::requireDeclarations()const
         throw std::logic_error("Compact Begin changed original source/backend");
     source_->captureIdentity();const auto roots=source_->coordinator()->roots();
     for(const auto& [id,root]:std::array<std::pair<BufferId,std::shared_ptr<TensorBase>>,4>{
-        std::pair{BufferId::QFN_POOLED_COORDINATOR_POLICY,roots.cache},
-        std::pair{BufferId::QFN_POOLED_COORDINATOR_FRAME,roots.frame},
-        std::pair{BufferId::QFN_POOLED_COORDINATOR_NATIVE,roots.native},
-        std::pair{BufferId::QFN_POOLED_SOURCE_NATIVE,source_->roots().native}})
+        std::pair{qwen4exp::QFN_POOLED_COORDINATOR_POLICY,roots.cache},
+        std::pair{qwen4exp::QFN_POOLED_COORDINATOR_FRAME,roots.frame},
+        std::pair{qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,roots.native},
+        std::pair{qwen4exp::QFN_POOLED_SOURCE_NATIVE,source_->roots().native}})
         if(root && arena_->getTensor(id)!=root.get())throw std::logic_error("Compact Begin changed a canonical original source/coordinator role");
 }
 bool PooledImmutableLocalHotBeginStage::prepareGraphLaunch(IDeviceContext* context,void* stream)
@@ -72,9 +73,9 @@ bool PooledImmutableLocalHotBeginStage::supportsBackend(ComputeBackendType backe
 StageBufferContract PooledImmutableLocalHotBeginStage::bufferContract()const
 {
     requireDeclarations();auto result=StageBufferContract::build();const auto roots=source_->coordinator()->roots();
-    if(roots.cache)result.addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_POLICY,"INT8");
-    result.addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_FRAME,"INT8");result.addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
-    result.addInput(BufferId::QFN_POOLED_SOURCE_NATIVE,"INT8");return result;
+    if(roots.cache)result.addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_POLICY,"INT8");
+    result.addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_FRAME,"INT8");result.addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
+    result.addInput(qwen4exp::QFN_POOLED_SOURCE_NATIVE,"INT8");return result;
 }
 StageDumpInfo PooledImmutableLocalHotBeginStage::buildDumpInfoImpl()const
 {StageDumpInfo result;result.addScalarInt("compact_pool_begin",1);return result;}

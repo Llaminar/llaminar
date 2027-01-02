@@ -17,7 +17,9 @@
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/nemochonk/NemoChonkBufferLayout.h"
 #include "models/nemochonk/NemoChonkConfig.h"
 #include "models/nemochonk/NemoChonkGraph.h"
@@ -51,6 +53,8 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
+#include "models/nemochonk/NemoChonkBufferId.h"
 
 namespace llaminar2::test
 {
@@ -297,8 +301,8 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4SchemaShardingAndArenaLayoutPinned)
     EXPECT_EQ(resolver_cfg.custom_formulas.at("dsv4_oa_width"), 32u);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("moe_top_k"), 2u);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("moe_activation_rows"), 8u);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_hc_mixes"), BufferId::DSV4_HC_MIXES);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_q"), BufferId::DSV4_Q);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_hc_mixes"), deepseek4::DSV4_HC_MIXES);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_q"), deepseek4::DSV4_Q);
 
     const auto bytes = resolvedBufferBytes(schema, resolver_cfg);
     EXPECT_EQ(bytes.at("hidden"), 8u * 256u * sizeof(float));
@@ -370,9 +374,9 @@ TEST(ModelGraphDecouplingBaseline, NemoChonkSchemaShardingAndLiveBuffersPinned)
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_gdp_layers"), 2u);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_mqa_cache_layers"), 2u); // 1 trunk MQA + 1 MTP
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_max_seq_len"), 512u);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_streams"), BufferId::NEMOCHONK_STREAMS);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_megakernel_scratch"), BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_mqa_k_cache"), BufferId::NEMOCHONK_MQA_K_CACHE);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_streams"), nemochonk::NEMOCHONK_STREAMS);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_megakernel_scratch"), nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_mqa_k_cache"), nemochonk::NEMOCHONK_MQA_K_CACHE);
 
     const auto bytes = resolvedBufferBytes(schema, resolver_cfg);
     EXPECT_EQ(bytes.at("hidden"), 8u * 128u * sizeof(float));
@@ -490,14 +494,14 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4CaptureIdentityAuthenticatesScalars
                 .outputEps = output_eps,
                 .sinkhornIters = sinkhorn_iters,
                 .trunk = FloatBinding{trunk, BufferId::HIDDEN_STATE, trunk_byte_offset},
-                .mixes = FloatBinding{mixes, BufferId::DSV4_HC_MIXES},
+                .mixes = FloatBinding{mixes, deepseek4::DSV4_HC_MIXES},
                 .scale = ImmutableWeightBinding{scale_tensor},
                 .base = ImmutableWeightBinding{base},
                 .gain = ImmutableWeightBinding{gain},
                 .mixed = std::nullopt,
                 .output = FloatBinding{output, BufferId::NORMALIZED},
-                .post = FloatBinding{post, BufferId::DSV4_HC_POST},
-                .comb = FloatBinding{comb, BufferId::DSV4_HC_COMB},
+                .post = FloatBinding{post, deepseek4::DSV4_HC_POST},
+                .comb = FloatBinding{comb, deepseek4::DSV4_HC_COMB},
             },
         });
     };
@@ -536,7 +540,7 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4CaptureIdentityAuthenticatesScalars
                 .inverse = inverse,
                 .quant = quant,
                 .positions = IntInput{IntBinding{positions, BufferId::REQUEST_POSITION_IDS}},
-                .data = FloatBinding{head_data, BufferId::DSV4_Q},
+                .data = FloatBinding{head_data, deepseek4::DSV4_Q},
             },
         });
     };
@@ -713,6 +717,101 @@ TEST(ModelGraphDecouplingBaseline, BidirectionalModelDecouplingSourcePolicy)
                 << "Orchestrator must not dynamic_cast to Qwen35MoEGraph: " << entry.path().string();
         }
     }
+
+    // 5. Core BufferId and ComputeStageType headers must contain zero model-family identifiers (#167).
+    {
+        for (const fs::path &rel : {
+                 fs::path("memory/BufferId.h"),
+                 fs::path("execution/compute_stages/IComputeStage.h"),
+                 fs::path("execution/compute_stages/ComputeStageBase.cpp")})
+        {
+            const fs::path file = src_v2 / rel;
+            ASSERT_TRUE(fs::exists(file)) << file.string();
+            const std::string lower = toLower(readText(file));
+            for (const char *forbidden : {"qwen4exp", "qfn", "deepseek", "dsv4", "dspark", "nemochonk"})
+            {
+                EXPECT_EQ(lower.find(forbidden), std::string::npos)
+                    << file.string() << " must not contain model-family identifier '" << forbidden << "'";
+            }
+        }
+    }
+
+    // 6. Core GraphTypes and ModelMemoryProfile headers/sources must have zero concrete model includes (#167).
+    {
+        for (const fs::path &rel : {
+                 fs::path("models/GraphTypes.h"),
+                 fs::path("models/GraphTypes.cpp"),
+                 fs::path("planning/ModelMemoryProfile.h"),
+                 fs::path("planning/ModelMemoryProfile.cpp")})
+        {
+            const fs::path file = src_v2 / rel;
+            ASSERT_TRUE(fs::exists(file)) << file.string();
+            std::ifstream in(file);
+            std::string line;
+            int line_no = 0;
+            while (std::getline(in, line))
+            {
+                ++line_no;
+                const std::string lower = toLower(line);
+                if (lower.find("#include") == std::string::npos)
+                    continue;
+                for (const char *forbidden : {"qwen4exp/", "deepseek4/", "nemochonk/"})
+                {
+                    EXPECT_EQ(lower.find(forbidden), std::string::npos)
+                        << file.string() << ":" << line_no
+                        << " must not include concrete model header matching '" << forbidden << "'";
+                }
+                if (rel.filename().string().rfind("GraphTypes.", 0) == 0)
+                {
+                    EXPECT_EQ(lower.find("modelmemoryprofile.h"), std::string::npos)
+                        << file.string() << ":" << line_no
+                        << " must not reintroduce models/ <-> planning/ ModelMemoryProfile.h include cycle";
+                }
+            }
+        }
+    }
+}
+
+TEST(ModelWeightBindingLoaderRegistryTest, SharedRouterBiasDoesNotMisclassifyNemoChonkAsDeepSeekV4)
+{
+    registerBuiltinModels();
+    WeightBinding dummy_binding{};
+    auto lookup_router_bias_only = [&](const std::string &suffix) -> const WeightBinding *
+    {
+        return suffix == "exp_probs_b.bias" ? &dummy_binding : nullptr;
+    };
+
+    // Probing without architecture must not claim a shared NemoChonk MoE/MTP tensor as DeepSeek-V4.
+    EXPECT_EQ(ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_router_bias_only), nullptr);
+    // Explicit NemoChonk dispatch returns nullptr (NemoChonk uses core LayerWeightBindings).
+    EXPECT_EQ(ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_router_bias_only, "nemochonk"), nullptr);
+    // Explicit DeepSeek-V4 dispatch still binds router_bias when architecture is known.
+    const auto explicit_dsv4 =
+        ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_router_bias_only, "deepseek4");
+    ASSERT_NE(explicit_dsv4, nullptr);
+    const auto *dsv4_bundle =
+        dynamic_cast<const deepseek4::DeepSeekV4LayerWeightBindingsBundle *>(explicit_dsv4.get());
+    ASSERT_NE(dsv4_bundle, nullptr);
+    EXPECT_EQ(dsv4_bundle->bindings.router_bias, &dummy_binding);
+
+    // Probing without architecture rejects ambiguous matches across two model families.
+    auto lookup_ambiguous = [&](const std::string &suffix) -> const WeightBinding *
+    {
+        if (suffix == "attn_q_a.weight" || suffix == "indexer.q_proj.weight")
+            return &dummy_binding;
+        return nullptr;
+    };
+    EXPECT_THROW(
+        (void)ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_ambiguous),
+        std::logic_error);
+    // Explicit architecture disambiguates cleanly.
+    const auto disambiguated =
+        ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_ambiguous, "qwen4exp");
+    ASSERT_NE(disambiguated, nullptr);
+    const auto *qwen_bundle =
+        dynamic_cast<const qwen4exp::Qwen4ExpLayerWeightBindingsBundle *>(disambiguated.get());
+    ASSERT_NE(qwen_bundle, nullptr);
+    EXPECT_EQ(qwen_bundle->bindings.indexer.query, &dummy_binding);
 }
 
 } // namespace llaminar2::test

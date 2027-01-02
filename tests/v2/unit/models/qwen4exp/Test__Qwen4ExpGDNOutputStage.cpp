@@ -7,6 +7,7 @@
  * context. Native counted query descriptors belong to the explicit backend cases.
  */
 #include "../../../utils/Qwen4ExpGDNOutputStageFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include <gtest/gtest.h>
 #include <array>
 using namespace llaminar2;
@@ -30,8 +31,10 @@ TEST(Qwen4ExpGDNOutputStage, CPUCompactUsesRealPreparedSourceAndIndependentPolic
         {
             input.sequence_lengths = explicit_lengths ? &lengths : nullptr;
             auto config = source.config;
-            config.qfn_hc_up_activation = hc;
-            config.qfn_gdn_output_activation = gdn;
+            qwen4exp::updateGraphExtension(config, [&](auto &ext) {
+                ext.hc_up_activation = hc;
+                ext.gdn_output_activation = gdn;
+            });
             auto builder = source.builder(config);
             ComputeGraph graph;
             activation.addProducer(graph, rows, DeviceId::cpu());
@@ -141,7 +144,10 @@ TEST(Qwen4ExpGDNOutputStage,GatedNormSingleQ8GeometryAndExplicitUnsupportedAdmis
     Qwen4ExpGDNOutputActivationFixture activation(1);
     ForwardInput input;input.execution_phase=ForwardExecutionPhase::Decode;
     input.batch_size=1;input.seq_len=1;input.real_seq_len=1;input.device=DeviceId::cpu();
-    auto config=source.config;config.qfn_gdn_output_activation=QuantizedActivationOperandPrecision::SingleQ8;
+    auto config=source.config;
+    qwen4exp::updateGraphExtension(config,[](auto &ext) {
+        ext.gdn_output_activation=QuantizedActivationOperandPrecision::SingleQ8;
+    });
     auto builder=source.builder(config);ComputeGraph graph;
     activation.addProducer(graph,1,DeviceId::cpu());
     builder->append(graph,input,activation.buffers,source.prepared.binding);

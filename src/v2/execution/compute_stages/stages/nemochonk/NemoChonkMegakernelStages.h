@@ -18,6 +18,7 @@
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #include "kernels/nemochonk/NemoChonkMegakernelABI.h"
 #include "loaders/PreparedWeightStore.h"
+#include "models/nemochonk/NemoChonkBufferId.h"
 #include "tensors/Tensors.h"
 
 #include <cstdint>
@@ -150,7 +151,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_GDP_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_GDP_MEGAKERNEL"; }
         std::string name() const override { return "nemochonk_gdp_L" + std::to_string(params_.layer_idx); }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
@@ -227,7 +229,7 @@ namespace llaminar2
             NemoChonkPrevEpilogueParams prev_epilogue{};
 
             TensorBase *streams = nullptr;
-            BufferId streams_buffer_id = BufferId::NEMOCHONK_STREAMS;
+            BufferId streams_buffer_id = nemochonk::NEMOCHONK_STREAMS;
             TensorBase *shortcut_out = nullptr;
             TensorBase *mixer_out = nullptr;
             TensorBase *scratch = nullptr;
@@ -285,7 +287,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_MQA_DSA_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_MQA_DSA_MEGAKERNEL"; }
         std::string name() const override { return "nemochonk_mqa_dsa_L" + std::to_string(params_.layer_idx); }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
@@ -369,11 +372,11 @@ namespace llaminar2
             PreparedWeightStore *prepared_store = nullptr;
 
             TensorBase *streams = nullptr;
-            BufferId streams_buffer_id = BufferId::NEMOCHONK_STREAMS;
+            BufferId streams_buffer_id = nemochonk::NEMOCHONK_STREAMS;
             TensorBase *attn_out = nullptr;
             TensorBase *shortcut_in = nullptr;
             TensorBase *output_buf = nullptr;
-            BufferId output_buf_id = BufferId::NEMOCHONK_MOE_FUSED_AR;
+            BufferId output_buf_id = nemochonk::NEMOCHONK_MOE_FUSED_AR;
             TensorBase *scratch = nullptr;
             /// Zeroed 16-word cooperative grid barrier owned by this stage, bound by NemoChonkStageResidency (GPU only).
             std::shared_ptr<TensorBase> grid_barrier;
@@ -431,7 +434,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_FFN_MOE_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_FFN_MOE_MEGAKERNEL"; }
         std::string name() const override { return "nemochonk_ffn_moe_L" + std::to_string(params_.layer_idx); }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
@@ -489,7 +493,7 @@ namespace llaminar2
             NemoChonkPrevEpilogueParams prev_epilogue{};
 
             TensorBase *streams = nullptr;
-            BufferId streams_buffer_id = BufferId::NEMOCHONK_STREAMS;
+            BufferId streams_buffer_id = nemochonk::NEMOCHONK_STREAMS;
             TensorBase *embd_in = nullptr;
             BufferId embd_buffer_id = BufferId::MTP_EMBEDDING;
             TensorBase *hidden_in = nullptr;
@@ -524,7 +528,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_HEAD_MTP_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_HEAD_MTP_MEGAKERNEL"; }
         std::string name() const override { return params_.stage_name; }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }

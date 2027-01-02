@@ -6,6 +6,7 @@
  * and support scratch retire before that lookup can start.
  */
 #include "DeepSeekV4DSparkCPUProposalGraph.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DSparkCPUExactProjectionStage.h"
 #include "execution/compute_stages/stages/EmbeddingStage.h"
@@ -72,7 +73,7 @@ public:
     DraftIngress(std::shared_ptr<const Sidecar> owner, DSparkCPUProposalControl control, const BufferArena &arena,
         std::shared_ptr<TensorBase> embedding, std::shared_ptr<TensorBase> head)
         : IComputeStage(owner->device()), owner_(std::move(owner)), control_(control),
-          ids_(root(arena, B::DSPARK_BLOCK_IDS, device())), positions_(root(arena, B::DSPARK_POSITIONS, device())),
+          ids_(root(arena, deepseek4::DSPARK_BLOCK_IDS, device())), positions_(root(arena, deepseek4::DSPARK_POSITIONS, device())),
           vocabulary_{std::move(embedding), std::move(head)} {}
 
     /** @brief Materialize only the exact live draft rows on the original CPU participant. */
@@ -103,7 +104,7 @@ public:
     bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::CPU; }
     /** @return Arena roots changed by this ingress. */
     StageBufferContract bufferContract() const override
-    { return StageBufferContract::build().addOutput(B::DSPARK_BLOCK_IDS, "INT32").addOutput(B::DSPARK_POSITIONS, "INT32"); }
+    { return StageBufferContract::build().addOutput(deepseek4::DSPARK_BLOCK_IDS, "INT32").addOutput(deepseek4::DSPARK_POSITIONS, "INT32"); }
 protected:
     /** @return No observations of live host control cells. */
     StageDumpInfo buildDumpInfoImpl() const override { return {}; }
@@ -362,17 +363,17 @@ public:
           policy_(policy),
           activeRows_(activeRows),
           supportStride_(supportStride),
-          preNorm_(f(arena, B::DSPARK_HEAD_RAW)),
-          logits_(f(arena, B::DSPARK_LOGITS)),
-          embedding_(f(arena, B::DSPARK_MARKOV_W1)),
-          bias_(f(arena, B::DSPARK_MARKOV_BIAS)),
-          confidenceInput_(f(arena, B::DSPARK_CONF_INPUT)),
-          confidence_(f(arena, B::DSPARK_CONFIDENCE)),
-          values_(f(arena, B::DSPARK_TOPK_VALS)),
-          probs_(f(arena, B::DSPARK_PROBABILITY)),
-          topIds_(i(arena, B::DSPARK_TOPK_IDS)),
-          support_(i(arena, B::DSPARK_SUPPORT)),
-          proposals_(i(arena, B::DSPARK_PROPOSALS)),
+          preNorm_(f(arena, deepseek4::DSPARK_HEAD_RAW)),
+          logits_(f(arena, deepseek4::DSPARK_LOGITS)),
+          embedding_(f(arena, deepseek4::DSPARK_MARKOV_W1)),
+          bias_(f(arena, deepseek4::DSPARK_MARKOV_BIAS)),
+          confidenceInput_(f(arena, deepseek4::DSPARK_CONF_INPUT)),
+          confidence_(f(arena, deepseek4::DSPARK_CONFIDENCE)),
+          values_(f(arena, deepseek4::DSPARK_TOPK_VALS)),
+          probs_(f(arena, deepseek4::DSPARK_PROBABILITY)),
+          topIds_(i(arena, deepseek4::DSPARK_TOPK_IDS)),
+          support_(i(arena, deepseek4::DSPARK_SUPPORT)),
+          proposals_(i(arena, deepseek4::DSPARK_PROPOSALS)),
           headTensor_(*headWeight.tensor),
           w1Tensor_(*w1Weight.tensor),
           w2Tensor_(*w2Weight.tensor),
@@ -385,38 +386,38 @@ public:
           projection_(createCPUDeepSeekV4Kernels()),
           headStage_(GEMMStage::Params{
               .device_id = owner_->device(),
-              .A = &root(arena, B::DSPARK_NORMALIZED, owner_->device()),
+              .A = &root(arena, deepseek4::DSPARK_NORMALIZED, owner_->device()),
               .B = headWeight.tensor,
-              .C = &root(arena, B::DSPARK_LOGITS, owner_->device()),
+              .C = &root(arena, deepseek4::DSPARK_LOGITS, owner_->device()),
               .m = activeRows_,
               .n = owner_->manifest().block().vocab,
               .k = owner_->manifest().hidden(),
-              .a_buffer_id = B::DSPARK_NORMALIZED,
-              .c_buffer_id = B::DSPARK_LOGITS,
+              .a_buffer_id = deepseek4::DSPARK_NORMALIZED,
+              .c_buffer_id = deepseek4::DSPARK_LOGITS,
               .prepared_ref = headWeight.prepared,
               .prepared_store = &targetStore}, owner_),
           w2Stage_(GEMMStage::Params{
               .device_id = owner_->device(),
-              .A = &root(arena, B::DSPARK_MARKOV_W1, owner_->device()),
+              .A = &root(arena, deepseek4::DSPARK_MARKOV_W1, owner_->device()),
               .B = w2Weight.tensor,
-              .C = &root(arena, B::DSPARK_MARKOV_BIAS, owner_->device()),
+              .C = &root(arena, deepseek4::DSPARK_MARKOV_BIAS, owner_->device()),
               .m = 1,
               .n = owner_->manifest().block().vocab,
               .k = owner_->manifest().markovRank(),
-              .a_buffer_id = B::DSPARK_MARKOV_W1,
-              .c_buffer_id = B::DSPARK_MARKOV_BIAS,
+              .a_buffer_id = deepseek4::DSPARK_MARKOV_W1,
+              .c_buffer_id = deepseek4::DSPARK_MARKOV_BIAS,
               .prepared_ref = w2Weight.prepared,
               .prepared_store = &draftStore}, owner_),
           w1FallbackStage_(EmbeddingStage::Params{
               .device_id = owner_->device(),
               .embed_table = w1Weight.tensor,
               .token_ids = &w1LookupToken_,
-              .output = &root(arena, B::DSPARK_MARKOV_W1, owner_->device()),
+              .output = &root(arena, deepseek4::DSPARK_MARKOV_W1, owner_->device()),
               .num_tokens = 1,
               .d_model = owner_->manifest().markovRank(),
               .vocab_size = owner_->manifest().block().vocab,
               .local_vocab_size = owner_->manifest().block().vocab,
-              .output_buffer_id = B::DSPARK_MARKOV_W1})
+              .output_buffer_id = deepseek4::DSPARK_MARKOV_W1})
     {
         require(confidenceWeight_.raw_data() && w1Tensor_.raw_data(),
             "missing CPU Markov W1 or confidence matrix");
@@ -845,18 +846,18 @@ public:
     StageBufferContract bufferContract() const override
     {
         auto c = StageBufferContract::build()
-            .addInput(B::DSPARK_HEAD_RAW, "FP32")
-            .addInput(B::DSPARK_NORMALIZED, "FP32")
-            .addOutput(B::DSPARK_LOGITS, "FP32")
-            .addOutput(B::DSPARK_MARKOV_W1, "FP32")
-            .addOutput(B::DSPARK_MARKOV_BIAS, "FP32")
-            .addOutput(B::DSPARK_CONF_INPUT, "FP32")
-            .addOutput(B::DSPARK_CONFIDENCE, "FP32")
-            .addOutput(B::DSPARK_TOPK_VALS, "FP32")
-            .addOutput(B::DSPARK_TOPK_IDS, "INT32")
-            .addOutput(B::DSPARK_SUPPORT, "INT32")
-            .addOutput(B::DSPARK_PROBABILITY, "FP32")
-            .addOutput(B::DSPARK_PROPOSALS, "INT32");
+            .addInput(deepseek4::DSPARK_HEAD_RAW, "FP32")
+            .addInput(deepseek4::DSPARK_NORMALIZED, "FP32")
+            .addOutput(deepseek4::DSPARK_LOGITS, "FP32")
+            .addOutput(deepseek4::DSPARK_MARKOV_W1, "FP32")
+            .addOutput(deepseek4::DSPARK_MARKOV_BIAS, "FP32")
+            .addOutput(deepseek4::DSPARK_CONF_INPUT, "FP32")
+            .addOutput(deepseek4::DSPARK_CONFIDENCE, "FP32")
+            .addOutput(deepseek4::DSPARK_TOPK_VALS, "FP32")
+            .addOutput(deepseek4::DSPARK_TOPK_IDS, "INT32")
+            .addOutput(deepseek4::DSPARK_SUPPORT, "INT32")
+            .addOutput(deepseek4::DSPARK_PROBABILITY, "FP32")
+            .addOutput(deepseek4::DSPARK_PROPOSALS, "INT32");
         c.addPreparedWeight(&headTensor_, &targetStore_, headRef_);
         c.addWeight(&w1Tensor_);
         c.addPreparedWeight(&w2Tensor_, &draftStore_, w2Ref_);
@@ -919,19 +920,19 @@ std::array<GraphArenaStorageEntry, 13> makeDSparkCPUProposalWorkspace(
     require(supportCapacity > 0 && supportCapacity <= m.block().vocab && supportCapacity <= sampling_math::kMaxTopK,
         "workspace compact support is outside its admitted vocabulary");
     const auto make = [&](B id, int rows, int width, BufferTensorType type, BufferRole role) -> GraphArenaStorageEntry {
-        return {id, {.name = bufferIdName(id), .role = role, .shape = {static_cast<std::size_t>(rows), static_cast<std::size_t>(width)},
+        return {id, {.name = deepseek4::bufferIdName(id), .role = role, .shape = {static_cast<std::size_t>(rows), static_cast<std::size_t>(width)},
             .tensor_type = type, .device = device}};
     };
     const int rows = m.blockSize(), hidden = m.hidden(), vocab = m.block().vocab, rank = m.markovRank(), k = supportCapacity;
     using T = BufferTensorType;
     using R = BufferRole;
-    return {make(B::DSPARK_BLOCK_IDS, rows, 1, T::INT32, R::SCRATCH), make(B::DSPARK_EMBEDDING, rows, hidden, T::FP32, R::SCRATCH),
-        make(B::DSPARK_HEAD_RAW, rows, hidden, T::FP32, R::SCRATCH), make(B::DSPARK_LOGITS, rows, vocab, T::FP32, R::SCRATCH),
-        make(B::DSPARK_MARKOV_W1, 1, rank, T::FP32, R::SCRATCH), make(B::DSPARK_MARKOV_BIAS, 1, vocab, T::FP32, R::SCRATCH),
-        make(B::DSPARK_CONF_INPUT, 1, hidden + rank, T::FP32, R::SCRATCH), make(B::DSPARK_TOPK_VALS, 1, 2 * k, T::FP32, R::SCRATCH),
-        make(B::DSPARK_TOPK_IDS, 1, k, T::INT32, R::SCRATCH), make(B::DSPARK_CONFIDENCE, rows, 1, T::FP32, R::OUTPUT),
-        make(B::DSPARK_SUPPORT, rows, k, T::INT32, R::OUTPUT), make(B::DSPARK_PROPOSALS, rows, 1, T::INT32, R::OUTPUT),
-        make(B::DSPARK_PROBABILITY, rows, k, T::FP32, R::OUTPUT)};
+    return {make(deepseek4::DSPARK_BLOCK_IDS, rows, 1, T::INT32, R::SCRATCH), make(deepseek4::DSPARK_EMBEDDING, rows, hidden, T::FP32, R::SCRATCH),
+        make(deepseek4::DSPARK_HEAD_RAW, rows, hidden, T::FP32, R::SCRATCH), make(deepseek4::DSPARK_LOGITS, rows, vocab, T::FP32, R::SCRATCH),
+        make(deepseek4::DSPARK_MARKOV_W1, 1, rank, T::FP32, R::SCRATCH), make(deepseek4::DSPARK_MARKOV_BIAS, 1, vocab, T::FP32, R::SCRATCH),
+        make(deepseek4::DSPARK_CONF_INPUT, 1, hidden + rank, T::FP32, R::SCRATCH), make(deepseek4::DSPARK_TOPK_VALS, 1, 2 * k, T::FP32, R::SCRATCH),
+        make(deepseek4::DSPARK_TOPK_IDS, 1, k, T::INT32, R::SCRATCH), make(deepseek4::DSPARK_CONFIDENCE, rows, 1, T::FP32, R::OUTPUT),
+        make(deepseek4::DSPARK_SUPPORT, rows, k, T::INT32, R::OUTPUT), make(deepseek4::DSPARK_PROPOSALS, rows, 1, T::INT32, R::OUTPUT),
+        make(deepseek4::DSPARK_PROBABILITY, rows, k, T::FP32, R::OUTPUT)};
 }
 
 ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner, const FrozenModelWeightSet &target,
@@ -966,7 +967,7 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
         targetStore.gemmKernel(*head.prepared), "native LM head projection requires its original prepared handle");
     require(w2.prepared && w2.prepared->binding_id == w2.binding_id && w2.prepared->device == device &&
         draftStore.gemmKernel(*w2.prepared), "native Markov output projection requires its original prepared handle");
-    const auto supportStride = arena.getCols(B::DSPARK_SUPPORT);
+    const auto supportStride = arena.getCols(deepseek4::DSPARK_SUPPORT);
     require(supportStride > 0 && supportStride <= static_cast<std::size_t>(sampling_math::kMaxTopK) &&
         (policy.selection == DSparkDraftSelection::Greedy || supportStride == static_cast<std::size_t>(policy.topK)),
         "authored stochastic q must own the complete admitted compact row stride");
@@ -979,8 +980,8 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
     }
     const auto f = [&](B id) { return FloatBinding(root(arena, id, device), id); };
     const auto ids = [&](B id) { return static_cast<const std::int32_t *>(root(arena, id, device).raw_data()); };
-    const auto embed = f(B::DSPARK_EMBEDDING), trunk = f(B::DSPARK_TRUNK);
-    const auto mixes = f(B::DSPARK_HC_MIX), mixed = f(B::DSPARK_HEAD_RAW), norm = f(B::DSPARK_NORMALIZED);
+    const auto embed = f(deepseek4::DSPARK_EMBEDDING), trunk = f(deepseek4::DSPARK_TRUNK);
+    const auto mixes = f(deepseek4::DSPARK_HC_MIX), mixed = f(deepseek4::DSPARK_HEAD_RAW), norm = f(deepseek4::DSPARK_NORMALIZED);
     const int rows = m.blockSize(), hidden = m.hidden();
     const int liveRows = activeProposals > 0 ? activeProposals : rows;
     require(liveRows > 0 && liveRows <= rows, "DSpark active proposal count is outside [1, blockSize]");
@@ -996,9 +997,9 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
     };
     const auto bootstrap = add("dspark.bootstrap", std::make_unique<DraftIngress>(owner, control, arena, embedding.tensor_owner, head.tensor_owner));
     const auto embedded = add("dspark.embedding", std::make_unique<DraftBlockEmbeddingStage>(EmbeddingStage::Params{
-        .device_id = device, .embed_table = embedding.tensor, .token_ids = ids(B::DSPARK_BLOCK_IDS), .output = embed.tensor,
+        .device_id = device, .embed_table = embedding.tensor, .token_ids = ids(deepseek4::DSPARK_BLOCK_IDS), .output = embed.tensor,
         .num_tokens = std::min(rows, 2), .d_model = hidden, .vocab_size = g.vocab, .local_vocab_size = g.vocab,
-        .output_buffer_id = embed.buffer}, B::DSPARK_BLOCK_IDS, rows, hidden, *embed.tensor), bootstrap);
+        .output_buffer_id = embed.buffer}, deepseek4::DSPARK_BLOCK_IDS, rows, hidden, *embed.tensor), bootstrap);
     const auto expanded = prim("dspark.expand", rows, Ops::HCExpand{g.hc, hidden, embed, trunk}, embedded);
     const auto last = DSparkCPUDraftFFNGraph::appendBlocks(graph, expanded, owner, arena, nullptr, liveRows);
     const auto gain = [&](G role) { return ImmutableWeightBinding(*owner->global(role).tensor); };

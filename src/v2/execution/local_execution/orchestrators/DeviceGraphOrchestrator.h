@@ -537,6 +537,9 @@ namespace llaminar2
         int vocab_size = 0;
         DeviceId device_id = DeviceId::cpu();
 
+        /// Extension BufferIds declared by IGraphBuilder::resetZeroExtensionBufferIds() to zero on reset.
+        std::vector<BufferId> reset_zero_extension_buffers;
+
         /**
          * @brief Check if state is initialized
          */
@@ -559,15 +562,10 @@ namespace llaminar2
         {
             if (kv_cache && !kv_cache->resetRequestState(context))
                 return false;
-            // NemoChonk owns its persistent GDP conv/recurrence state and NoPE MQA/DSA caches
-            // in arena extension buffers; zero them on the caller's exact stream so request
-            // reset and replay are strictly byte-identical without recapturing topology.
-            for (BufferId id : {
-                     BufferId::NEMOCHONK_GDP_CONV_STATE,
-                     BufferId::NEMOCHONK_GDP_RECURRENCE_STATE,
-                     BufferId::NEMOCHONK_MQA_K_CACHE,
-                     BufferId::NEMOCHONK_MQA_V_CACHE,
-                     BufferId::NEMOCHONK_IDX_K_CACHE})
+            // Models with persistent arena extension state (e.g. recurrent/cache banks)
+            // declare their exact BufferIds via IGraphBuilder::resetZeroExtensionBufferIds()
+            // so request reset and replay stay byte-identical without model-specific IDs here.
+            for (BufferId id : reset_zero_extension_buffers)
             {
                 auto it = extension_buffers.find(id);
                 if (it == extension_buffers.end() || !it->second)
@@ -2129,13 +2127,7 @@ namespace llaminar2
 
         DeviceId primaryDeviceId() const override { return state_.device_id; }
 
-        bool requiresDecodeTokenIds() const override
-        {
-            if (!graph_builder_)
-                return false;
-            const auto &cfg = graph_builder_->config();
-            return cfg.deepseek_v4 != nullptr || cfg.ngram_table_placement != nullptr;
-        }
+        bool requiresDecodeTokenIds() const override;
 
         std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept override
         {

@@ -23,6 +23,7 @@
 #include "loaders/ModelLoader.h"
 #include "models/qwen4exp/Qwen4ExpFixedHeadShards.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/PlanningModelMetadata.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
@@ -81,7 +82,7 @@ TEST(NgramExecutionProvision, CompleteSourceBoundIsPrepricedAndFinalHostedOwners
         const auto old=MemoryPlanner::plan(profile,{incremental}).physicalPlan();
         const auto frozen=MemoryPlanner::plan(profile,{c}).physicalPlan();
         const auto q=request(profile,{c});ASSERT_TRUE(q.execution_provision);
-        EXPECT_EQ(q.execution_provision->source(),*profile.flash_next);
+        EXPECT_EQ(q.execution_provision->source(),*qwen4exp::memoryGeometry(profile));
         EXPECT_EQ(q.execution_provision->requested(),*c.ngram_execution_policy);
         EXPECT_EQ(q.execution_provision->hostPlacement(),ImmutableRowTableHostPlacement::onNode(3));
         const auto &execution=q.execution_provision->executionPlan();
@@ -200,9 +201,9 @@ TEST(NgramExecutionProvision, WireRoundTripReauthenticatesSourceGeometryAndExact
         ASSERT_LE(offset+8u,underpriced.size());
         for(std::size_t b=0;b<8u;++b)underpriced[offset+b]=static_cast<std::uint8_t>(static_cast<std::uint64_t>(common_arena)>>(8u*b));
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(underpriced,0,&profile,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
-        auto foreign=profile;--foreign.flash_next->ple_table_rows;
+        auto foreign=profile;qwen4exp::updatePlanningGeometry(foreign,[](auto &pg){--pg.geometry.ple_table_rows;});
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(wire,0,&foreign,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
-        foreign=profile;++foreign.flash_next->residual_gate_rank;
+        foreign=profile;qwen4exp::updatePlanningGeometry(foreign,[](auto &pg){++pg.geometry.residual_gate_rank;});
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(wire,0,&foreign,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
         auto shrunken=q.execution_provision->consumers();shrunken.front().activation.local_vocab=1;
         auto unpriced=c;unpriced.ngram_execution_policy.reset();
@@ -506,10 +507,13 @@ TEST(NgramExecutionProvision, FixedHeadRequestSelectsOriginalRangesInActualCommu
     const auto &profile=source.metadata().memoryProfile();
     const auto serialized_profile=profile.serialize();
     const auto restored=ModelMemoryProfile::deserialize(serialized_profile.data(),serialized_profile.size());
-    EXPECT_EQ(restored.flash_next,profile.flash_next);
+    ASSERT_NE(qwen4exp::memoryGeometry(restored),nullptr);
+    ASSERT_NE(qwen4exp::memoryGeometry(profile),nullptr);
+    const auto &fn=*qwen4exp::memoryGeometry(profile);
+    EXPECT_EQ(*qwen4exp::memoryGeometry(restored),fn);
     auto old_profile=serialized_profile;old_profile[4]=5;
     EXPECT_THROW((void)ModelMemoryProfile::deserialize(old_profile.data(),old_profile.size()),std::runtime_error);
-    ASSERT_EQ(profile.flash_next->ple_head_offsets.size(),16u);
+    ASSERT_EQ(fn.ple_head_offsets.size(),16u);
     const auto upload=resolveGPUWeightLoadMemoryGeometry(maximumGGUFTensorPayloadBytes(source.loader().getModel()),{});
     for(const auto backend:{DeviceType::CUDA,DeviceType::ROCm})for(const int degree:{2,4,8})for(const bool reverse:{false,true})
     {
@@ -524,8 +528,8 @@ TEST(NgramExecutionProvision, FixedHeadRequestSelectsOriginalRangesInActualCommu
             const auto a=Qwen4ExpFixedHeadShards::assignmentFor(*chosen.placement,owner);
             EXPECT_EQ(a.participant,static_cast<std::size_t>(p));
             EXPECT_EQ(a.first_head,static_cast<std::size_t>(p*16/degree));
-            const auto begin=p?profile.flash_next->ple_head_offsets[p*16/degree]:0;
-            const auto end=p+1==degree?profile.flash_next->ple_table_rows:profile.flash_next->ple_head_offsets[(p+1)*16/degree];
+            const auto begin=p?fn.ple_head_offsets[p*16/degree]:0;
+            const auto end=p+1==degree?fn.ple_table_rows:fn.ple_head_offsets[(p+1)*16/degree];
             EXPECT_EQ(a.source.firstRow(),begin);EXPECT_EQ(a.source.rows(),end-begin);
             const auto native=chosen.placement->fixedHeadSourceRangeFor(owner).nativeBytes();total+=native;
             EXPECT_EQ(bytes(chosen.physical_plan,owner,PhysicalMemoryOwner::ImmutableTableStorage),native);
@@ -549,7 +553,7 @@ TEST(NgramExecutionProvision, FixedHeadRequestSelectsOriginalRangesInActualCommu
         EXPECT_EQ(parsed.front().requested,q.requested);
         EXPECT_EQ(parsed.front().execution_provision->consumers(),q.execution_provision->consumers());
         EXPECT_EQ(*ImmutableRowTablePlacementPlanner::select(parsed.front(),frozen).placement,*chosen.placement);
-        auto foreign=profile;++foreign.flash_next->ple_head_offsets[1];
+        auto foreign=profile;qwen4exp::updatePlanningGeometry(foreign,[](auto &pg){++pg.geometry.ple_head_offsets[1];});
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(wire,0,&foreign,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
     }
 }
@@ -725,7 +729,7 @@ TEST(NgramExecutionProvision, FixedHeadRejectsForeignTopologyCoordinatesSourceAn
     }
     auto missing=good;for(auto &c:missing){c.ordinary_weight_load_geometry.reset();c.weight_load_staging={};}
     EXPECT_THROW((void)ImmutableRowTablePlacementPlanner::select(request(profile,missing),MemoryPlanner::plan(profile,missing).physicalPlan()),std::invalid_argument);
-    auto source_missing=profile;source_missing.flash_next->ple_head_offsets.clear();
+    auto source_missing=profile;qwen4exp::updatePlanningGeometry(source_missing,[](auto &pg){pg.geometry.ple_head_offsets.clear();});
     EXPECT_THROW((void)MemoryPlanner::plan(source_missing,good),std::invalid_argument);
     auto temporal=good;auto conflict=good.front();conflict.shard_index=1;temporal.push_back(conflict);
     EXPECT_THROW((void)request(profile,temporal),std::invalid_argument);
@@ -911,7 +915,7 @@ TEST(NgramExecutionProvision, CPUReceiverRestoresRemoteGPUInstalledPlanningWitho
         EXPECT_EQ(actual.contributions.ram.summary(),original->contributions.ram.summary());
         EXPECT_EQ(actual.contributions.mmap.summary(),original->contributions.mmap.summary());
         EXPECT_THROW(parseImmutableRowTableAdmissionRequests(wire,1,&profile),std::invalid_argument);
-        auto foreign=profile;--foreign.flash_next->ple_table_rows;
+        auto foreign=profile;qwen4exp::updatePlanningGeometry(foreign,[](auto &pg){--pg.geometry.ple_table_rows;});
         EXPECT_THROW(parseImmutableRowTableAdmissionRequests(wire,0,&foreign),std::invalid_argument);
         auto truncated=wire;truncated.pop_back();
         EXPECT_THROW(parseImmutableRowTableAdmissionRequests(truncated,0,&profile),std::invalid_argument);
@@ -1013,8 +1017,9 @@ TEST(NgramExecutionProvision, PipelineFixedHeadFinalAdmissionPricesAllOriginalSt
     const std::vector<std::vector<PhysicalMemoryAllocatorIdentity>> roster{
         {{0, DeviceId::rocm(7)}, {0, DeviceId::rocm(2)}, {0, DeviceId::rocm(9)}, {0, DeviceId::rocm(1)}},
         {{0, DeviceId::rocm(8)}, {0, DeviceId::rocm(3)}, {0, DeviceId::rocm(5)}, {0, DeviceId::rocm(0)}}};
+    const auto &fn = *qwen4exp::memoryGeometry(profile);
     const auto projection = std::make_shared<const ImmutableFixedHeadPipelineProjection>(
-        ImmutableFixedHeadPipelineProjection::checked(0, 0, profile.flash_next->ple_heads, 32, roster));
+        ImmutableFixedHeadPipelineProjection::checked(0, 0, fn.ple_heads, 32, roster));
     ImmutableRowTablePolicy policy{.storage = ImmutableRowStoragePreference::VRAM};
     policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
     std::vector<DevicePlanConfig> flattened;
@@ -1074,8 +1079,8 @@ TEST(NgramExecutionProvision, PipelineFixedHeadFinalAdmissionPricesAllOriginalSt
     ASSERT_TRUE(selected.placement->isFixedHeadShards());
     ASSERT_EQ(selected.placement->fixedHeadPipeline(), projection.get());
     EXPECT_EQ(selected.placement->terminalObservationMode(), ImmutableRowTableObservationMode::FixedHeadPipeline);
-    const auto standalone = Qwen4ExpFixedHeadShards::declare(selected.placement->extent(), profile.flash_next->ple_head_offsets,
-        profile.flash_next->ple_head_vocab_sizes, roster.front());
+    const auto standalone = Qwen4ExpFixedHeadShards::declare(selected.placement->extent(), fn.ple_head_offsets,
+        fn.ple_head_vocab_sizes, roster.front());
     EXPECT_EQ(standalone->terminalObservationMode(), ImmutableRowTableObservationMode::FixedHeadStandalone);
     EXPECT_FALSE(standalone->fixedHeadPipeline());
     ASSERT_EQ(selected.placement->consumers().size(), 4u);
@@ -1220,8 +1225,9 @@ TEST(NgramExecutionProvision, CPUFixedHeadShardedRAMAdmitsExactHalfRangesAndWire
     test::Qwen4ExpPlanningGGUFFixture file;
     PlanningModelSource source(file.path());
     const auto &profile = source.metadata().memoryProfile();
-    ASSERT_TRUE(profile.flash_next.has_value());
-    ASSERT_EQ(profile.flash_next->ple_heads, 16u);
+    ASSERT_NE(qwen4exp::memoryGeometry(profile), nullptr);
+    const auto &fn = *qwen4exp::memoryGeometry(profile);
+    ASSERT_EQ(fn.ple_heads, 16u);
 
     ImmutableRowTablePolicy policy;
     policy.storage = ImmutableRowStoragePreference::RAM;
@@ -1300,10 +1306,10 @@ TEST(NgramExecutionProvision, CPUFixedHeadShardedRAMAdmitsExactHalfRangesAndWire
         EXPECT_EQ(coords.head_count, 8u);
 
         const auto range = chosen.placement->cpuFixedHeadSourceRange();
-        const std::uint64_t expected_begin = shard == 0 ? 0 : profile.flash_next->ple_head_offsets[8];
+        const std::uint64_t expected_begin = shard == 0 ? 0 : fn.ple_head_offsets[8];
         const std::uint64_t expected_end = shard == 0
-            ? profile.flash_next->ple_head_offsets[8]
-            : profile.flash_next->ple_table_rows;
+            ? fn.ple_head_offsets[8]
+            : fn.ple_table_rows;
         EXPECT_EQ(range.firstRow(), expected_begin);
         EXPECT_EQ(range.rows(), expected_end - expected_begin);
         sum_native_bytes += range.nativeBytes();
@@ -1314,5 +1320,5 @@ TEST(NgramExecutionProvision, CPUFixedHeadShardedRAMAdmitsExactHalfRangesAndWire
             range.nativeBytes(), ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
         EXPECT_EQ(host_bom->bytes(PhysicalMemoryOwner::ImmutableTableStorage), expected_ram);
     }
-    EXPECT_EQ(sum_native_bytes, profile.flash_next->ple_table_native_bytes);
+    EXPECT_EQ(sum_native_bytes, fn.ple_table_native_bytes);
 }

@@ -9,6 +9,7 @@
  */
 #include "DeviceGraphOrchestrator.h"
 #include "Qwen4ExpFixedHeadPipelinePort.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/qwen4exp/Qwen4ExpReplicatedPLECohort.h"
 #include "execution/compute_stages/stages/LMHeadStage.h"
 #include "execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
@@ -21,7 +22,7 @@ namespace llaminar2 {
 Qwen4ExpReplicatedPLEQuery DeviceGraphOrchestrator::fixedHeadPLEQuery(const ForwardInput &input) const
 {
     const auto &cfg = graph_builder_->config();
-    const auto &cohort = cfg.ngram_replicated_ple_cohort;
+    const auto &cohort = qwen4exp::graphExtensionOrDefault(cfg).replicated_ple_cohort;
     const auto &pipeline = input.fixed_head_pipeline_port;
     if (!cfg.ngram_table_placement || !injected_model_ctx_ || !state_.device_id.is_gpu() ||
         input.device != state_.device_id || input.batch_size != 1 || input.seq_len <= 0 ||
@@ -161,10 +162,12 @@ void DeviceGraphOrchestrator::requireReplicatedPLEGenerationProducer(
         !active_device_generation_admission_ || !canonical.active_device_generation_admission_)
         fail("missing original Rank admission, forward engine, or arena");
     const auto &cfg=graph_builder_->config();const auto &other=canonical.graph_builder_->config();
-    const auto &cohort=cfg.ngram_replicated_ple_cohort;
+    const auto &qfn=qwen4exp::graphExtensionOrDefault(cfg);
+    const auto &other_qfn=qwen4exp::graphExtensionOrDefault(other);
+    const auto &cohort=qfn.replicated_ple_cohort;
     const auto &loop=deviceGenerationLoopGraph();
     const auto &reference=canonical.deviceGenerationLoopGraph();
-    if (!cohort || cohort != other.ngram_replicated_ple_cohort ||
+    if (!cohort || cohort != other_qfn.replicated_ple_cohort ||
         cohort->modelOwner() != injected_model_ctx_.get() ||
         injected_model_ctx_ != canonical.injected_model_ctx_ || cfg.tp_ctx != &cohort->context() ||
         other.tp_ctx != cfg.tp_ctx || state_.device_id.type != canonical.state_.device_id.type ||
@@ -182,12 +185,12 @@ void DeviceGraphOrchestrator::requireReplicatedPLEGenerationProducer(
         loop.depth_policy_mode != reference.depth_policy_mode ||
         cfg.activation_precision != other.activation_precision ||
         cfg.kv_cache_precision != other.kv_cache_precision ||
-        cfg.attention_arithmetic != other.attention_arithmetic ||
-        cfg.attention_phase_schedule != other.attention_phase_schedule ||
-        cfg.qfn_hc_up_activation != other.qfn_hc_up_activation ||
-        cfg.qfn_gdn_output_activation != other.qfn_gdn_output_activation ||
-        cfg.qfn_fa_output_activation != other.qfn_fa_output_activation ||
-        cfg.qfn_gdn_qkv_activation != other.qfn_gdn_qkv_activation ||
+        qfn.attention_arithmetic != other_qfn.attention_arithmetic ||
+        qfn.attention_phase_schedule != other_qfn.attention_phase_schedule ||
+        qfn.hc_up_activation != other_qfn.hc_up_activation ||
+        qfn.gdn_output_activation != other_qfn.gdn_output_activation ||
+        qfn.fa_output_activation != other_qfn.fa_output_activation ||
+        qfn.gdn_qkv_activation != other_qfn.gdn_qkv_activation ||
         cfg.getAllreducePrecision() != other.getAllreducePrecision() ||
         mtp_request_penalty_policy_ != canonical.mtp_request_penalty_policy_ ||
         mtp_request_stop_token_count_ != canonical.mtp_request_stop_token_count_ ||

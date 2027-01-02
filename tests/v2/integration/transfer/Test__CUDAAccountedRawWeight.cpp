@@ -18,6 +18,7 @@
 #include <array>
 #include <cstring>
 #include <exception>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::test
 {
@@ -69,9 +70,9 @@ void verifyActivationRoots(const PreparedGPUContextUsePermit &original, IBackend
                 const BufferDescriptor descriptor{.name = "accounted_scratch", .shape = {3,5},
                     .tensor_type = kind == TensorType::FP32 ? BufferTensorType::FP32 : BufferTensorType::INT32,
                     .device = device, .storage = BufferDescriptor::StoragePolicy::DeviceOnly};
-                ASSERT_TRUE(arena.registerBuffer(BufferId::DSV4_Q, descriptor));
+                ASSERT_TRUE(arena.registerBuffer(deepseek4::DSV4_Q, descriptor));
                 ASSERT_TRUE(arena.allocate());
-                lazy = arena.getSharedTensor(BufferId::DSV4_Q);
+                lazy = arena.getSharedTensor(deepseek4::DSV4_Q);
             }
             ASSERT_TRUE(lazy);
             EXPECT_EQ(lazy->gpu_data_ptr(), nullptr);

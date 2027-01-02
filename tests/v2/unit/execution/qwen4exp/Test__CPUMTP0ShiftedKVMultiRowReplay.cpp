@@ -66,6 +66,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test
 {
@@ -303,9 +304,9 @@ namespace
             EXPECT_TRUE(arena.registerBuffer(BufferId::MTP_NORM_EMBEDDING, uM, H, "FP32", cpu));
             EXPECT_TRUE(arena.registerBuffer(BufferId::MTP_CONCAT, uM, 8u * H, "FP32", cpu));
             EXPECT_TRUE(arena.registerBuffer(BufferId::MTP_PROJECTED, uM, 4u * H, "FP32", cpu));
-            EXPECT_TRUE(arena.registerBuffer(BufferId::QFN_HC_NORMALIZED, uM, 4u * H, "FP32", cpu));
-            EXPECT_TRUE(arena.registerBuffer(BufferId::QFN_HC_DOWN, uM, R, "FP32", cpu));
-            EXPECT_TRUE(arena.registerBuffer(BufferId::QFN_HC_READ_LOGITS, uM, 4u * H, "FP32", cpu));
+            EXPECT_TRUE(arena.registerBuffer(qwen4exp::QFN_HC_NORMALIZED, uM, 4u * H, "FP32", cpu));
+            EXPECT_TRUE(arena.registerBuffer(qwen4exp::QFN_HC_DOWN, uM, R, "FP32", cpu));
+            EXPECT_TRUE(arena.registerBuffer(qwen4exp::QFN_HC_READ_LOGITS, uM, 4u * H, "FP32", cpu));
             EXPECT_TRUE(arena.registerBuffer(BufferId::NORMALIZED, uM, H, "FP32", cpu));
             EXPECT_TRUE(arena.registerBuffer(BufferId::K_PROJ, uM, KV, "FP32", cpu));
             EXPECT_TRUE(arena.registerBuffer(BufferId::V_PROJ, uM, KV, "FP32", cpu));
@@ -322,10 +323,10 @@ namespace
             auto *mtp_ne = get(BufferId::MTP_NORM_EMBEDDING);
             auto *mtp_concat = get(BufferId::MTP_CONCAT);
             auto *mtp_proj = get(BufferId::MTP_PROJECTED);
-            auto *hc_norm = get(BufferId::QFN_HC_NORMALIZED);
-            auto *hc_down = get(BufferId::QFN_HC_DOWN);
+            auto *hc_norm = get(qwen4exp::QFN_HC_NORMALIZED);
+            auto *hc_down = get(qwen4exp::QFN_HC_DOWN);
             auto *hc_act = hc_down;
-            auto *hc_logits = get(BufferId::QFN_HC_READ_LOGITS);
+            auto *hc_logits = get(qwen4exp::QFN_HC_READ_LOGITS);
             auto *norm_mixed = get(BufferId::NORMALIZED);
             auto *k_buf = get(BufferId::K_PROJ);
             auto *v_buf = get(BufferId::V_PROJ);
@@ -428,7 +429,7 @@ namespace
                                   .epsilon = ShiftedKVWeights::kEps,
                                   .input = Qwen4ExpFloatBinding(*mtp_proj, BufferId::MTP_PROJECTED, 0),
                                   .gain = Qwen4ExpImmutableWeightBinding(*w.hc_norm_gain),
-                                  .output = Qwen4ExpFloatBinding(*hc_norm, BufferId::QFN_HC_NORMALIZED, 0),
+                                  .output = Qwen4ExpFloatBinding(*hc_norm, qwen4exp::QFN_HC_NORMALIZED, 0),
                               }}),
                           cpu);
             graph.addDependency("MTP0_hc_attn_branch_norm", "mtp0_fc");
@@ -442,8 +443,8 @@ namespace
                               .m = M,
                               .n = ShiftedKVWeights::kR,
                               .k = 4 * ShiftedKVWeights::kH,
-                              .a_buffer_id = BufferId::QFN_HC_NORMALIZED,
-                              .c_buffer_id = BufferId::QFN_HC_DOWN,
+                              .a_buffer_id = qwen4exp::QFN_HC_NORMALIZED,
+                              .c_buffer_id = qwen4exp::QFN_HC_DOWN,
                               .force_decode_equivalent_verifier_prefill = true,
                               .verifier_row_range = token_range,
                               .prepared_ref = w.ref_hc_down,
@@ -461,12 +462,12 @@ namespace
                                   .B = w.w_hc_up.get(),
                                   .C = hc_logits,
                                   .hc_residual_down = GEMMStage::HCResidualDownPublication{
-                                      hc_act, BufferId::QFN_HC_DOWN, {}},
+                                      hc_act, qwen4exp::QFN_HC_DOWN, {}},
                                   .m = M,
                                   .n = 4 * ShiftedKVWeights::kH,
                                   .k = ShiftedKVWeights::kR,
-                                  .a_buffer_id = BufferId::QFN_HC_DOWN,
-                                  .c_buffer_id = BufferId::QFN_HC_READ_LOGITS,
+                                  .a_buffer_id = qwen4exp::QFN_HC_DOWN,
+                                  .c_buffer_id = qwen4exp::QFN_HC_READ_LOGITS,
                                   .force_decode_equivalent_verifier_prefill = true,
                                   .verifier_row_range = token_range,
                                   .prepared_ref = w.ref_hc_up,
@@ -484,8 +485,8 @@ namespace
                                   .rows = stage_rows,
                                   .operation = Prim::ResidualDown{
                                       .lowRank = ShiftedKVWeights::kR,
-                                      .input = Qwen4ExpFloatBinding(*hc_down, BufferId::QFN_HC_DOWN, 0),
-                                      .output = Qwen4ExpFloatBinding(*hc_act, BufferId::QFN_HC_DOWN, 0),
+                                      .input = Qwen4ExpFloatBinding(*hc_down, qwen4exp::QFN_HC_DOWN, 0),
+                                      .output = Qwen4ExpFloatBinding(*hc_act, qwen4exp::QFN_HC_DOWN, 0),
                                   }}),
                               cpu);
                 graph.addDependency("MTP0_hc_attn_read_activation", "MTP0_hc_attn_read_down");
@@ -499,8 +500,8 @@ namespace
                                   .m = M,
                                   .n = 4 * ShiftedKVWeights::kH,
                                   .k = ShiftedKVWeights::kR,
-                                  .a_buffer_id = BufferId::QFN_HC_DOWN,
-                                  .c_buffer_id = BufferId::QFN_HC_READ_LOGITS,
+                                  .a_buffer_id = qwen4exp::QFN_HC_DOWN,
+                                  .c_buffer_id = qwen4exp::QFN_HC_READ_LOGITS,
                                   .force_decode_equivalent_verifier_prefill = true,
                                   .verifier_row_range = token_range,
                                   .prepared_ref = w.ref_hc_up,
@@ -516,8 +517,8 @@ namespace
                               .rows = stage_rows,
                               .operation = Prim::ResidualRead{
                                   .hidden = ShiftedKVWeights::kH,
-                                  .normalized = Qwen4ExpFloatBinding(*hc_norm, BufferId::QFN_HC_NORMALIZED, 0),
-                                  .gateLogits = Qwen4ExpFloatBinding(*hc_logits, BufferId::QFN_HC_READ_LOGITS, 0),
+                                  .normalized = Qwen4ExpFloatBinding(*hc_norm, qwen4exp::QFN_HC_NORMALIZED, 0),
+                                  .gateLogits = Qwen4ExpFloatBinding(*hc_logits, qwen4exp::QFN_HC_READ_LOGITS, 0),
                                   .output = Qwen4ExpFloatBinding(*norm_mixed, BufferId::NORMALIZED, 0),
                               }}),
                           cpu);

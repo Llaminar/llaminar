@@ -4,8 +4,10 @@
  */
 
 #include "DeepSeekV4Hyperconnection.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4GraphExtension.h"
 #include "DeepSeekV4HeadMixArithmetic.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -38,7 +40,7 @@ namespace llaminar2
             if (!tensor)
             {
                 throw std::invalid_argument(
-                    "DeepSeek-V4 is missing admitted arena buffer " + std::string(bufferIdName(id)));
+                    "DeepSeek-V4 is missing admitted arena buffer " + std::string(deepseek4::bufferIdName(id)));
             }
             return {*tensor, id};
         }
@@ -67,7 +69,7 @@ namespace llaminar2
             throw std::invalid_argument("DeepSeek-V4 hyper-connection requires its frozen fn projection and trunk");
         const auto &config = core.config();
         const auto &buffers = core.buffers().layer_buffers;
-        TensorBase *mixes = buffers.get(buffers.idFor(BufferId::DSV4_HC_MIXES));
+        TensorBase *mixes = buffers.get(buffers.idFor(deepseek4::DSV4_HC_MIXES));
         if (!mixes)
             throw std::invalid_argument("DeepSeek-V4 is missing admitted DSV4_HC_MIXES");
         const int n = static_cast<int>(fn->tensor->shape()[0]);
@@ -83,10 +85,10 @@ namespace llaminar2
             .n = n,
             .k = k,
             .a_buffer_id = trunk_id,
-            .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
+            .c_buffer_id = buffers.idFor(deepseek4::DSV4_HC_MIXES),
             .force_decode_equivalent_verifier_prefill = config.serving_group_decode ||
-                (device.is_cuda() && config.deepseek_v4_verifier &&
-                 fn == core.weightBindings().deepseek_v4_head.fn && rows > 1 &&
+                (device.is_cuda() && deepseek4::graphExtensionOrDefault(config).verifier &&
+                 fn == deepseek4::headWeightBindings(core.weightBindings()).fn && rows > 1 &&
                  prefill_arithmetic == PrefillProjectionArithmetic::Ordinary),
             .prefill_projection_arithmetic = prefill_arithmetic,
             .prefill_live_rows = std::move(live_rows),
@@ -110,10 +112,11 @@ namespace llaminar2
         if (const auto *active_input = core.activeForwardInputConstruction())
             applyForwardGraphConstructionIntent(graph, *active_input);
         const auto &config = core.config();
-        const auto &model = *config.deepseek_v4;
+        const auto &model = *deepseek4::config(config);
         const auto bindings = core.layerWeightBindingsForGraph(layer_idx);
+        const auto &dsv4_bindings = deepseek4::layerWeightBindings(bindings);
         const bool attention = block == DeepSeekV4ResidualBlock::Attention;
-        const auto &site = attention ? bindings.deepseek_v4.hc_attn : bindings.deepseek_v4.hc_ffn;
+        const auto &site = attention ? dsv4_bindings.hc_attn : dsv4_bindings.hc_ffn;
         const std::string role = attention ? "attn" : "ffn";
         const std::string mix_prefix = prefix + "hc_" + role + "_";
         const auto stage_rows = core.modelExtensionRows(rows, device);
@@ -133,15 +136,15 @@ namespace llaminar2
             .outputEps = model.normEps(),
             .sinkhornIters = model.sinkhornIters(),
             .trunk = {*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)},
-            .mixes = dsv4Buffer(buffers, BufferId::DSV4_HC_MIXES),
+            .mixes = dsv4Buffer(buffers, deepseek4::DSV4_HC_MIXES),
             .scale = dsv4Gain(site.scale, "scale"),
             .base = dsv4Gain(site.base, "base"),
             .gain = dsv4Gain(attention ? bindings.attn_norm : bindings.ffn_norm,
                              attention ? "attn_norm (layer read)" : "ffn_norm (layer read)"),
             .mixed = std::nullopt,
             .output = {*buffers.normalized, buffers.idFor(BufferId::NORMALIZED)},
-            .post = dsv4Buffer(buffers, BufferId::DSV4_HC_POST),
-            .comb = dsv4Buffer(buffers, BufferId::DSV4_HC_COMB),
+            .post = dsv4Buffer(buffers, deepseek4::DSV4_HC_POST),
+            .comb = dsv4Buffer(buffers, deepseek4::DSV4_HC_COMB),
         };
         const std::string terminal = prefix + role + "_norm";
         graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{
@@ -166,11 +169,11 @@ namespace llaminar2
         using Stage = DeepSeekV4PrimitiveStage;
         const FloatBinding trunk{*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)};
         Stage::HCWrite write{
-            .hc = config.deepseek_v4->hcMult(),
+            .hc = deepseek4::config(config)->hcMult(),
             .hidden = config.d_model,
             .block = {*buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)},
-            .post = dsv4Buffer(buffers, BufferId::DSV4_HC_POST),
-            .comb = dsv4Buffer(buffers, BufferId::DSV4_HC_COMB),
+            .post = dsv4Buffer(buffers, deepseek4::DSV4_HC_POST),
+            .comb = dsv4Buffer(buffers, deepseek4::DSV4_HC_COMB),
             .trunk = trunk,
             .output = trunk,
         };
@@ -200,8 +203,9 @@ namespace llaminar2
         if (const auto *active_input = core.activeForwardInputConstruction())
             applyForwardGraphConstructionIntent(graph, *active_input);
         const auto &config = core.config();
-        const auto &model = *config.deepseek_v4;
-        const auto &head = core.weightBindings().deepseek_v4_head;
+        const auto &dsv4_ext = deepseek4::graphExtensionOrDefault(config);
+        const auto &model = *dsv4_ext.config;
+        const auto &head = deepseek4::headWeightBindings(core.weightBindings());
         ActivationBuffers buffers = core.buffers().layer_buffers;
         const bool compact_terminal = trunk_rows == DeepSeekV4TerminalTrunkRows::SelectedRow;
         if (compact_terminal && rows != 1)
@@ -214,10 +218,10 @@ namespace llaminar2
         // A sharded head is lowered into one ingress whose row body is the same at every width, one included. A whole
         // device keeps the standalone projection and needs its decode-equivalent path.
         const bool sharded = config.tp_config && config.tp_config->worldSize() > 1;
-        const bool verifier = device.is_cuda() && config.deepseek_v4_verifier && rows > 1 && !sharded;
+        const bool verifier = device.is_cuda() && dsv4_ext.verifier && rows > 1 && !sharded;
         const auto stage_arithmetic =
             verifier ? PrefillProjectionArithmetic::Ordinary
-                     : deepseek4::headMixStageArithmetic(config.deepseek4_head_mix_arithmetic, rows, device);
+                     : deepseek4::headMixStageArithmetic(dsv4_ext.head_mix_arithmetic, rows, device);
         const std::string mixes = addDeepSeekV4MixGEMM(
             core, graph, "hc_head_mixes", head.fn, hidden, input_buffer_id,
             rows, device, live, stage_arithmetic);
@@ -233,7 +237,7 @@ namespace llaminar2
             .outputEps = model.normEps(),
             .sinkhornIters = model.sinkhornIters(),
             .trunk = {*hidden, input_buffer_id},
-            .mixes = dsv4Buffer(buffers, BufferId::DSV4_HC_MIXES),
+            .mixes = dsv4Buffer(buffers, deepseek4::DSV4_HC_MIXES),
             .scale = dsv4Gain(head.scale, "head scale"),
             .base = dsv4Gain(head.base, "head base"),
             .gain = dsv4Gain(core.modelFinalNormBinding(), "output norm"),
@@ -286,8 +290,8 @@ namespace llaminar2
                 {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount},
                 IntInput(NativeIntInput{device, tokens, count}),
                 IntInput(NativeIntInput{device, positions, count}),
-                {*bank, BufferId::DSV4_IMAGE_BANK},
-                {*map, BufferId::DSV4_IMAGE_ROW_MAP}});
+                {*bank, deepseek4::DSV4_IMAGE_BANK},
+                {*map, deepseek4::DSV4_IMAGE_ROW_MAP}});
         }
         const auto stage_rows = core.modelExtensionRows(rows, device);
         const auto work = device.is_cuda() && stage_rows.liveRows && image
@@ -298,9 +302,9 @@ namespace llaminar2
                                               .mpi_ctx = core.mpiContext().get(),
                                               .rows = stage_rows,
                                               .operation = Stage::HCExpand{
-                                                  config.deepseek_v4->hcMult(),
+                                                  deepseek4::config(config)->hcMult(),
                                                   config.d_model,
-                                                  {*embedding, BufferId::QFN_EMBEDDING_ROWS},
+                                                  {*embedding, BufferId::EMBEDDING_ROWS},
                                                   {*trunk, BufferId::HIDDEN_STATE},
                                                   std::move(image)},
                                               .hcWork = work}),
@@ -339,7 +343,7 @@ namespace llaminar2
             using Borrow = DeepSeekV4TerminalTrunkBorrow;
             auto *const trunk_row = buffers.layer_buffers.get(Borrow::owner);
             auto *const head_row = buffers.layer_buffers.get(BufferId::LM_HEAD_INPUT_ROW);
-            const auto trunk_width = Borrow::words(config.deepseek_v4->hcMult(), config.d_model);
+            const auto trunk_width = Borrow::words(deepseek4::config(config)->hcMult(), config.d_model);
             if (!trunk_row || !head_row || !input.sequence_lengths_device)
                 throw std::invalid_argument("DeepSeek-V4 terminal HC requires retired query scratch, a compact head row and device request length");
             if (!Borrow::fits(trunk_width, trunk_row->rows(), trunk_row->cols()))

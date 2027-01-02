@@ -20,10 +20,13 @@
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
 #include "models/nemochonk/NemoChonkBufferLayout.h"
+#include "models/nemochonk/NemoChonkPlanningGeometry.h"
 #include "models/nemochonk/NemoChonkSchema.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "models/qwen/Qwen2Schema.h"
@@ -83,7 +86,7 @@ size_t checkedMultiply(size_t left, size_t right, std::string_view contribution)
 std::pair<GraphResolverConfig, Qwen4ExpBufferDimensions> qwenLookupGeometry(
     const ModelMemoryProfile &profile, const ActivationGraphMemoryGeometry &geometry, DeviceId device)
 {
-    if (!profile.flash_next || geometry.batch_size <= 0 || geometry.resident_graph_rows <= 0 ||
+    if (!qwen4exp::memoryGeometry(profile) || geometry.batch_size <= 0 || geometry.resident_graph_rows <= 0 ||
         geometry.mtp_target_query_rows <= 0)
         throw std::invalid_argument("QFN lookup geometry requires exact metadata and positive admitted rows");
     if (geometry.context_tokens <= 0)
@@ -285,10 +288,13 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
 
     // Admission must start from the same model schema as the participant graph.
     // DeepSeek shares the MoE roles, not the hybrid decoder's attention or GDN roots.
-    const bool is_nemochonk = profile.nemochonk || (profile.architecture == "nemochonk");
-    const bool hybrid = !profile.deepseek_v4 && !is_nemochonk && (profile.flash_next ||
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    const auto *dsv4 = deepseek4::memoryGeometry(profile);
+    const auto *nemo = nemochonk::memoryGeometry(profile);
+    const bool is_nemochonk = nemo || (profile.architecture == "nemochonk");
+    const bool hybrid = !dsv4 && !is_nemochonk && (qfn ||
         hasHybridRecurrentLayer(profile, 0, std::max(0, profile.n_layers - 1)));
-    GraphSchema schema = profile.deepseek_v4 ? DeepSeekV4SchemaFactory{}.createSchema()
+    GraphSchema schema = dsv4 ? DeepSeekV4SchemaFactory{}.createSchema()
         : is_nemochonk ? NemoChonkSchemaFactory{}.createSchema()
         : !hybrid ? Qwen2SchemaFactory{}.createSchema()
         : profile.expert_count > 0 ? Qwen35MoESchemaFactory{}.createSchema() : Qwen35SchemaFactory{}.createSchema();
@@ -312,7 +318,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         formulas["attn_output_dim"] = std::max(query_columns, inner);
         formulas["mtp_attn_output_dim"] = std::max(formulas.at("mtp_q_dim"), formulas.at("attn_output_dim"));
     }
-    if ((hybrid || profile.deepseek_v4) && profile.expert_count > 0)
+    if ((hybrid || dsv4) && profile.expert_count > 0)
     {
         const bool projection = geometry.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns;
         if (projection && !device.is_gpu())
@@ -329,16 +335,16 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         formulas["moe_activation_rows"] = std::max(rows,
             geometry.retained_mtp_candidate_rows > 0 ? target_rows : size_t{1});
     }
-    if (profile.flash_next)
+    if (qfn)
     {
         const auto [unused, dimensions] = qwenLookupGeometry(profile, geometry, device);
-        applyQwen4ExpBufferLayout(schema, *profile.flash_next, dimensions);
-        applyQwen4ExpBufferGeometry(resolver, *profile.flash_next, dimensions);
+        applyQwen4ExpBufferLayout(schema, *qfn, dimensions);
+        applyQwen4ExpBufferGeometry(resolver, *qfn, dimensions);
     }
     if (geometry.routed_projection_workspace ==
         RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard)
     {
-        if (!profile.deepseek_v4 || !device.is_cuda() || geometry.total_shards < 2 ||
+        if (!dsv4 || !device.is_cuda() || geometry.total_shards < 2 ||
             geometry.routed_compute_policy != RoutedExpertComputePolicy::TensorSharded ||
             geometry.retained_mtp_candidate_rows != 0)
             throw std::invalid_argument("DeepSeek-V4 native routed arena requires its original ordinary CUDA shard");
@@ -346,11 +352,11 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         fragments.bindSchema(schema);
         fragments.bindResolver(resolver);
     }
-    if (profile.nemochonk)
+    if (nemo)
     {
         if (geometry.context_tokens <= 0)
             throw std::invalid_argument("NemoChonk activation admission requires explicit runtime context capacity");
-        const auto &model = *profile.nemochonk;
+        const auto &model = *nemo;
         applyNemoChonkBufferLayout(schema);
         applyNemoChonkBufferGeometry(resolver, model, {.shards = geometry.total_shards,
             .context_tokens = geometry.context_tokens, .rows = static_cast<int>(resolver.seq_len),
@@ -416,12 +422,12 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
             .snapshot_slots = nemoChonkSnapshotSlots(static_cast<int>(geometry.retained_mtp_candidate_rows)),
             .paged_state = geometry.paged_serving_state});
     }
-    if (profile.deepseek_v4)
+    if (dsv4)
     {
         if (geometry.context_tokens <= 0)
             throw std::invalid_argument("DeepSeek-V4 activation admission requires explicit runtime context capacity");
         const int last_layer = geometry.last_layer >= 0 ? geometry.last_layer : profile.mainLayerCount() - 1;
-        const auto dsv4_slice = profile.deepseek_v4->slice(geometry.first_layer, last_layer);
+        const auto dsv4_slice = dsv4->slice(geometry.first_layer, last_layer);
         applyDeepSeekV4BufferLayout(schema,
             deepSeekV4PromptImageLayout(dsv4_slice.image_bank_rows != 0, geometry.total_shards,
                 promptEmbeddingPublication(geometry)),
@@ -447,10 +453,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
     auto layout = GraphArenaStorageLayout::resolve(schema, resolver, {
         .full_prefill_kv_handoff = geometry.replicated_dense_decode,
         .terminal_hidden_rows = retained_mtp ? std::max({static_cast<size_t>(geometry.batch_size), target_rows, static_cast<size_t>(std::max(0, geometry.serving_pair_rows))}) : 0,
-        .terminal_hidden_columns = retained_mtp ? (profile.flash_next
-            ? static_cast<size_t>(profile.flash_next->residual_width)
-            : profile.deepseek_v4 ? static_cast<size_t>(profile.deepseek_v4->hc) * profile.d_model
-            : static_cast<size_t>(profile.d_model)) : 0});
+        .terminal_hidden_columns = retained_mtp ? static_cast<size_t>(profile.residualWidth()) : 0});
     // Diagnostic mirror of DeviceGraphOrchestrator's arena registration log:
     // admission and allocation must name one identical root inventory.
     for (const auto &entry : layout.entries())
@@ -530,7 +533,7 @@ size_t ActivationMemoryEstimator::estimate(
 
     if (device.is_cpu())
         return declareCPUStorage(profile, geometry, device).cpuPhysicalBytes();
-    if (profile.deepseek_v4)
+    if (deepseek4::memoryGeometry(profile))
         return deepSeekV4DeviceArenaBytes(profile, geometry, device);
 
     size_t bytes = estimate(
@@ -782,12 +785,12 @@ size_t ActivationMemoryEstimator::estimate(
                 device, "MoE canonical root"), "MoE canonical root");
         }
     }
-    if (profile.flash_next)
+    if (const auto *qfn = qwen4exp::memoryGeometry(profile))
     {
         const auto [resolver, dimensions] = qwenLookupGeometry(profile, geometry, device);
         const Qwen35MoESchemaFactory common_factory;
         bytes = checkedAdd(bytes, qwen4ExpArenaExtensionBytes(common_factory.createSchema(), resolver,
-            *profile.flash_next, dimensions), "Flash Next declared arena/state extensions");
+            *qfn, dimensions), "Flash Next declared arena/state extensions");
     }
     return bytes;
 }
@@ -795,7 +798,8 @@ size_t ActivationMemoryEstimator::estimate(
 std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMemoryProfile &profile,
     const ActivationGraphMemoryGeometry &geometry, DeviceId device)
 {
-    if (!profile.deepseek_v4 || !device.is_gpu() || geometry.context_tokens <= 0)
+    const auto *dsv4_geom = deepseek4::memoryGeometry(profile);
+    if (!dsv4_geom || !device.is_gpu() || geometry.context_tokens <= 0)
         throw std::invalid_argument("DeepSeek-V4 device arena admission requires its GPU participant and context");
     // Exactly the roots DeviceGraphOrchestrator registers: the production
     // schema (shared MoE roots without GDN, widened trunk, every DeepSeek-V4
@@ -828,7 +832,7 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
     // The declared roots must be exactly the inventory admission prices
     // elsewhere (deepSeekV4ArenaExtensionBytes minus the widened trunk).
     const int last_layer = geometry.last_layer >= 0 ? geometry.last_layer : profile.mainLayerCount() - 1;
-    const auto dsv4_slice = profile.deepseek_v4->slice(geometry.first_layer, last_layer);
+    const auto dsv4_slice = dsv4_geom->slice(geometry.first_layer, last_layer);
     const std::size_t trunk = checkedMultiply(2u * static_cast<size_t>(rows),
         checkedMultiply(dsv4_slice.hc - 1u, dsv4_slice.hidden, "trunk"), "trunk") * sizeof(float);
     const auto banks = dsv4_slice.withIndexerStorage(geometry.indexer_storage);
@@ -861,7 +865,7 @@ std::size_t ActivationMemoryEstimator::immutableLookupArenaBytes(const ModelMemo
     if (!geometry.ngram_lookup)
         throw std::invalid_argument("Ngram execution contract is required for lookup arena candidate projection");
     const auto [resolver, dimensions] = qwenLookupGeometry(profile, geometry, device);
-    auto bytes=qwen4ExpLookupArenaBytes(resolver, *profile.flash_next, dimensions);
+    auto bytes=qwen4ExpLookupArenaBytes(resolver, *qwen4exp::memoryGeometry(profile), dimensions);
     if(device.is_gpu() && geometry.local_hot_terminal_observation &&
         geometry.ngram_lookup==ImmutableRowLookupExecution::AdaptiveGPUCache)
         bytes=checkedAdd(bytes,qwen4exp::local_hot::terminalObservationBytes(

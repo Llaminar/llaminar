@@ -54,6 +54,7 @@
 
 #include "collective/NativeCollectiveQualifiedLimits.h"
 #include "OrchestrationRunnerInternal.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "planning/ServingPoolAgreement.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/serving/GPUServingPooledTier.h" // Completes a type that the runner owns.
@@ -3317,7 +3318,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                                         std::to_string(serving_geometry.page_tokens));
                     if (std::string geometry_error; !serving_geometry.aligned(&geometry_error))
                         return setError("Serving on the GPU is refused: " + geometry_error);
-                    const int tier_layers = profile.deepseek_v4 ? profile.mainLayerCount() : attention_layers;
+                    const int tier_layers = deepseek4::memoryGeometry(profile) ? profile.mainLayerCount() : attention_layers;
                     if (std::string refusal; !resolveGPULowerTier(prefix, tier_layers, serving_geometry.page_tokens, participant.mtp_enabled, 1, lower_tier, refusal)) return setError(refusal);
                     const int drafts = plan_.speculation ? gpuServingDrafts(plan_.speculation->comparisons())
                         : gpuServingDrafts(resolveMTPRetainedDraftCapacity(plan_.runtime.mtp));
@@ -3498,7 +3499,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         }
 
         std::optional<VisionTowerMemoryDemand> vision_demand;
-        if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+        if (deepseek4::memoryGeometry(profile) && !config_.mmproj_path.empty())
         {
             try
             {

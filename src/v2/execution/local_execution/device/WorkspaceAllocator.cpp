@@ -524,7 +524,7 @@ namespace llaminar2
                 // A name such as lm_head_allgather does not turn their scratch
                 // into the projection's selected-one-row prefill workspace.
                 const bool is_lm_head =
-                    !isCollectiveComputeStageType(node->stage->type()) &&
+                    !node->stage->isCollectiveStage() &&
                     ((lowered_name == "lm_head") ||
                      (lowered_name.find("lm_head") != std::string::npos));
 

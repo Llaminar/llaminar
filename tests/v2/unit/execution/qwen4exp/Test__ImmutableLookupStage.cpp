@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <optional>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 namespace
@@ -113,9 +114,9 @@ TEST(ImmutableLookupStage, RAMAndMmapRetainedLiveRowsUseTheSameNativeSource)
         auto *indices=reinterpret_cast<std::int64_t *>(ids.raw_mutable_data());
         auto *live=static_cast<std::int32_t *>(control.raw_mutable_data());
         ImmutableLookupStage stage({.rows={rows,Qwen4ExpIntBinding(control,BufferId::PREFILL_CHUNK_GEOMETRY)},
-            .ids={ids,BufferId::QFN_NGRAM_ROW_IDS},
-            .output={output,BufferId::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=width,
-            .rowBytes=width*sizeof(float),.storage=ImmutableLookupStage::CPUStorage{table,{native,BufferId::QFN_NGRAM_NATIVE_ROWS}}});
+            .ids={ids,qwen4exp::QFN_NGRAM_ROW_IDS},
+            .output={output,qwen4exp::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=width,
+            .rowBytes=width*sizeof(float),.storage=ImmutableLookupStage::CPUStorage{table,{native,qwen4exp::QFN_NGRAM_NATIVE_ROWS}}});
         std::uint64_t requested=0;
         for(int count:{5,1,0,3,2,5})
         {
@@ -155,9 +156,9 @@ TEST(ImmutableLookupStage, CPUPerfStatsPublishExactNativeWorkAndStorageMode)
         std::fill_n(indices,capacity*heads,3);
         auto *count=static_cast<std::int32_t *>(live.raw_mutable_data());
         ImmutableLookupStage stage({.rows={capacity,Qwen4ExpIntBinding(live,BufferId::PREFILL_CHUNK_GEOMETRY)},
-            .ids={ids,BufferId::QFN_NGRAM_ROW_IDS},
-            .output={output,BufferId::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=width,
-            .rowBytes=width*sizeof(float),.storage=ImmutableLookupStage::CPUStorage{table,{native,BufferId::QFN_NGRAM_NATIVE_ROWS}}});
+            .ids={ids,qwen4exp::QFN_NGRAM_ROW_IDS},
+            .output={output,qwen4exp::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=width,
+            .rowBytes=width*sizeof(float),.storage=ImmutableLookupStage::CPUStorage{table,{native,qwen4exp::QFN_NGRAM_NATIVE_ROWS}}});
         for(const int rows:{5,1,0}){*count=rows;ASSERT_TRUE(stage.execute(&context));}
         auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),7u);
         const auto value=[&](const char *name)
@@ -200,9 +201,9 @@ TEST(ImmutableLookupStage, AdaptiveProviderServesLiveRowsAndPreservesNativeSuffi
         INT32Tensor ids({capacity*heads*2}),native({capacity*heads*width}),control({1});FP32Tensor output({capacity,heads*width},DeviceId::cpu());
         auto *indices=reinterpret_cast<std::int64_t *>(ids.raw_mutable_data());auto *live=static_cast<std::int32_t *>(control.raw_mutable_data());
         ImmutableLookupStage stage({.rows={capacity,Qwen4ExpIntBinding(control,BufferId::PREFILL_CHUNK_GEOMETRY)},
-            .ids={ids,BufferId::QFN_NGRAM_ROW_IDS},.output={output,BufferId::QFN_PLE_EMBEDDING},
+            .ids={ids,qwen4exp::QFN_NGRAM_ROW_IDS},.output={output,qwen4exp::QFN_PLE_EMBEDDING},
             .format=TensorType::FP32,.rowElements=width,.rowBytes=width*sizeof(float),
-            .storage=ImmutableLookupStage::CPUStorage{provider,{native,BufferId::QFN_NGRAM_NATIVE_ROWS}}});
+            .storage=ImmutableLookupStage::CPUStorage{provider,{native,qwen4exp::QFN_NGRAM_NATIVE_ROWS}}});
         const auto identity=stage.graphCaptureVariantSignature();std::uint64_t total=0;
         for(const int count:{5,1,0,3,2,5})
         {
@@ -239,7 +240,7 @@ TEST(ImmutableLookupStage, AdaptiveStageRejectsLargerResponseCapacityBeforeExecu
 {
     Source source;auto provider=source.openAdaptive(0,16);
     INT32Tensor ids({2*16*2}),native({2*16*8});FP32Tensor output({2,16*8},DeviceId::cpu());
-    EXPECT_THROW((void)ImmutableLookupStage({.rows={2},.ids={ids,BufferId::QFN_NGRAM_ROW_IDS},
-        .output={output,BufferId::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=8,.rowBytes=32,
-        .storage=ImmutableLookupStage::CPUStorage{provider,{native,BufferId::QFN_NGRAM_NATIVE_ROWS}}}),std::invalid_argument);
+    EXPECT_THROW((void)ImmutableLookupStage({.rows={2},.ids={ids,qwen4exp::QFN_NGRAM_ROW_IDS},
+        .output={output,qwen4exp::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=8,.rowBytes=32,
+        .storage=ImmutableLookupStage::CPUStorage{provider,{native,qwen4exp::QFN_NGRAM_NATIVE_ROWS}}}),std::invalid_argument);
 }

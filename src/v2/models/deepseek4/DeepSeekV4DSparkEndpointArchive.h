@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4DrafterContextLayout.h"
 #include "backends/BackendManager.h"
 #include "backends/ExplicitGPUStream.h"
@@ -76,7 +77,7 @@ public:
     [[nodiscard]] static DeepSeekV4DSparkEndpointArchive fromArena(BufferArena &arena, const PrefixPayloadLayout &live)
     {
         require(live.drafter_endpoint.has_value(), "prefix layout declares no drafter endpoint");
-        DeepSeekV4DSparkEndpointArchive archive(live.device, live.drafter_endpoint->geometry(), arena.getSharedTensor(BufferId::DSPARK_RING));
+        DeepSeekV4DSparkEndpointArchive archive(live.device, live.drafter_endpoint->geometry(), arena.getSharedTensor(deepseek4::DSPARK_RING));
         archive.arena_ = &arena;
         return archive;
     }
@@ -186,7 +187,7 @@ private:
         if (copied != bytes) throw std::logic_error("DeepSeek-V4 DSpark compact endpoint copy extent changed");
         if (exporting) return;
         if (gpu) TransferEngine::publishDeviceWrite(ring_.get(), participant_, stream);
-        else if (arena_) arena_->markWritten(BufferId::DSPARK_RING, participant_, nullptr);
+        else if (arena_) arena_->markWritten(deepseek4::DSPARK_RING, participant_, nullptr);
     }
 
     DeviceId participant_;

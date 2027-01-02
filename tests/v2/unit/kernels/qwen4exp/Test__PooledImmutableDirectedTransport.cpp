@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 namespace {
 /** @brief Reader bindings must expose only the actual original native endpoints. */
@@ -330,7 +331,7 @@ TEST(PooledImmutableDirectedTransport, SourceReaderFrameDeclarativeDependencyRep
         auto control=std::make_shared<INT32Tensor>(std::vector<size_t>{16});
         BufferArena arena;
         EXPECT_THROW(qwen4exp::detail::checkedReplicatedReaderSourceFrame(arena,frame.get()),std::logic_error);
-        ASSERT_TRUE(arena.registerExternalBuffer(BufferId::QFN_POOLED_COORDINATOR_FRAME,frame));
+        ASSERT_TRUE(arena.registerExternalBuffer(qwen4exp::QFN_POOLED_COORDINATOR_FRAME,frame));
         ASSERT_TRUE(arena.registerExternalBuffer(BufferId::MTP_GENERATION_CONTROL,control));
         EXPECT_EQ(qwen4exp::detail::checkedReplicatedReaderSourceFrame(arena,frame.get()),frame.get());
         EXPECT_THROW(qwen4exp::detail::checkedReplicatedReaderSourceFrame(arena,foreign.get()),std::logic_error);
@@ -341,7 +342,7 @@ TEST(PooledImmutableDirectedTransport, SourceReaderFrameDeclarativeDependencyRep
                 auto contract=qwen4exp::detail::replicatedReaderPhaseContract(action,BufferId::MTP_NORM_HIDDEN,{});
                 if(old_contract){contract=StageBufferContract::build();contract.addPreallocatedInOut(BufferId::MTP_GENERATION_CONTROL,"INT32");}
                 ComputeGraph graph;
-                auto producer=StageBufferContract::build();producer.addOutput(BufferId::QFN_POOLED_COORDINATOR_FRAME,"INT8");
+                auto producer=StageBufferContract::build();producer.addOutput(qwen4exp::QFN_POOLED_COORDINATOR_FRAME,"INT8");
                 graph.addNode("original_source_frame",std::make_unique<ReaderContractReplayStage>(device,std::move(producer)),device);
                 graph.addNode("source_header",std::make_unique<ReaderContractReplayStage>(device,std::move(contract),true),device);
                 graph.addDependency("source_header","original_source_frame");
@@ -363,7 +364,7 @@ TEST(PooledImmutableDirectedTransport, SourceReaderFrameDeclarativeDependencyRep
         for(const auto action:{rr::Action::AcceptResultHeader,rr::Action::AcknowledgeResult}){
             const auto contract=qwen4exp::detail::replicatedReaderPhaseContract(action,BufferId::MTP_NORM_HIDDEN,{});
             const auto reads=contract.allArenaReads();
-            EXPECT_TRUE(std::none_of(reads.begin(),reads.end(),[](const auto& row){return row.id==BufferId::QFN_POOLED_COORDINATOR_FRAME;}));
+            EXPECT_TRUE(std::none_of(reads.begin(),reads.end(),[](const auto& row){return row.id==qwen4exp::QFN_POOLED_COORDINATOR_FRAME;}));
         }
     }
 }
@@ -404,19 +405,19 @@ TEST(PooledImmutableDirectedTransport, RemoteOnlySourceRootRegistration){
                     // Checked standard indexing retains the original absent-local
                     // projection failure, without manufacturing a local owner.
                     EXPECT_EQ(owners.at(coordinate).allocator(),source);++local_calls;
-                    EXPECT_TRUE(root(BufferId::QFN_POOLED_OWNER_CACHE));
-                    EXPECT_TRUE(root(BufferId::QFN_POOLED_OWNER_FRAME));
-                    EXPECT_TRUE(root(BufferId::QFN_POOLED_OWNER_NATIVE));
+                    EXPECT_TRUE(root(qwen4exp::QFN_POOLED_OWNER_CACHE));
+                    EXPECT_TRUE(root(qwen4exp::QFN_POOLED_OWNER_FRAME));
+                    EXPECT_TRUE(root(qwen4exp::QFN_POOLED_OWNER_NATIVE));
                 };
                 if(!has_local)EXPECT_THROW(local(geometry.parameters().local_owner),std::out_of_range);
                 qwen4exp::detail::bindOriginalPooledSourceGraphRoots(geometry,local,[&]{
-                    ++coordinator_calls;EXPECT_TRUE(root(BufferId::QFN_POOLED_COORDINATOR_POLICY));
-                    EXPECT_TRUE(root(BufferId::QFN_POOLED_COORDINATOR_FRAME));EXPECT_TRUE(root(BufferId::QFN_POOLED_COORDINATOR_NATIVE));
-                },[&]{++source_calls;EXPECT_TRUE(root(BufferId::QFN_POOLED_SOURCE_FRAME));EXPECT_TRUE(root(BufferId::QFN_POOLED_SOURCE_NATIVE));});
+                    ++coordinator_calls;EXPECT_TRUE(root(qwen4exp::QFN_POOLED_COORDINATOR_POLICY));
+                    EXPECT_TRUE(root(qwen4exp::QFN_POOLED_COORDINATOR_FRAME));EXPECT_TRUE(root(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE));
+                },[&]{++source_calls;EXPECT_TRUE(root(qwen4exp::QFN_POOLED_SOURCE_FRAME));EXPECT_TRUE(root(qwen4exp::QFN_POOLED_SOURCE_NATIVE));});
                 EXPECT_EQ(local_calls,has_local?1u:0u);EXPECT_EQ(coordinator_calls,1u);EXPECT_EQ(source_calls,1u);
-                EXPECT_EQ(arena.isRegistered(BufferId::QFN_POOLED_OWNER_FRAME),has_local);
-                EXPECT_TRUE(arena.isRegistered(BufferId::QFN_POOLED_COORDINATOR_FRAME));
-                EXPECT_TRUE(arena.isRegistered(BufferId::QFN_POOLED_SOURCE_FRAME));
+                EXPECT_EQ(arena.isRegistered(qwen4exp::QFN_POOLED_OWNER_FRAME),has_local);
+                EXPECT_TRUE(arena.isRegistered(qwen4exp::QFN_POOLED_COORDINATOR_FRAME));
+                EXPECT_TRUE(arena.isRegistered(qwen4exp::QFN_POOLED_SOURCE_FRAME));
             }
         }
 }
@@ -680,12 +681,12 @@ TEST(PooledImmutableDirectedTransport, NativeRequestCompletionSubspanKeepsOrigin
 {
     const auto root = std::make_shared<INT8Tensor>(std::vector<std::size_t>{256});
     const q::PooledNativeTransferSpan original(q::PooledNativeTensorSpan{
-        root, BufferId::QFN_POOLED_COORDINATOR_FRAME, 32, 128});
+        root, qwen4exp::QFN_POOLED_COORDINATOR_FRAME, 32, 128});
     for (int replay = 0; replay < 20; ++replay)
     {
         const auto field = original.subspan(16, 64).subspan(8, 24);
         const q::PooledNativeTransferSpan expected(q::PooledNativeTensorSpan{
-            root, BufferId::QFN_POOLED_COORDINATOR_FRAME, 56, 24});
+            root, qwen4exp::QFN_POOLED_COORDINATOR_FRAME, 56, 24});
         EXPECT_TRUE(field.sameOwner(original));
         EXPECT_EQ(field.offset(), 56u);
         EXPECT_EQ(field.bytes(), 24u);

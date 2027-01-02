@@ -21,6 +21,7 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 /** @brief Abort a native diagnostic on any failed infrastructure operation. */
@@ -56,12 +57,12 @@ void prove(DeviceId device, bool outerLedger = false){
    for(TensorBase*t:std::array<TensorBase*,11>{&acceptedTokens,&priorTokens,&frozen,&tokens,&retainedTokens,&counters,&controls,&acceptedConv,&priorConv,&normalized,&retainedNorm}){TransferEngine::prepareDeviceInput(t,device,stream);TransferEngine::requireDeviceInput(t,device,stream);}
    auto*deviceControls=static_cast<int*>(controls.gpu_data_ptr());
    Stage::Params params{.device_id=device,.operation=Stage::Operation::SnapshotPrior,.requests=1,.requestIndex=0,.rowCapacity=m,.channels=channels,
-    .liveCounts=Qwen4ExpNativeIntInput{device,deviceControls,1},.transactionLiveCounts={frozen,BufferId::QFN_PLE_TRANSACTION_LIVE},
-    .acceptedTokens={acceptedTokens,BufferId::QFN_PLE_TOKEN_HISTORY},.priorTokens={priorTokens,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY},.retainedTokens={retainedTokens,BufferId::QFN_PLE_RETAINED_TOKENS},
+    .liveCounts=Qwen4ExpNativeIntInput{device,deviceControls,1},.transactionLiveCounts={frozen,qwen4exp::QFN_PLE_TRANSACTION_LIVE},
+    .acceptedTokens={acceptedTokens,qwen4exp::QFN_PLE_TOKEN_HISTORY},.priorTokens={priorTokens,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY},.retainedTokens={retainedTokens,qwen4exp::QFN_PLE_RETAINED_TOKENS},
     .tokens=Qwen4ExpNativeIntInput{device,static_cast<int*>(tokens.gpu_data_ptr()),std::size_t(m)},
-    .acceptedConvolution={acceptedConv,BufferId::QFN_PLE_CONV_HISTORY},.priorConvolution={priorConv,BufferId::QFN_PLE_PRIOR_CONV_HISTORY},
-    .normalized={normalized,BufferId::QFN_PLE_NORMALIZED},.retainedNormalized={retainedNorm,BufferId::QFN_PLE_RETAINED_NORMALIZED},
-    .copiedBytes={counters,BufferId::QFN_PLE_TRANSACTION_COPY_BYTES},.verifierOrigins=RequestRowOrigins::fixedStride(0,m)};
+    .acceptedConvolution={acceptedConv,qwen4exp::QFN_PLE_CONV_HISTORY},.priorConvolution={priorConv,qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY},
+    .normalized={normalized,qwen4exp::QFN_PLE_NORMALIZED},.retainedNormalized={retainedNorm,qwen4exp::QFN_PLE_RETAINED_NORMALIZED},
+    .copiedBytes={counters,qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES},.verifierOrigins=RequestRowOrigins::fixedStride(0,m)};
    Stage snapshot(params);params.operation=Stage::Operation::RetainCandidates;params.copiedBytes.byteOffset=8;Stage retain(params);
    snapshot.setGPUStream(stream);retain.setGPUStream(stream);
    const auto beforePrepare=snapshot.graphCaptureVariantSignature();
@@ -82,21 +83,21 @@ void prove(DeviceId device, bool outerLedger = false){
    outerParams.verifier_state_stages = {&retain};
    MTPSpeculativeStatePublicationStage outer(outerParams);
    auto outerPlan = qfn_outer_publication_test::plan(outer, {
-       {BufferId::QFN_PLE_TOKEN_HISTORY, &acceptedTokens},
-       {BufferId::QFN_PLE_CONV_HISTORY, &acceptedConv},
-       {BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY, &priorTokens},
-       {BufferId::QFN_PLE_PRIOR_CONV_HISTORY, &priorConv},
-       {BufferId::QFN_PLE_TRANSACTION_LIVE, &frozen},
-       {BufferId::QFN_PLE_RETAINED_TOKENS, &retainedTokens},
-       {BufferId::QFN_PLE_RETAINED_NORMALIZED, &retainedNorm}});
+       {qwen4exp::QFN_PLE_TOKEN_HISTORY, &acceptedTokens},
+       {qwen4exp::QFN_PLE_CONV_HISTORY, &acceptedConv},
+       {qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY, &priorTokens},
+       {qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY, &priorConv},
+       {qwen4exp::QFN_PLE_TRANSACTION_LIVE, &frozen},
+       {qwen4exp::QFN_PLE_RETAINED_TOKENS, &retainedTokens},
+       {qwen4exp::QFN_PLE_RETAINED_NORMALIZED, &retainedNorm}});
    if (outerLedger)
    {
        qfn_outer_publication_test::rejectUnrelatedRead(outer);
        ASSERT_EQ(outerPlan.outputs.size(), 2u);
        ASSERT_EQ(outerPlan.retained_parent_inputs.size(), 5u);
        EXPECT_THROW(qfn_outer_publication_test::plan(outer, {
-           {BufferId::QFN_PLE_TOKEN_HISTORY, &acceptedTokens},
-           {BufferId::QFN_PLE_CONV_HISTORY, &acceptedConv}}), std::logic_error);
+           {qwen4exp::QFN_PLE_TOKEN_HISTORY, &acceptedTokens},
+           {qwen4exp::QFN_PLE_CONV_HISTORY, &acceptedConv}}), std::logic_error);
        qfn_outer_publication_test::rejectMissingWrites(worker, device, stream, outerPlan, [&] {
            require(retain.restoreVerifierStateCaptureRowFromDeviceIndex(std::span<const int>(deviceControls, controls.numel()).subspan(1), stream),
                "PLE negative outer hook failed without a ledger diagnostic");

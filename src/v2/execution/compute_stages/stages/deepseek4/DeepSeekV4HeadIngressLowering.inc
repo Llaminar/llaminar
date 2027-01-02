@@ -68,7 +68,7 @@ namespace
             {
                 require((rows.countOwner() ? tape_->rows && *tape_->rows == rows.captureIdentity()
                                            : !tape_->rows && tape_->window >= rows.physicalRows()) &&
-                    tape_->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && tape_->root.tensor &&
+                    tape_->root.buffer == deepseek4::DSPARK_CONTEXT_CAPTURE && tape_->root.tensor &&
                     tape_->window > 0 && tape_->ordinal >= 0 && tape_->ordinal < tape_->layers &&
                     tape_->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(tape_->window),
                         static_cast<std::size_t>(tape_->layers) * w.hidden},
@@ -81,7 +81,8 @@ namespace
                 codesCount_ = static_cast<std::size_t>(mix_.m) * mix_.k;
         }
 
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_HC_READ; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_HC_READ"; }
         bool isCollectiveStage() const override { return prior_.cohort.has_value(); }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override

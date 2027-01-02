@@ -7,6 +7,7 @@
  */
 #include "Qwen4ExpSidecarFixture.h"
 #include "models/qwen4exp/Qwen4ExpSidecarManifest.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "kernels/qwen4exp/Qwen4ExpCheckpointGeometry.h"
@@ -34,11 +35,12 @@ TEST(Qwen4ExpPredictorProfile, SeparateDenseSourcePreservesMainAndProjectsExactC
     const auto before = ModelMemoryProfile::fromGGUF(f.main);
     const auto profile = ModelMemoryProfile::fromGGUF(f.main, f.predictor, SharedPredictorMaterialization::Active);
     EXPECT_EQ(profile.n_layers, 48); EXPECT_EQ(profile.mainLayerCount(), 48); EXPECT_EQ(profile.totalLayerCount(), 49);
-    ASSERT_TRUE(profile.flash_next_predictor);
-    EXPECT_EQ(profile.flash_next_predictor->attention, Qwen4ExpPredictorAttention::Dense);
-    EXPECT_EQ(profile.flash_next_predictor->hidden_norm, Qwen4ExpPredictorHiddenNorm::PerBranch);
-    EXPECT_EQ(profile.flash_next_predictor->source, Qwen4ExpPredictorSource::SharedGGUF);
-    EXPECT_EQ(profile.flash_next_predictor->source_layer, 48u);
+    const auto &pred = qwen4exp::predictorMetadata(profile);
+    ASSERT_TRUE(pred);
+    EXPECT_EQ(pred->attention, Qwen4ExpPredictorAttention::Dense);
+    EXPECT_EQ(pred->hidden_norm, Qwen4ExpPredictorHiddenNorm::PerBranch);
+    EXPECT_EQ(pred->source, Qwen4ExpPredictorSource::SharedGGUF);
+    EXPECT_EQ(pred->source_layer, 48u);
     EXPECT_EQ(f.main.metadata.at("qwen4exp.block_count").asUInt64Checked(), 48u); EXPECT_EQ(f.main.tensors.size(), before.tensors.size());
     EXPECT_EQ(profile.embeddingBytes(), before.embeddingBytes()); EXPECT_EQ(profile.lmHeadBytes(), before.lmHeadBytes());
     EXPECT_EQ(profile.tensors.size(), before.tensors.size() + 28);
@@ -90,7 +92,7 @@ TEST(Qwen4ExpPredictorProfile, AdmittedSourceWithMTPDisabledHasNoPredictorMateri
     const auto main = ModelMemoryProfile::fromGGUF(f.main);
     const auto inactive = ModelMemoryProfile::fromGGUF(f.main, f.predictor, SharedPredictorMaterialization::Inactive);
     EXPECT_EQ(inactive.total_native_bytes, main.total_native_bytes); EXPECT_EQ(inactive.tensors.size(), main.tensors.size());
-    EXPECT_EQ(inactive.weightBytesForLayers(48,48), 0u); ASSERT_TRUE(inactive.flash_next_predictor);
+    EXPECT_EQ(inactive.weightBytesForLayers(48,48), 0u); ASSERT_TRUE(qwen4exp::predictorMetadata(inactive));
     for (auto device : {DeviceId{DeviceType::CPU,1}, DeviceId::cuda(0), DeviceId::rocm(0)})
     {
         const auto value = estimate(inactive, device, MTPStateRole::Disabled);
@@ -109,12 +111,12 @@ TEST(Qwen4ExpPredictorProfile, DenseAndSparsePredictorsHaveDistinctTypedAuxiliar
     auto ratios = f.predictor.metadata.at("qwen4exp.attention.compress_ratios").asUInt64Array(); ratios.back() = 4;
     f.predictor.metadata["qwen4exp.attention.compress_ratios"] = qwen4Array(GGUFValueType::UINT64, ratios);
     auto sparse = ModelMemoryProfile::fromGGUF(f.main, f.predictor, SharedPredictorMaterialization::Active);
-    EXPECT_EQ(dense.flashNextLayerKind(0), Qwen4ExpLayerKind::GDN);
-    EXPECT_EQ(dense.flashNextLayerKind(3), Qwen4ExpLayerKind::QSA);
-    EXPECT_EQ(dense.flashNextLayerKind(48), Qwen4ExpLayerKind::Dense);
-    EXPECT_EQ(sparse.flashNextLayerKind(48), Qwen4ExpLayerKind::QSA);
-    EXPECT_EQ(dense.flashNextSparseLayerCount(0,48), 12u); EXPECT_EQ(sparse.flashNextSparseLayerCount(0,48), 13u);
-    EXPECT_EQ(dense.flashNextSparseLayerCount(48,48), 0u); EXPECT_EQ(sparse.flashNextSparseLayerCount(48,48), 1u);
+    EXPECT_EQ(qwen4exp::layerKind(dense, 0), Qwen4ExpLayerKind::GDN);
+    EXPECT_EQ(qwen4exp::layerKind(dense, 3), Qwen4ExpLayerKind::QSA);
+    EXPECT_EQ(qwen4exp::layerKind(dense, 48), Qwen4ExpLayerKind::Dense);
+    EXPECT_EQ(qwen4exp::layerKind(sparse, 48), Qwen4ExpLayerKind::QSA);
+    EXPECT_EQ(qwen4exp::sparseLayerCount(dense, 0,48), 12u); EXPECT_EQ(qwen4exp::sparseLayerCount(sparse, 0,48), 13u);
+    EXPECT_EQ(qwen4exp::sparseLayerCount(dense, 48,48), 0u); EXPECT_EQ(qwen4exp::sparseLayerCount(sparse, 48,48), 1u);
     for (auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
     {
         const auto d = estimate(dense, device, MTPStateRole::PredictorOwner);
@@ -150,18 +152,23 @@ TEST(Qwen4ExpPredictorProfile, WireRoundTripAuthenticatesPolicyAndRejectsUnknown
 {
     Qwen4ExpSidecarFixture f; auto p = ModelMemoryProfile::fromGGUF(f.main,f.predictor,SharedPredictorMaterialization::Active);
     const auto wire=p.serialize(); const auto restored=ModelMemoryProfile::deserialize(wire.data(),wire.size());
-    EXPECT_EQ(restored.flash_next_predictor,p.flash_next_predictor); EXPECT_EQ(restored.flash_next,p.flash_next);
+    EXPECT_EQ(qwen4exp::predictorMetadata(restored), qwen4exp::predictorMetadata(p));
+    ASSERT_NE(qwen4exp::memoryGeometry(restored), nullptr);
+    ASSERT_NE(qwen4exp::memoryGeometry(p), nullptr);
+    EXPECT_EQ(*qwen4exp::memoryGeometry(restored), *qwen4exp::memoryGeometry(p));
     EXPECT_EQ(restored.total_native_bytes,p.total_native_bytes); EXPECT_EQ(restored.tensors.size(),p.tensors.size());
     EXPECT_GT(p.rope_dimension_count,0); EXPECT_EQ(restored.rope_dimension_count,p.rope_dimension_count);
-    EXPECT_EQ(restored.flashNextLayerKind(48),Qwen4ExpLayerKind::Dense);
+    EXPECT_EQ(qwen4exp::layerKind(restored, 48),Qwen4ExpLayerKind::Dense);
     auto stale=wire; const uint32_t oldVersion=3; std::memcpy(stale.data()+4,&oldVersion,sizeof(oldVersion));
     EXPECT_THROW(ModelMemoryProfile::deserialize(stale.data(),stale.size()),std::runtime_error);
     EXPECT_THROW(ModelMemoryProfile::deserialize(wire.data(),wire.size()-1),std::runtime_error);
     auto trailing=wire; trailing.push_back(0);
     EXPECT_THROW(ModelMemoryProfile::deserialize(trailing.data(),trailing.size()),std::runtime_error);
-    p.flash_next_predictor->attention=static_cast<Qwen4ExpPredictorAttention>(99);
+    qwen4exp::updatePlanningGeometry(p, [](auto &pg) {
+        pg.predictor->attention=static_cast<Qwen4ExpPredictorAttention>(99);
+    });
     EXPECT_THROW(p.serialize(),std::runtime_error);
-    p.flash_next_predictor.reset();
+    qwen4exp::setPredictorMetadata(p, std::nullopt);
     EXPECT_THROW(p.serialize(),std::runtime_error);
 }
 
@@ -173,12 +180,12 @@ TEST(Qwen4ExpPredictorProfile, RejectsUnpairedSourcesAndUndefinedLayerIdentity)
     EXPECT_THROW(ModelMemoryProfile::fromGGUF(f.main,bad,SharedPredictorMaterialization::Active),std::invalid_argument);
     EXPECT_THROW(ModelMemoryProfile::fromGGUF(f.main,f.predictor,static_cast<SharedPredictorMaterialization>(99)),std::invalid_argument);
     auto p=ModelMemoryProfile::fromGGUF(f.main,f.predictor,SharedPredictorMaterialization::Active);
-    EXPECT_THROW(p.flashNextLayerKind(-1),std::invalid_argument);
-    EXPECT_THROW(p.flashNextLayerKind(49),std::invalid_argument);
-    p.flash_next_predictor.reset();
-    EXPECT_THROW(p.flashNextLayerKind(48),std::invalid_argument);
-    const auto main=ModelMemoryProfile::fromGGUF(f.main); EXPECT_EQ(main.totalLayerCount(),48); EXPECT_FALSE(main.flash_next_predictor);
-    EXPECT_THROW(main.flashNextLayerKind(48),std::invalid_argument);
+    EXPECT_THROW(qwen4exp::layerKind(p, -1),std::invalid_argument);
+    EXPECT_THROW(qwen4exp::layerKind(p, 49),std::invalid_argument);
+    qwen4exp::setPredictorMetadata(p, std::nullopt);
+    EXPECT_THROW(qwen4exp::layerKind(p, 48),std::invalid_argument);
+    const auto main=ModelMemoryProfile::fromGGUF(f.main); EXPECT_EQ(main.totalLayerCount(),48); EXPECT_FALSE(qwen4exp::predictorMetadata(main));
+    EXPECT_THROW(qwen4exp::layerKind(main, 48),std::invalid_argument);
 }
 } // namespace
 } // namespace llaminar2::test

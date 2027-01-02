@@ -53,6 +53,7 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 using namespace llaminar2;
 using namespace llaminar2::deepseek4;
@@ -178,13 +179,13 @@ void verifyCapturedBankStages(PromptKind promptKind)
                     .kvEntryBytes = static_cast<std::size_t>(format.entryBytes()),
                     .indexerEntryBytes = static_cast<std::size_t>(indexerFormat.entryBytes()),
                     .layers = {{kRatio, kWidth, 2 * kIndexerDim}}},
-                .layers = {{.layer = 0, .ring = {&ring, BufferId::DSV4_RAW_RING},
-                    .compKV = {&stateKV, BufferId::DSV4_COMP_RING_KV},
-                    .compScore = {&stateScore, BufferId::DSV4_COMP_RING_SCORE},
-                    .compPool = {&pool, BufferId::DSV4_COMP_POOL},
-                    .idxKV = {&indexerKV, BufferId::DSV4_IDX_RING_KV},
-                    .idxScore = {&indexerScore, BufferId::DSV4_IDX_RING_SCORE},
-                    .idxPool = {&indexerPool, BufferId::DSV4_IDX_POOL}}}});
+                .layers = {{.layer = 0, .ring = {&ring, deepseek4::DSV4_RAW_RING},
+                    .compKV = {&stateKV, deepseek4::DSV4_COMP_RING_KV},
+                    .compScore = {&stateScore, deepseek4::DSV4_COMP_RING_SCORE},
+                    .compPool = {&pool, deepseek4::DSV4_COMP_POOL},
+                    .idxKV = {&indexerKV, deepseek4::DSV4_IDX_RING_KV},
+                    .idxScore = {&indexerScore, deepseek4::DSV4_IDX_RING_SCORE},
+                    .idxPool = {&indexerPool, deepseek4::DSV4_IDX_POOL}}}});
             archive->initialize(stream);
             archive->requireReady(stream);
         }
@@ -202,21 +203,21 @@ void verifyCapturedBankStages(PromptKind promptKind)
             return stage;
         };
         std::vector<std::unique_ptr<Stage>> stages;
-        stages.push_back(make(Stage::CompressorPool{geometry, pos, Float(compKV, BufferId::DSV4_COMP_KV),
-            Float(compScore, BufferId::DSV4_COMP_SCORE), Weight(ape), Float(stateKV, BufferId::DSV4_COMP_RING_KV),
-            Float(stateScore, BufferId::DSV4_COMP_RING_SCORE), Weight(gain), 1e-6f, rope,
-            Int(pool, BufferId::DSV4_COMP_POOL)}));
-        stages.push_back(make(Stage::CompressorStore{geometry, pos, Float(compKV, BufferId::DSV4_COMP_KV),
-            Float(compScore, BufferId::DSV4_COMP_SCORE), Weight(ape), Float(stateKV, BufferId::DSV4_COMP_RING_KV),
-            Float(stateScore, BufferId::DSV4_COMP_RING_SCORE)}));
+        stages.push_back(make(Stage::CompressorPool{geometry, pos, Float(compKV, deepseek4::DSV4_COMP_KV),
+            Float(compScore, deepseek4::DSV4_COMP_SCORE), Weight(ape), Float(stateKV, deepseek4::DSV4_COMP_RING_KV),
+            Float(stateScore, deepseek4::DSV4_COMP_RING_SCORE), Weight(gain), 1e-6f, rope,
+            Int(pool, deepseek4::DSV4_COMP_POOL)}));
+        stages.push_back(make(Stage::CompressorStore{geometry, pos, Float(compKV, deepseek4::DSV4_COMP_KV),
+            Float(compScore, deepseek4::DSV4_COMP_SCORE), Weight(ape), Float(stateKV, deepseek4::DSV4_COMP_RING_KV),
+            Float(stateScore, deepseek4::DSV4_COMP_RING_SCORE)}));
         stages.push_back(make(Stage::SparseAttention{kHeads, format, kWindow, kRatio, 0, kPoolRows,
-            CompressedAccess::All, 1.0f / 16.0f, rope, pos, Float(q, BufferId::DSV4_Q), Float(kv, BufferId::K_PROJ),
-            Int(ring, BufferId::DSV4_RAW_RING), Int(pool, BufferId::DSV4_COMP_POOL), std::nullopt, Weight(sinks),
-            Float(out, BufferId::DSV4_ATTN), std::nullopt,
+            CompressedAccess::All, 1.0f / 16.0f, rope, pos, Float(q, deepseek4::DSV4_Q), Float(kv, BufferId::K_PROJ),
+            Int(ring, deepseek4::DSV4_RAW_RING), Int(pool, deepseek4::DSV4_COMP_POOL), std::nullopt, Weight(sinks),
+            Float(out, deepseek4::DSV4_ATTN), std::nullopt,
             usesImageSpan ? std::optional{IntInput{Int(tokens, BufferId::REQUEST_TOKEN_IDS)}} : std::nullopt,
             imageIds}));
         stages.push_back(make(Stage::RawStore{format, kWindow, pos, Float(kv, BufferId::K_PROJ),
-            Int(ring, BufferId::DSV4_RAW_RING)}));
+            Int(ring, deepseek4::DSV4_RAW_RING)}));
         stages.push_back(make(Stage::AdvanceSequenceFrontier{cache.get(), 0, pos}));
 
         auto graph = worker.createGraphCapture(stream);
@@ -415,10 +416,10 @@ TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
         using Weight = ImmutableWeightBinding;
         BufferArena arena;
         const std::pair<BufferId, TensorBase *> roles[]{
-            {BufferId::DSV4_Q, &query}, {BufferId::K_PROJ, &kv},
+            {deepseek4::DSV4_Q, &query}, {BufferId::K_PROJ, &kv},
             {BufferId::REQUEST_TOKEN_IDS, &positions}, {BufferId::PREFILL_CHUNK_GEOMETRY, &live},
-            {BufferId::DSV4_RAW_RING, &ring}, {BufferId::DSV4_ATTN, &output},
-            {BufferId::DSV4_ATTN_PARTIAL, &partial}};
+            {deepseek4::DSV4_RAW_RING, &ring}, {deepseek4::DSV4_ATTN, &output},
+            {deepseek4::DSV4_ATTN_PARTIAL, &partial}};
         for (const auto &[id, tensor] : roles)
             require(arena.registerExternalBuffer(id, tensor), "fixture arena registration failed");
         for (auto *input : std::array<TensorBase *, 6>{&query, &kv, &sinks, &positions, &live, &ring})
@@ -438,10 +439,10 @@ TEST(DeepSeekV4CapturedStages, ColdAttentionCaptureBindsOnlySplitDecodeScratch)
                     std::optional{IntInput{Int(live, BufferId::PREFILL_CHUNK_GEOMETRY)}}},
                 .operation = Stage::SparseAttention{heads, format, kWindow, 0, 0, 1,
                     CompressedAccess::None, 1.0f / std::sqrt(static_cast<float>(kDim)), rope,
-                    IntInput{Int(positions, BufferId::REQUEST_TOKEN_IDS)}, Float(query, BufferId::DSV4_Q),
-                    Float(kv, BufferId::K_PROJ), Int(ring, BufferId::DSV4_RAW_RING), std::nullopt, std::nullopt,
-                    Weight(sinks), Float(output, BufferId::DSV4_ATTN),
-                    split ? std::optional{Float(partial, BufferId::DSV4_ATTN_PARTIAL)} : std::nullopt}};
+                    IntInput{Int(positions, BufferId::REQUEST_TOKEN_IDS)}, Float(query, deepseek4::DSV4_Q),
+                    Float(kv, BufferId::K_PROJ), Int(ring, deepseek4::DSV4_RAW_RING), std::nullopt, std::nullopt,
+                    Weight(sinks), Float(output, deepseek4::DSV4_ATTN),
+                    split ? std::optional{Float(partial, deepseek4::DSV4_ATTN_PARTIAL)} : std::nullopt}};
         };
         EXPECT_THROW((void)Stage(make(kCapacity, true)), std::invalid_argument);
         const auto run = [&](int capacity, bool split) {
@@ -540,23 +541,23 @@ TEST(DeepSeekV4CapturedStages, HopperIngressQuotesOriginalPrefillDeclaration)
         using Stage = DeepSeekV4PrimitiveStage;
         using B = BufferId;
         const StageRows declaredRows{rows, NativeIntInput{device, count, 1}};
-        gemm("mixes", trunk, B::HIDDEN_STATE, mixW, mixes, B::DSV4_HC_MIXES, mixWidth, hc * hidden, 1);
+        gemm("mixes", trunk, B::HIDDEN_STATE, mixW, mixes, deepseek4::DSV4_HC_MIXES, mixWidth, hc * hidden, 1);
         graph.addNode("normalized", std::make_unique<Stage>(Stage::Params{
             .device_id = device, .rows = declaredRows, .operation = Stage::HCRead{
                 .hc = hc, .hidden = hidden, .head = false, .normEps = 1.e-6f, .hcEps = 1.e-6f, .outputEps = 1.e-6f,
-                .sinkhornIters = 20, .trunk = {trunk, B::HIDDEN_STATE}, .mixes = {mixes, B::DSV4_HC_MIXES},
+                .sinkhornIters = 20, .trunk = {trunk, B::HIDDEN_STATE}, .mixes = {mixes, deepseek4::DSV4_HC_MIXES},
                 .scale = ImmutableWeightBinding(scale), .base = ImmutableWeightBinding(base),
                 .gain = ImmutableWeightBinding(gain), .output = {normalized, B::NORMALIZED},
-                .post = FloatBinding(post, B::DSV4_HC_POST), .comb = FloatBinding(comb, B::DSV4_HC_COMB)}}), device);
+                .post = FloatBinding(post, deepseek4::DSV4_HC_POST), .comb = FloatBinding(comb, deepseek4::DSV4_HC_COMB)}}), device);
         gemm("qa", normalized, B::NORMALIZED, packed ? static_cast<TensorBase &>(packedA) : aW,
-            qA, B::DSV4_QR, rank, hidden, 2);
+            qA, deepseek4::DSV4_QR, rank, hidden, 2);
         graph.addNode("qa_norm", std::make_unique<Stage>(Stage::Params{
             .device_id = device, .rows = declaredRows, .operation = Stage::HeadNormRope{
                 .heads = 1, .headDim = rank, .normalize = true, .eps = 1.e-6f,
                 .rope = {.ropeDim = 0}, .inverse = false, .quant = ActivationQuant::None,
-                .data = {qA, B::DSV4_QR}}}), device);
-        gemm("qb", qA, B::DSV4_QR, packed ? static_cast<TensorBase &>(packedB) : bW,
-            qB, B::DSV4_Q, qWidth, rank, 3);
+                .data = {qA, deepseek4::DSV4_QR}}}), device);
+        gemm("qb", qA, deepseek4::DSV4_QR, packed ? static_cast<TensorBase &>(packedB) : bW,
+            qB, deepseek4::DSV4_Q, qWidth, rank, 3);
         graph.addDependency("normalized", "mixes");
         graph.addDependency("qa", "normalized");
         graph.addDependency("qa_norm", "qa");

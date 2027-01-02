@@ -52,6 +52,7 @@
 #include <sys/statfs.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 using namespace llaminar2::qwen4exp;
@@ -184,8 +185,8 @@ public:
         boundary=ImmutableLookupExecutionBoundary::create(provider,o.device,roots[0],o.capacity,memory,std::move(ioToken));
         auto* controller=static_cast<int*>(roots[5]->gpu_data_ptr());boundary->bindGenerationControl({controller+sampling_math::kDeviceGenerationControlOk,controller+sampling_math::kDeviceGenerationControlErrorCode});
         stage=std::make_unique<ImmutableLookupStage>(ImmutableLookupStage::Params{.device_id=o.device,.rows={static_cast<int>(o.capacity),Qwen4ExpIntBinding(*roots[1],BufferId::PREFILL_CHUNK_GEOMETRY)},
-            .ids=Qwen4ExpIntBinding(*roots[2],BufferId::QFN_NGRAM_ROW_IDS),.output=Qwen4ExpFloatBinding(*roots[4],BufferId::QFN_PLE_EMBEDDING),.format=TensorType::IQ4_NL,.rowElements=Width,.rowBytes=RowBytes,
-            .storage=ImmutableLookupStage::GPUStorage{boundary,Qwen4ExpIntBinding(*roots[0],BufferId::QFN_NGRAM_LOOKUP_STATE),Qwen4ExpIntBinding(*roots[3],BufferId::QFN_NGRAM_NATIVE_ROWS)}});
+            .ids=Qwen4ExpIntBinding(*roots[2],qwen4exp::QFN_NGRAM_ROW_IDS),.output=Qwen4ExpFloatBinding(*roots[4],qwen4exp::QFN_PLE_EMBEDDING),.format=TensorType::IQ4_NL,.rowElements=Width,.rowBytes=RowBytes,
+            .storage=ImmutableLookupStage::GPUStorage{boundary,Qwen4ExpIntBinding(*roots[0],qwen4exp::QFN_NGRAM_LOOKUP_STATE),Qwen4ExpIntBinding(*roots[3],qwen4exp::QFN_NGRAM_NATIVE_ROWS)}});
         context=IDeviceContext::create(o.device,1);require(stage->prepareGraphLaunch(context.get(),stream),"Ordinary stage cold storage preparation failed");
         });
         graph = test::RetainedParticipantGraphExecutableFixtureAccess::original(original, stream);

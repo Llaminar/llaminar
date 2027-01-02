@@ -9,6 +9,7 @@
  * Identity includes predictor storage ownership independently of main TP geometry.
  */
 #pragma once
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/PhysicalMemoryAuthority.h"

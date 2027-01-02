@@ -12,6 +12,7 @@
 #include "DeepSeekV4InlineSum.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -935,7 +936,7 @@ namespace
             }
             if (tape_) contract_.addPreallocatedOutput(tape_->root.buffer, "FP32");
             // The rows keep their argument images, scratch and banks in the verifier's root.
-            if (decodeRows()) contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
+            if (decodeRows()) contract_.addPreallocatedInOut(deepseek4::DSPARK_VERIFY_DECODE_ROWS, "INT32");
             // Needed by the original dense and grouped operators. Construct
             // no extra descriptor arrays, named scratch or private memory pool.
             if (shard_)
@@ -1264,7 +1265,7 @@ namespace
                 *tape.rows == prefill()->rows.captureIdentity();
             requirePost((exactTape || countedTape) && e.rows > 0 && !cut.sum && !cut.shard && !cut.service &&
                 tape.window > 0 && tape.ordinal >= 0 && tape.ordinal < tape.layers &&
-                root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && root.tensor && root.byteOffset == 0 &&
+                root.buffer == deepseek4::DSPARK_CONTEXT_CAPTURE && root.tensor && root.byteOffset == 0 &&
                 root.tensor->home_device() == device() && root.tensor->native_type() == TensorType::FP32 &&
                 root.tensor->transferStorageOwner() == root.tensor && read_.hidden > 0 &&
                 static_cast<std::size_t>(tape.layers) <= std::numeric_limits<std::size_t>::max() / read_.hidden / tape.window / sizeof(float),
@@ -1302,9 +1303,9 @@ namespace
         {
             if (!v.tensor || v.tensor->native_type() != TensorType::FP32 || v.byteOffset > v.tensor->size_bytes() ||
                 !cells || cells > (v.tensor->size_bytes() - v.byteOffset) / sizeof(float))
-                throw std::invalid_argument(std::string("DeepSeek-V4 post has an invalid FP32 interval: ") + bufferIdName(v.buffer));
+                throw std::invalid_argument(std::string("DeepSeek-V4 post has an invalid FP32 interval: ") + deepseek4::bufferIdName(v.buffer));
             if (output && std::find(outputs_.begin(), outputs_.end(), v.tensor) == outputs_.end()) outputs_.push_back(v.tensor);
-            return reinterpret_cast<float *>(static_cast<std::byte *>(storage(v.tensor, bufferIdName(v.buffer))) + v.byteOffset);
+            return reinterpret_cast<float *>(static_cast<std::byte *>(storage(v.tensor, deepseek4::bufferIdName(v.buffer))) + v.byteOffset);
         }
         /** @brief Identical original immutable FP32 accessory to the HC/router. */
         const float *frozenFP32(const TensorBase *t)

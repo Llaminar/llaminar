@@ -3,6 +3,7 @@
  * @brief Device-free source48/cache0, explicit reader and impossible-tag regressions.
  */
 #include "models/qwen/LayerGraphIdentity.h"
+#include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
 #include <gtest/gtest.h>
 #include <type_traits>
 using namespace llaminar2;

@@ -124,7 +124,7 @@ void actualSourceFork(DeviceId device)
                 witness.owners()[0].worker()==worker && witness.owners()[0].generation()==original.generation(),
                 "Actual original source preparation identity changed");
             local=q::PooledImmutableLocalHotPreparedStorage::create(localGeometry,boundary->pooledStorage(),memory,stream);localCode->initialize(*local,stream);
-            const std::array roles{BufferId::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,BufferId::QFN_PLE_EMBEDDING};
+            const std::array roles{qwen4exp::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,qwen4exp::QFN_PLE_EMBEDDING};
             for(std::size_t i=0;i<roots.size();++i){
                 roots[i]=std::shared_ptr<TensorBase>(declarations[i].materialize(memory));std::memset(roots[i]->raw_mutable_data(),0,roots[i]->size_bytes());
                 TransferEngine::prepareDeviceInput(roots[i].get(),device,stream);TransferEngine::requireDeviceInput(roots[i].get(),device,stream);
@@ -138,8 +138,8 @@ void actualSourceFork(DeviceId device)
         worker->submitAndWait([&]{context=IDeviceContext::create(device,1);});
         const auto body=appendPooledImmutableLocalHotSourceBody(graph,arena,transport,std::array{local},poolCode,local,localCode,
             DeviceRowRange::deviceCounted(QueryTokens,static_cast<const int*>(roots[1]->gpu_data_ptr())),
-            {roots[0],BufferId::QFN_NGRAM_ROW_IDS,0,QueryOriginal*8},q::PooledNativeTensorSpan{roots[1],BufferId::PREFILL_CHUNK_GEOMETRY,0,4},*control,
-            {roots[3],BufferId::QFN_PLE_EMBEDDING,0,QueryOriginal*file.columns*4},"original_local","actual_local_read");
+            {roots[0],qwen4exp::QFN_NGRAM_ROW_IDS,0,QueryOriginal*8},q::PooledNativeTensorSpan{roots[1],BufferId::PREFILL_CHUNK_GEOMETRY,0,4},*control,
+            {roots[3],qwen4exp::QFN_PLE_EMBEDDING,0,QueryOriginal*file.columns*4},"original_local","actual_local_read");
         const PooledImmutableLocalHotBeginStage* begin=nullptr;
         for(const auto& name:graph.getExecutionOrder()){
             const auto* actual=dynamic_cast<const PooledImmutableLocalHotBeginStage*>(graph.getNode(name)->stage.get());

@@ -10,7 +10,9 @@
  */
 
 #include "QwenGraphBase.h"
+#include "../qwen4exp/Qwen4ExpBufferId.h"
 #include "../qwen4exp/Qwen4ExpConfig.h"
+#include "../qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
@@ -350,6 +352,7 @@ namespace llaminar2
         if (layer != terminal_layer_idx || terminal_layer_idx < 0)
             return std::nullopt;
 
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         const bool terminal_layer_m1_rocm_qualified =
             device.is_rocm() &&
             input.sequence_lengths_device != nullptr &&
@@ -357,13 +360,13 @@ namespace llaminar2
             config_.moe.routed_expert_plan &&
             config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
             !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-            config_.flash_next &&
-            config_.flash_next->hasRetainedM1HCFFNSources(terminal_layer_idx) &&
+            qfn_ext.config &&
+            qfn_ext.config->hasRetainedM1HCFFNSources(terminal_layer_idx) &&
             qfnRetainedM1HCFFNEnabled(true) &&
-            !config_.qfn_hc_norm_q8_candidate &&
-            !config_.qfn_hc_short_k_read_candidate &&
-            !config_.qfn_hc_down_publish_candidate &&
-            !config_.qfn_hidden_q8_reuse_candidate;
+            !qfn_ext.hc_norm_q8_candidate &&
+            !qfn_ext.hc_short_k_read_candidate &&
+            !qfn_ext.hc_down_publish_candidate &&
+            !qfn_ext.hidden_q8_reuse_candidate;
         const bool terminal_layer_m1_cuda_qualified =
             device.is_cuda() &&
             input.sequence_lengths_device != nullptr &&
@@ -371,13 +374,13 @@ namespace llaminar2
             config_.moe.routed_expert_plan &&
             hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
             !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-            config_.flash_next &&
-            !config_.qfn_hc_norm_q8_candidate &&
-            !config_.qfn_hc_short_k_read_candidate &&
-            !config_.qfn_hc_down_publish_candidate &&
-            !config_.qfn_hidden_q8_reuse_candidate;
+            qfn_ext.config &&
+            !qfn_ext.hc_norm_q8_candidate &&
+            !qfn_ext.hc_short_k_read_candidate &&
+            !qfn_ext.hc_down_publish_candidate &&
+            !qfn_ext.hidden_q8_reuse_candidate;
         const bool can_trim_terminal_layer_prefill =
-            static_cast<bool>(config_.flash_next) &&
+            static_cast<bool>(qfn_ext.config) &&
             input.execution_phase == ForwardExecutionPhase::Prefill &&
             (input.execution_role == ForwardExecutionRole::MainInference ||
              input.execution_role == ForwardExecutionRole::MTPCondition) &&
@@ -392,9 +395,9 @@ namespace llaminar2
             !input.mtp_main_terminal_hidden.has_value() &&
             !input.mtp_main_terminal_logits.has_value() &&
             !config_.isHybridQ16() &&
-            buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED) != nullptr &&
+            buffers_.layer_buffers.get(qwen4exp::QFN_HC_NORMALIZED) != nullptr &&
             buffers_.layer_buffers.normalized != nullptr &&
-            buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
+            buffers_.layer_buffers.get(qwen4exp::QFN_HC_READ_LOGITS) != nullptr &&
             (terminal_layer_m1_rocm_qualified || terminal_layer_m1_cuda_qualified);
         if (!can_trim_terminal_layer_prefill)
             return std::nullopt;
@@ -416,9 +419,9 @@ namespace llaminar2
 
         const auto saved_write_op = *write_op;
         const std::string layer_prefix = "layer" + std::to_string(layer) + "_";
-        auto *scratch_trunk = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
+        auto *scratch_trunk = buffers_.layer_buffers.get(qwen4exp::QFN_HC_NORMALIZED);
         auto *scratch_attn = buffers_.layer_buffers.normalized;
-        auto *scratch_gates = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
+        auto *scratch_gates = buffers_.layer_buffers.get(qwen4exp::QFN_HC_READ_LOGITS);
         const int initial_row =
             std::max(0, std::min(total_tokens, input.real_seq_len > 0 ? input.real_seq_len : total_tokens) - 1);
 
@@ -457,7 +460,7 @@ namespace llaminar2
         auto *mutable_write_node = graph.getNode(attn_last);
         mutable_write_node->stage =
             makeLiveRowSelect(saved_write_op.residual.tensor, saved_write_op.residual.buffer,
-                              scratch_trunk, BufferId::QFN_HC_NORMALIZED, config_.residualWidth());
+                              scratch_trunk, qwen4exp::QFN_HC_NORMALIZED, config_.residualWidth());
 
         const std::string hidden_commit = layer_prefix + "trim_hidden_commit";
         const std::string attn_stage = layer_prefix + "trim_attn_stage";
@@ -467,7 +470,7 @@ namespace llaminar2
         const std::string trimmed_write = layer_prefix + "hc_attn_write_trimmed";
 
         graph.addNode(hidden_commit,
-                      makeRow0Commit(scratch_trunk, BufferId::QFN_HC_NORMALIZED,
+                      makeRow0Commit(scratch_trunk, qwen4exp::QFN_HC_NORMALIZED,
                                      saved_write_op.residual.tensor, saved_write_op.residual.buffer,
                                      config_.residualWidth()),
                       device);
@@ -488,12 +491,12 @@ namespace llaminar2
 
         graph.addNode(gates_stage,
                       makeLiveRowSelect(saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer,
-                                        scratch_gates, BufferId::QFN_HC_READ_LOGITS, 4),
+                                        scratch_gates, qwen4exp::QFN_HC_READ_LOGITS, 4),
                       device);
         graph.addDependency(gates_stage, attn_commit);
 
         graph.addNode(gates_commit,
-                      makeRow0Commit(scratch_gates, BufferId::QFN_HC_READ_LOGITS,
+                      makeRow0Commit(scratch_gates, qwen4exp::QFN_HC_READ_LOGITS,
                                      saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer, 4),
                       device);
         graph.addDependency(gates_commit, gates_stage);
@@ -1129,7 +1132,7 @@ namespace llaminar2
                     // A KV-only predictor graph has no attention reader of the layer; sparse
                     // attention reads the rows of the completed one.
                     .completes_layer = mtp_kv_cache_only_graph_active_ ||
-                        (config_.flash_next && member->role() == PagedKVPageRole::Main),
+                        (qwen4exp::config(config_) && member->role() == PagedKVPageRole::Main),
                 }), device);
                 // The consumer executes once after every member wrote the named layer.
                 graph.addDependency(node, dependency);
@@ -1378,7 +1381,7 @@ namespace llaminar2
                                                  : config_.pp_layer_offset + config_.n_layers;
         return FullAttentionLayerIdentity::main(
             LayerGraphSourceIdentity::main(source, end, config_.pp_layer_offset, index),
-            config_.flash_next ? GraphAttentionConsumer::Selected : GraphAttentionConsumer::Dense);
+            qwen4exp::config(config_) ? GraphAttentionConsumer::Selected : GraphAttentionConsumer::Dense);
     }
 
     std::string QwenGraphBase::addKVCacheAndAttention(

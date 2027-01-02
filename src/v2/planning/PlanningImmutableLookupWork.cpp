@@ -17,6 +17,7 @@
 #include "MemoryPlanner.h"
 #include "WeightShardGeometry.h"
 #include "loaders/ResolvedImmutableRowTablePlacement.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/qwen4exp/ImmutableLookupProtocol.h"
 #include "kernels/qwen4exp/ImmutableFixedHeadLookupKernels.h"
 #include <algorithm>
@@ -88,8 +89,9 @@ PlanningImmutableLookupWork compilePlanningImmutableLookupWork(const ModelMemory
     PlanningImmutableLookupWork out;
     const bool table=std::any_of(profile.tensors.begin(),profile.tensors.end(),[](const auto &t){return inferWeightRole(t.name)==WeightRole::ImmutableRowTable;});
     if(!table)return out;
-    if(!profile.flash_next)throw std::invalid_argument("Immutable lookup source has no typed head geometry");
-    const auto &g=*profile.flash_next;
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    if(!qfn)throw std::invalid_argument("Immutable lookup source has no typed head geometry");
+    const auto &g=*qfn;
     if(!g.ple_heads || !g.ple_row_elements || !g.ple_table_row_bytes ||
        g.ple_head_offsets.size()!=g.ple_heads || g.ple_head_vocab_sizes.size()!=g.ple_heads)
         throw std::invalid_argument("Immutable lookup has incomplete original row/head metadata");

@@ -9,6 +9,7 @@
 #include "execution/diagnostics/DeepSeekV4GridObservation.h"
 #include "execution/mtp/MTPDraftShortlistBuilder.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "utils/Logger.h"
 
 namespace llaminar2
@@ -3968,8 +3969,9 @@ namespace llaminar2
                 static_cast<std::uint32_t>(placement->gpuAdaptiveMaximumLiveRows()),placement->consumers().size())
             : placement->gpuAdaptiveMaximumLiveRows();
         const bool fixed_head_lookup = lookup_observation == LookupObservation::FixedHeadStandalone;
-        const auto fixed_row_bytes=fixed_head_lookup && graph_builder_->config().flash_next
-            ? graph_builder_->config().flash_next->ngrams().row_bytes : 0;
+        const auto &qfn_cfg = qwen4exp::config(graph_builder_->config());
+        const auto fixed_row_bytes=fixed_head_lookup && qfn_cfg
+            ? qfn_cfg->ngrams().row_bytes : 0;
         const auto fixed_participants=fixed_head_lookup
             ? graph_builder_->config().ngram_table_placement->consumers().size() : 0;
         if(fixed_head_lookup && (!fixed_row_bytes || (fixed_participants!=2 && fixed_participants!=4 && fixed_participants!=8)))return false;

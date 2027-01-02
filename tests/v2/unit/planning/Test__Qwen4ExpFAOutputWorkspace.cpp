@@ -6,6 +6,7 @@
  * named BOM used by actual stages. No backend, model or preparation is started.
  */
 #include "../../utils/Qwen4ExpHCWorkspaceFixture.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -21,12 +22,14 @@ ModelMemoryProfile source()
 {
     auto p=test::qfnHCWorkspaceProfile();
     p.n_layers=48; p.mtp_layer_count=1;
-    p.flash_next_predictor=Qwen4ExpPredictorMetadata{48,Qwen4ExpPredictorAttention::Dense,
-        Qwen4ExpPredictorHiddenNorm::PerBranch,Qwen4ExpPredictorSource::SharedGGUF};
+    qwen4exp::setPredictorMetadata(p, Qwen4ExpPredictorMetadata{48,Qwen4ExpPredictorAttention::Dense,
+        Qwen4ExpPredictorHiddenNorm::PerBranch,Qwen4ExpPredictorSource::SharedGGUF});
     p.d_model=2560;p.d_ff=640;p.n_heads=24;p.n_kv_heads=2;p.head_dim=256;
     p.gdn_group_count=16;p.gdn_time_step_rank=48;p.gdn_state_size=128;
     p.gdn_inner_size=6144;p.gdn_conv_kernel_size=4;
-    p.flash_next->residual_width=10240;p.flash_next->terminal_head_width=2560;p.flash_next->residual_gate_rank=320;
+    qwen4exp::updatePlanningGeometry(p, [](auto &pg) {
+        pg.geometry.residual_width=10240;pg.geometry.terminal_head_width=2560;pg.geometry.residual_gate_rank=320;
+    });
     p.tensors.clear();
     p.tensors.push_back({.name="blk.0.hc_attn_up.weight",.native_bytes=10240ull*320/32*34,
         .quant_type="Q8_0",.elements=10240ull*320,.K=320,.layer_index=0});

@@ -126,6 +126,7 @@
 #include <thread>
 #include <vector>
 #include <functional>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #if defined(LLAMINAR_CASTAGNA_KERNEL_AB)
 #include "CastagnaHcPersistExport.h"
 #include "CastagnaNativeWeightExport.h"

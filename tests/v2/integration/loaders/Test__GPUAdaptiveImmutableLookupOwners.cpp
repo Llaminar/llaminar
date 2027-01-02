@@ -24,6 +24,7 @@
 #include "transfer/TransferEngine.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "memory/BufferArena.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -33,6 +34,7 @@
 #include <stdexcept>
 #include <vector>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace
 {
@@ -49,7 +51,7 @@ struct SetupRetirement final
 /** @return Original source words, never a requantized table or fabricated full resident view. */
 ImmutableRowTableSource nativeSource(const ModelMemoryProfile &profile)
 {
-    const auto &g=*profile.flash_next;
+    const auto &g=*qwen4exp::memoryGeometry(profile);
     return {.rows=g.ple_table_rows,.row_elements=g.ple_row_elements,.format=static_cast<GGUFTensorType>(g.ple_table_gguf_type)};
 }
 /** @return Full metadata request for the actual production selector; capacity here is metadata-only. */
@@ -134,9 +136,9 @@ void prove(DeviceId device,std::size_t slots)
             ASSERT_FALSE(context->resolvedImmutableRowTablePlacement());
             ASSERT_NO_THROW(graph->setArena(declarationArena.get()));
             EXPECT_FALSE(context->adaptiveImmutableLookupBoundary(device));
-            for (const auto role : {BufferId::QFN_POOLED_OWNER_CACHE,
-                                   BufferId::QFN_POOLED_OWNER_FRAME,
-                                   BufferId::QFN_POOLED_OWNER_NATIVE})
+            for (const auto role : {qwen4exp::QFN_POOLED_OWNER_CACHE,
+                                   qwen4exp::QFN_POOLED_OWNER_FRAME,
+                                   qwen4exp::QFN_POOLED_OWNER_NATIVE})
                 EXPECT_FALSE(declarationArena->isRegistered(role));
             // Real binding remains strict: declaration cannot substitute a
             // prepared ModelContext source or consume any PMA claim.
@@ -162,9 +164,9 @@ void prove(DeviceId device,std::size_t slots)
             ASSERT_TRUE(boundary->isPooled());ASSERT_TRUE(roots[0].frame);ASSERT_TRUE(roots[0].native);
             EXPECT_EQ(bool(roots[0].cache),slots!=0);
             ASSERT_EQ(graph->retainedStorageBoundary(device).get(),boundary.get());
-            EXPECT_EQ(declarationArena->getTensor(BufferId::QFN_POOLED_OWNER_CACHE),roots[0].cache.get());
-            EXPECT_EQ(declarationArena->getTensor(BufferId::QFN_POOLED_OWNER_FRAME),roots[0].frame.get());
-            EXPECT_EQ(declarationArena->getTensor(BufferId::QFN_POOLED_OWNER_NATIVE),roots[0].native.get());
+            EXPECT_EQ(declarationArena->getTensor(qwen4exp::QFN_POOLED_OWNER_CACHE),roots[0].cache.get());
+            EXPECT_EQ(declarationArena->getTensor(qwen4exp::QFN_POOLED_OWNER_FRAME),roots[0].frame.get());
+            EXPECT_EQ(declarationArena->getTensor(qwen4exp::QFN_POOLED_OWNER_NATIVE),roots[0].native.get());
             EXPECT_EQ(graph->retainedStorageBoundary(device).get(),boundary.get());
             // An independently admitted changed policy cannot bind the existing
             // source even when its payload/cache byte geometry happens to match.
@@ -195,9 +197,9 @@ void prove(DeviceId device,std::size_t slots)
                     EXPECT_NE(std::string(error.what()).find(
                         "Adaptive graph and original source have different admitted placements"), std::string::npos);
                 }
-                EXPECT_FALSE(differentArena.isRegistered(BufferId::QFN_POOLED_OWNER_CACHE));
-                EXPECT_FALSE(differentArena.isRegistered(BufferId::QFN_POOLED_OWNER_FRAME));
-                EXPECT_FALSE(differentArena.isRegistered(BufferId::QFN_POOLED_OWNER_NATIVE));
+                EXPECT_FALSE(differentArena.isRegistered(qwen4exp::QFN_POOLED_OWNER_CACHE));
+                EXPECT_FALSE(differentArena.isRegistered(qwen4exp::QFN_POOLED_OWNER_FRAME));
+                EXPECT_FALSE(differentArena.isRegistered(qwen4exp::QFN_POOLED_OWNER_NATIVE));
                 EXPECT_EQ(context->adaptiveImmutableLookupBoundary(device).get(),boundary.get());
             }
             EXPECT_TRUE(roots[0].frame->is_raw_data_released());EXPECT_TRUE(roots[0].native->is_raw_data_released());

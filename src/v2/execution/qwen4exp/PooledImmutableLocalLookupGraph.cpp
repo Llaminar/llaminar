@@ -14,6 +14,7 @@
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "kernels/qwen4exp/PooledImmutableSourcePreparedStorage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <stdexcept>
 namespace llaminar2 {
 namespace {
@@ -61,37 +62,37 @@ PooledImmutableLookupGraphEndpoints appendPooledImmutableLocalLookupGraph(Comput
         completion->phases.push_back({name,node->stage.get(),node->dependencies});
     };
     const auto sourceInput=[&](q::PooledNativeOperandSpans& spans,q::PooledNativeOperand role){
-        input(spans,role,src.native,BufferId::QFN_POOLED_SOURCE_NATIVE,so.frontier,sizeof(n::SourceFrontier));
+        input(spans,role,src.native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,so.frontier,sizeof(n::SourceFrontier));
     };
     const auto ownerPhase=[&](n::OwnerAction action,n::SourceCondition condition=n::SourceCondition::Always){
         q::PooledNativeOperandSpans spans{};auto layout=n::RecordLayout::Compact;
-        input(spans,q::PooledNativeOperand::Invocation,coord.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.invocation,sizeof(n::Invocation));
+        input(spans,q::PooledNativeOperand::Invocation,coord.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.invocation,sizeof(n::Invocation));
         switch(action){
         case n::OwnerAction::Pin:
             spans=q::PooledImmutablePinEdge::fromPlans(coordinator->plan(),owner->plan()).localPinInputs(*coordinator);break;
         case n::OwnerAction::AcquirePins:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::PinHeader));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::PinHeader));break;
         case n::OwnerAction::AcceptFree:case n::OwnerAction::AcceptVictim:{
             const bool victim=action==n::OwnerAction::AcceptVictim;
-            input(spans,q::PooledNativeOperand::Frontier,coord.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,
+            input(spans,q::PooledNativeOperand::Frontier,coord.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,
                 victim?c.native.victim_headers:c.native.free_headers,victim?sizeof(n::VictimPlanHeader):sizeof(n::FreePlanHeader));
             if(capacity){layout=n::RecordLayout::DirectedAllocationBank;
-                input(spans,q::PooledNativeOperand::Records,coord.frame,BufferId::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,std::size_t{o.owner.maximumUnique()}*sizeof(p::AllocationDecision));
-                input(spans,q::PooledNativeOperand::AllocationSlice,coord.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,victim?c.native.victim_slices:c.native.free_slices,sizeof(n::DirectedSlice));
+                input(spans,q::PooledNativeOperand::Records,coord.frame,qwen4exp::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,std::size_t{o.owner.maximumUnique()}*sizeof(p::AllocationDecision));
+                input(spans,q::PooledNativeOperand::AllocationSlice,coord.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,victim?c.native.victim_slices:c.native.free_slices,sizeof(n::DirectedSlice));
             }break;
         }
         case n::OwnerAction::AcquireFree:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::FreeAllocationReceipt));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::FreeAllocationReceipt));break;
         case n::OwnerAction::SealSource:case n::OwnerAction::CancelSource:
             sourceInput(spans,q::PooledNativeOperand::Frontier);break;
         case n::OwnerAction::ApplySourceDelivery:
             sourceInput(spans,q::PooledNativeOperand::Frontier);
-            input(spans,q::PooledNativeOperand::Records,src.frame,BufferId::QFN_POOLED_SOURCE_FRAME,so.fills,std::size_t{capacity}*sizeof(n::Fill));
-            input(spans,q::PooledNativeOperand::RecordBytes,src.native,BufferId::QFN_POOLED_SOURCE_NATIVE,so.record_bytes,capacity?8:0);
-            input(spans,q::PooledNativeOperand::Payload,src.frame,BufferId::QFN_POOLED_SOURCE_FRAME,so.payload,std::size_t{capacity}*o.row_bytes);
-            input(spans,q::PooledNativeOperand::PayloadBytes,src.native,BufferId::QFN_POOLED_SOURCE_NATIVE,so.payload_bytes,capacity?8:0);break;
+            input(spans,q::PooledNativeOperand::Records,src.frame,qwen4exp::QFN_POOLED_SOURCE_FRAME,so.fills,std::size_t{capacity}*sizeof(n::Fill));
+            input(spans,q::PooledNativeOperand::RecordBytes,src.native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,so.record_bytes,capacity?8:0);
+            input(spans,q::PooledNativeOperand::Payload,src.frame,qwen4exp::QFN_POOLED_SOURCE_FRAME,so.payload,std::size_t{capacity}*o.row_bytes);
+            input(spans,q::PooledNativeOperand::PayloadBytes,src.native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,so.payload_bytes,capacity?8:0);break;
         case n::OwnerAction::AcquirePublication:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::PublishHeader));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::PublishHeader));break;
         default:break;
         }
         if(condition!=n::SourceCondition::Always && action!=n::OwnerAction::ApplySourceDelivery && action!=n::OwnerAction::CancelSource)
@@ -116,26 +117,26 @@ PooledImmutableLookupGraphEndpoints appendPooledImmutableLocalLookupGraph(Comput
         }
         switch(action){
         case n::CoordinatorAction::AcquirePins:case n::CoordinatorAction::AcquireFree:case n::CoordinatorAction::AcquireVictims:
-            input(spans,q::PooledNativeOperand::Records,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.replies,std::size_t{capacity}*sizeof(p::Grant));
-            input(spans,q::PooledNativeOperand::RecordBytes,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,reply_bytes),capacity?8:0);break;
+            input(spans,q::PooledNativeOperand::Records,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.replies,std::size_t{capacity}*sizeof(p::Grant));
+            input(spans,q::PooledNativeOperand::RecordBytes,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,reply_bytes),capacity?8:0);break;
         case n::CoordinatorAction::SealPins:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::PinHeader));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::PinHeader));break;
         case n::CoordinatorAction::PlanFree:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::Availability));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::Availability));break;
         case n::CoordinatorAction::CompleteFree:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::FreeAllocationReceipt));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::FreeAllocationReceipt));break;
         case n::CoordinatorAction::CompleteVictims:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::VictimAllocationReceipt));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::VictimAllocationReceipt));break;
         case n::CoordinatorAction::SealSource:sourceInput(spans,q::PooledNativeOperand::Source);break;
         case n::CoordinatorAction::Publish:
             sourceInput(spans,q::PooledNativeOperand::Source);
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::ReadyHeader));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::ReadyHeader));break;
         case n::CoordinatorAction::Cancel:
             sourceInput(spans,q::PooledNativeOperand::Source);
-            input(spans,q::PooledNativeOperand::Records,own.frame,BufferId::QFN_POOLED_OWNER_FRAME,o.frame.release_receipts,std::size_t{capacity}*sizeof(p::ReleaseReceipt));
-            input(spans,q::PooledNativeOperand::RecordBytes,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,release_bytes),capacity?8:0);break;
+            input(spans,q::PooledNativeOperand::Records,own.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.release_receipts,std::size_t{capacity}*sizeof(p::ReleaseReceipt));
+            input(spans,q::PooledNativeOperand::RecordBytes,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,release_bytes),capacity?8:0);break;
         case n::CoordinatorAction::Finish:
-            input(spans,q::PooledNativeOperand::Frontier,own.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::RetiredHeader));break;
+            input(spans,q::PooledNativeOperand::Frontier,own.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::RetiredHeader));break;
         default:break;
         }
         q::PooledImmutableCoordinatorOperands operands(action,coordinator->plan(),rows,std::move(spans),condition);
@@ -269,7 +270,7 @@ PooledImmutableLookupGraphEndpoints appendPooledImmutablePLELookupGraph(ComputeG
     begin[static_cast<unsigned>(q::PooledNativeOperand::Ids)]=std::move(ids);
     if(count)begin[static_cast<unsigned>(q::PooledNativeOperand::OriginalCount)]=std::move(*count);
     begin[static_cast<unsigned>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{
-        storage->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,
+        storage->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,
         declared.offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),sizeof(std::uint64_t)};
     return appendPooledImmutableLocalLookupGraph(graph,arena,std::move(boundary),std::move(code),
         {expanded,n::OriginalIdWidth::UInt64},std::move(begin),control,std::move(output),identity,outputIdentity);

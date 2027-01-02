@@ -21,6 +21,7 @@
 #include "kernels/cpu/qwen4exp/CPUQwen4ExpSIMD.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
 #include "loaders/PreparedWeightStore.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorKernels.h"
@@ -86,7 +87,7 @@ namespace llaminar2
         bool stageTouchesHCBuffers(const IComputeStage *stage)
         {
             return stageTouchesBuffer(stage, BufferId::HIDDEN_STATE) ||
-                   stageTouchesBuffer(stage, BufferId::QFN_HC_WRITE_LOGITS);
+                   stageTouchesBuffer(stage, qwen4exp::QFN_HC_WRITE_LOGITS);
         }
 
         struct CPUPrefillHCSiteDesc
@@ -730,7 +731,8 @@ namespace llaminar2
             }
 
             std::string name() const override { return "RetainedCPUPrefillSPHC"; }
-            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_RESIDUAL_READ; }
+            ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+            const char *stageTypeName() const override { return "QWEN4EXP_RESIDUAL_READ"; }
             bool isCollectiveStage() const override { return true; }
             bool requiresAllreduce() const override { return false; }
 
@@ -2902,7 +2904,8 @@ namespace llaminar2
             }
 
             std::string name() const override { return "RetainedCPUPrefillSPPLE"; }
-            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_CONV; }
+            ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+            const char *stageTypeName() const override { return "QWEN4EXP_PLE_CONV"; }
             bool isCollectiveStage() const override { return true; }
             bool requiresAllreduce() const override { return false; }
 

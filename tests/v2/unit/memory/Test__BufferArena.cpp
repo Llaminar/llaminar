@@ -1030,6 +1030,117 @@ TEST(Test__BufferId, EveryDeclaredIdHasUniqueNameAndArenaSlot)
     EXPECT_EQ(arena.registeredCount(), count);
 }
 
+/**
+ * @brief Verify core-only arenas stay compact while model-private arenas size once in O(1).
+ *
+ * Core-only arenas allocate only `kCoreBufferCount` slots (much smaller than
+ * the retired flat enum that embedded every model family's private IDs).
+ * Model-configured arenas size once to `kCoreBufferCount + count`, serve
+ * `makeModelBufferId(0..N-1)` with O(1) slot indexing and model-specific names,
+ * and reject invalid sentinel IDs such as `BufferId::_COUNT`.
+ */
+TEST(Test__BufferArena, ModelPrivateBufferSlotsSizeOnceAndResolveNamesInO1)
+{
+    const DeviceId cpu = DeviceId::cpu();
+
+    // Core-only arena allocates only core slots, never model-private families.
+    BufferArena core_arena(fixtureArenaConfig());
+    EXPECT_EQ(core_arena.slotCapacity(), kCoreBufferCount);
+    EXPECT_LT(core_arena.slotCapacity(), 200u);
+    EXPECT_LT(kCoreBufferCount, kModelBufferBase);
+    EXPECT_FALSE(core_arena.isRegistered(makeModelBufferId(0)));
+    EXPECT_EQ(core_arena.getTensor(makeModelBufferId(0)), nullptr);
+    EXPECT_STREQ(core_arena.bufferName(BufferId::HIDDEN_STATE), "HIDDEN_STATE");
+    EXPECT_STREQ(core_arena.bufferName(makeModelBufferId(0)), "MODEL_PRIVATE_BUFFER");
+
+    // Arena configured with model-private buffers sizes once to kCoreBufferCount + count.
+    constexpr uint32_t kModelPrivateCount = 4;
+    const std::array<const char *, kModelPrivateCount> kNames = {
+        "TEST_MODEL_BUF_0",
+        "TEST_MODEL_BUF_1",
+        "TEST_MODEL_BUF_2",
+        "TEST_MODEL_BUF_3",
+    };
+    ArenaConfig cfg = fixtureArenaConfig();
+    cfg.model_private_buffer_count = kModelPrivateCount;
+    cfg.model_buffer_names.assign(kNames.begin(), kNames.end());
+
+    BufferArena arena(cfg);
+    const size_t expected_capacity = static_cast<size_t>(kCoreBufferCount) + kModelPrivateCount;
+    EXPECT_EQ(arena.slotCapacity(), expected_capacity);
+
+    // Reject BufferId::_COUNT and unallocated gap ordinals.
+    EXPECT_FALSE(isValidBufferId(BufferId::_COUNT));
+    EXPECT_EQ(bufferIdSlotIndex(BufferId::_COUNT), static_cast<size_t>(-1));
+    EXPECT_FALSE(arena.registerBuffer(BufferId::_COUNT, 2, 4, "FP32", cpu));
+    EXPECT_FALSE(arena.isRegistered(BufferId::_COUNT));
+    EXPECT_EQ(arena.getTensor(BufferId::_COUNT), nullptr);
+    const auto gap_id = static_cast<BufferId>(kCoreBufferCount + 1);
+    EXPECT_FALSE(isValidBufferId(gap_id));
+    EXPECT_FALSE(arena.registerBuffer(gap_id, 2, 4, "FP32", cpu));
+    EXPECT_EQ(arena.slotCapacity(), expected_capacity);
+
+    // Register one core buffer plus makeModelBufferId(0..N-1) without growing capacity.
+    ASSERT_TRUE(arena.registerBuffer(BufferId::HIDDEN_STATE, 2, 8, "FP32", cpu));
+    for (uint32_t i = 0; i < kModelPrivateCount; ++i)
+    {
+        const BufferId id = makeModelBufferId(i);
+        SCOPED_TRACE(i);
+        EXPECT_TRUE(isValidBufferId(id));
+        EXPECT_TRUE(isModelBufferId(id));
+        EXPECT_FALSE(isCoreBufferId(id));
+        EXPECT_EQ(modelBufferOrdinal(id), i);
+        const size_t expected_slot = static_cast<size_t>(kCoreBufferCount) + i;
+        EXPECT_EQ(bufferIdSlotIndex(id), expected_slot);
+        EXPECT_EQ(slotIndexToBufferId(expected_slot), id);
+        EXPECT_STREQ(arena.bufferName(id), kNames[i]);
+        ASSERT_TRUE(arena.registerBuffer(id, 2, 4 + i, "FP32", cpu));
+        EXPECT_TRUE(arena.isRegistered(id));
+        EXPECT_EQ(arena.slotCapacity(), expected_capacity);
+    }
+    EXPECT_STREQ(arena.bufferName(BufferId::HIDDEN_STATE), "HIDDEN_STATE");
+    EXPECT_STREQ(arena.bufferName(makeModelBufferId(kModelPrivateCount)), "MODEL_PRIVATE_BUFFER");
+    EXPECT_EQ(arena.registeredCount(), 1u + kModelPrivateCount);
+
+    // Allocate, write/read borrow, and verify host pointers for every model-private ID.
+    ASSERT_TRUE(arena.allocate());
+    EXPECT_EQ(arena.slotCapacity(), expected_capacity);
+    for (uint32_t i = 0; i < kModelPrivateCount; ++i)
+    {
+        const BufferId id = makeModelBufferId(i);
+        SCOPED_TRACE(i);
+        ASSERT_NE(arena.getTensor(id), nullptr);
+        ASSERT_NE(arena.getSharedTensor(id), nullptr);
+        ASSERT_NE(arena.getDevicePtr(id, cpu), nullptr);
+        EXPECT_EQ(arena.getRows(id), 2u);
+        EXPECT_EQ(arena.getCols(id), 4u + i);
+
+        EXPECT_TRUE(arena.prepareForWrite(id, cpu, nullptr));
+        arena.acquireWriteBorrow(id);
+        auto *ptr = static_cast<float *>(arena.getDevicePtr(id, cpu));
+        ptr[0] = static_cast<float>(100 + i);
+        arena.releaseWriteBorrow(id);
+        arena.markWritten(id, cpu);
+
+        EXPECT_TRUE(arena.prepareForRead(id, cpu));
+        arena.acquireReadBorrow(id);
+        EXPECT_FLOAT_EQ(static_cast<const float *>(arena.getDevicePtr(id, cpu))[0],
+                        static_cast<float>(100 + i));
+        arena.releaseReadBorrow(id);
+    }
+    EXPECT_TRUE(arena.validateNoBorrowsActive());
+
+    // forEachRegistered must visit both core and makeModelBufferId(0..N-1) IDs cleanly.
+    std::set<BufferId> visited;
+    arena.forEachRegistered([&](BufferId id) { EXPECT_TRUE(visited.insert(id).second); });
+    EXPECT_EQ(visited.size(), 1u + kModelPrivateCount);
+    EXPECT_TRUE(visited.contains(BufferId::HIDDEN_STATE));
+    for (uint32_t i = 0; i < kModelPrivateCount; ++i)
+    {
+        EXPECT_TRUE(visited.contains(makeModelBufferId(i)));
+    }
+}
+
 // ============================================================================
 // KVBufferId Tests
 // ============================================================================
@@ -1641,4 +1752,21 @@ TEST(Test__BufferArenaPhysicalMemory, DescriptorDeclarationSharesExactFlattening
         EXPECT_EQ(memory->claimedBytes(descriptor.device,PhysicalMemoryOwner::ActivationArena,
             PhysicalMemoryMaterializationKind::NewAllocation),declaration.physicalBytes());
     }
+}
+
+/** @test Model-private slot counts exceeding kMaxModelPrivateBuffers are rejected up front. */
+TEST(Test__BufferArena, RejectsModelPrivateBufferCountExceedingMax)
+{
+    ArenaConfig too_many_count;
+    too_many_count.model_private_buffer_count = kMaxModelPrivateBuffers + 1u;
+    EXPECT_THROW((void)BufferArena(too_many_count), std::invalid_argument);
+
+    BufferArena arena;
+    EXPECT_THROW(arena.setConfig(too_many_count), std::invalid_argument);
+
+    std::vector<const char *> too_many_names(kMaxModelPrivateBuffers + 1u, "EXTRA");
+    ArenaConfig names_overflow;
+    names_overflow.model_buffer_names = too_many_names;
+    EXPECT_THROW((void)BufferArena(names_overflow), std::invalid_argument);
+    EXPECT_THROW(arena.setConfig(names_overflow), std::invalid_argument);
 }

@@ -411,40 +411,18 @@ namespace llaminar2
         // Fused operations (GPU optimization)
         FUSED_RESIDUAL_NORM,
 
-        // Qwen4Exp participant-local GR/PLE arithmetic and explicit history publication.
-        QWEN4EXP_BRANCH_RMS_NORM,
-        QWEN4EXP_RESIDUAL_EXPAND,
-        QWEN4EXP_RESIDUAL_DOWN,
-        QWEN4EXP_RESIDUAL_READ,
-        QWEN4EXP_RESIDUAL_WRITE,
-        QWEN4EXP_NGRAM_HASH,
-        QWEN4EXP_PLE_GATE,
-        QWEN4EXP_PLE_CONV,
-        QWEN4EXP_COMMIT_CONV_HISTORY,
-        QWEN4EXP_COMMIT_TOKEN_HISTORY,
-        QWEN4EXP_QSA_INDEXER,
-        QWEN4EXP_QSA_ATTENTION,
-        QWEN4EXP_QSA_COMMIT_PARTIAL,
-        QWEN4EXP_QSA_RETAIN_CANDIDATES,
-        QWEN4EXP_QSA_SNAPSHOT_PRIOR,
-        QWEN4EXP_NGRAM_LOOKUP,
-        QWEN4EXP_POOLED_NATIVE_PHASE, ///< Participant-local pooled metadata/copy operation with explicit boundaries.
-        QWEN4EXP_POOLED_SOURCE_PHASE, ///< Actual provider request/acquire/private-copy/original-order consumer.
-        QWEN4EXP_QSA_PREPARE_REPLAY,
+        // Immutable-lookup / pooled-immutable engine phases (model-neutral)
+        IMMUTABLE_LOOKUP,                   ///< Resident immutable-row-table lookup phase.
+        IMMUTABLE_LOOKUP_NATIVE_PHASE,      ///< Participant-local pooled metadata/copy operation with explicit boundaries.
+        IMMUTABLE_LOOKUP_SOURCE_PHASE,      ///< Provider request/acquire/private-copy/original-order consumer.
+        IMMUTABLE_LOOKUP_DIRECTED_TRANSFER, ///< Participant-local endpoint of an explicit pooled protocol edge.
 
-        // DeepSeek-V4 participant-local primitives (hyper-connections, compressed sparse attention, routing).
-        DEEPSEEK_V4_HC_READ,
-        DEEPSEEK_V4_HC_WRITE,
-        DEEPSEEK_V4_HC_EXPAND,
-        DEEPSEEK_V4_HEAD_NORM_ROPE,
-        DEEPSEEK_V4_COMPRESSOR_STORE,
-        DEEPSEEK_V4_COMPRESSOR_POOL,
-        DEEPSEEK_V4_RAW_STORE,
-        DEEPSEEK_V4_INDEXER_TOPK,
-        DEEPSEEK_V4_SPARSE_ATTENTION,
-        DEEPSEEK_V4_GROUPED_PROJECTION,
-        DEEPSEEK_V4_ROUTE,
-        DEEPSEEK_V4_SEQUENCE_FRONTIER, ///< Terminal-layer publication of the cache sequence frontier
+        // Generic model-owned stage semantic categories (descriptive labels live on IComputeStage::stageTypeName()).
+        MODEL_COMPUTE,      ///< Model-owned compute primitive (norms, residual mixing, projections, routing).
+        MODEL_ATTENTION,    ///< Model-owned attention or sparse-indexer stage.
+        MODEL_STATE_UPDATE, ///< Model-owned persistent/recurrent/history state publication or snapshot.
+        MODEL_COLLECTIVE,   ///< Model-owned collective/transfer stage.
+        MODEL_MEGAKERNEL,   ///< Model-owned persistent cooperative megakernel stage.
 
         // GDN (Gated Delta Network) stages
         ATTENTION_OUTPUT_GATE, ///< Sigmoid gate on attention output
@@ -512,16 +490,8 @@ namespace llaminar2
         MOE_PROJECTION_PHASE,
         /** Explicit same-rank byte exchange with GPU-authored live extents. */
         DEVICE_COUNTED_ALLGATHER,
-        QWEN4EXP_PLE_SNAPSHOT_PRIOR, ///< Ordered immutable transaction prestate capture.
-        QWEN4EXP_PLE_RETAIN_CANDIDATES, ///< Live retention and accepted-prefix publication.
-        QWEN4EXP_BRANCH_CONCAT, ///< Token-owned Dense0 four-branch concatenation.
         MTP_DIRECT_TOKEN_HISTORY_PUBLICATION, ///< Append-only diagnostic identity for direct history commit.
-        QWEN4EXP_POOLED_DIRECTED_TRANSFER, ///< Exact participant-local endpoint of an explicit original pooled protocol edge.
         SHARD_LOCAL_ARGMAX, ///< Participant-local vocabulary-shard argmax packing (val, global_id) pairs before compact gather.
-        NEMOCHONK_GDP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Gated DeltaProduct (P=3) megakernel.
-        NEMOCHONK_MQA_DSA_MEGAKERNEL, ///< Persistent cooperative NemoChonk NoPE Sparse MQA + DSA Lightning Indexer megakernel.
-        NEMOCHONK_FFN_MOE_MEGAKERNEL, ///< Persistent cooperative NemoChonk Dense FFN / Latent Shortcut MoE megakernel.
-        NEMOCHONK_HEAD_MTP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Trunk/MTP readout & input-mix megakernel.
     };
 
     /**
@@ -546,7 +516,8 @@ namespace llaminar2
         case ComputeStageType::ALLGATHER:
         case ComputeStageType::NATIVE_ALLGATHER:
         case ComputeStageType::DEVICE_COUNTED_ALLGATHER:
-        case ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER:
+        case ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER:
+        case ComputeStageType::MODEL_COLLECTIVE:
         case ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK:
         case ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_CONSUME:
         case ComputeStageType::MOE_OVERLAY_ACTIVATION_RETURN_PACK:
@@ -1051,11 +1022,24 @@ namespace llaminar2
         }
 
         /**
+         * @brief Descriptive stage type label for diagnostics, PerfStats, and StageDumper.
+         *
+         * Defaults to computeStageTypeName(type()). Model-owned stages returning a
+         * generic MODEL_* category override this to emit their specific operation label.
+         * Overrides MUST return a pointer with static storage duration (or at least
+         * outliving the graph and StageTimeline, which stores the raw const char *).
+         */
+        virtual const char *stageTypeName() const
+        {
+            return computeStageTypeName(type());
+        }
+
+        /**
          * @brief Human-readable name (for profiling/logging)
          */
         virtual std::string name() const
         {
-            return computeStageTypeName(type());
+            return stageTypeName();
         }
 
         /**

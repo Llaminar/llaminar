@@ -6,6 +6,7 @@
  * routed expert results join before the HC write, which retires the scratch.
  */
 #include "DeepSeekV4DSparkDraftFFNGraph.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "execution/compute_stages/stages/MoEExpertComputeStage.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
@@ -22,7 +23,6 @@ namespace llaminar2::deepseek4
 {
 namespace
 {
-using B = BufferId;
 using S = DrafterStageWeight;
 using Ops = DeepSeekV4PrimitiveStage;
 
@@ -65,13 +65,13 @@ std::array<GraphArenaStorageEntry, 7> makeDSparkCPUDraftFFNWorkspace(
     require(device.is_cpu() && device.is_valid(), "workspace requires its original CPU participant");
     const auto &g = m.block();
     const auto scratch = [&](BufferId id, int width) -> GraphArenaStorageEntry {
-        return {id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+        return {id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::SCRATCH,
             .shape = {static_cast<std::size_t>(m.blockSize()), static_cast<std::size_t>(width)},
             .tensor_type = BufferTensorType::FP32, .device = device}};
     };
-    return {scratch(B::DSPARK_ROUTE_IDS, g.selectedExperts), scratch(B::DSPARK_ROUTE_WEIGHTS, g.selectedExperts),
-        scratch(B::DSPARK_ROUTED, m.hidden()), scratch(B::DSPARK_SHARED, m.hidden()), scratch(B::DSPARK_COMBINED, m.hidden()),
-        scratch(B::DSPARK_SHARED_GATE, g.sharedWidth), scratch(B::DSPARK_SHARED_UP, g.sharedWidth)};
+    return {scratch(deepseek4::DSPARK_ROUTE_IDS, g.selectedExperts), scratch(deepseek4::DSPARK_ROUTE_WEIGHTS, g.selectedExperts),
+        scratch(deepseek4::DSPARK_ROUTED, m.hidden()), scratch(deepseek4::DSPARK_SHARED, m.hidden()), scratch(deepseek4::DSPARK_COMBINED, m.hidden()),
+        scratch(deepseek4::DSPARK_SHARED_GATE, g.sharedWidth), scratch(deepseek4::DSPARK_SHARED_UP, g.sharedWidth)};
 }
 
 std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::string &predecessor,
@@ -96,11 +96,11 @@ std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::strin
                 "shared FFN must use its original prepared projection");
 
     const auto f = [&](BufferId id, int width) { return root(arena, id, device, arenaRows, width); };
-    const auto trunk = f(B::DSPARK_TRUNK, g.hcWidth), mixes = f(B::DSPARK_HC_MIX, g.hcMix);
-    const auto post = f(B::DSPARK_HC_POST, g.hc), comb = f(B::DSPARK_HC_COMB, g.hc * g.hc), norm = f(B::DSPARK_NORMALIZED, hidden);
-    const auto routeIds = f(B::DSPARK_ROUTE_IDS, g.selectedExperts), routeWeights = f(B::DSPARK_ROUTE_WEIGHTS, g.selectedExperts);
-    const auto routedOut = f(B::DSPARK_ROUTED, hidden), sharedOut = f(B::DSPARK_SHARED, hidden), combined = f(B::DSPARK_COMBINED, hidden);
-    const auto gateScratch = f(B::DSPARK_SHARED_GATE, g.sharedWidth), upScratch = f(B::DSPARK_SHARED_UP, g.sharedWidth);
+    const auto trunk = f(deepseek4::DSPARK_TRUNK, g.hcWidth), mixes = f(deepseek4::DSPARK_HC_MIX, g.hcMix);
+    const auto post = f(deepseek4::DSPARK_HC_POST, g.hc), comb = f(deepseek4::DSPARK_HC_COMB, g.hc * g.hc), norm = f(deepseek4::DSPARK_NORMALIZED, hidden);
+    const auto routeIds = f(deepseek4::DSPARK_ROUTE_IDS, g.selectedExperts), routeWeights = f(deepseek4::DSPARK_ROUTE_WEIGHTS, g.selectedExperts);
+    const auto routedOut = f(deepseek4::DSPARK_ROUTED, hidden), sharedOut = f(deepseek4::DSPARK_SHARED, hidden), combined = f(deepseek4::DSPARK_COMBINED, hidden);
+    const auto gateScratch = f(deepseek4::DSPARK_SHARED_GATE, g.sharedWidth), upScratch = f(deepseek4::DSPARK_SHARED_UP, g.sharedWidth);
 
     const auto pipeline = std::make_shared<MoERoutedPipelineKernelOwner>();
     MoEExpertComputeStage::Params routed;

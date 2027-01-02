@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 using Stage=QwenSparseAttentionStage;using Float=Qwen4ExpFloatBinding;using Int=Qwen4ExpIntBinding;
@@ -42,18 +43,18 @@ void prove(DeviceId device, bool outerLedger = false)
         for(int r=0;r<requests;++r) {
             auto offset=std::size_t(r)*capacity*width*sizeof(float);
             const QwenSparseTransactionPriorBinding original{
-                Int(prior,BufferId::QFN_QSA_TRANSACTION_PRIOR,r*sizeof(qwen4exp::QwenSparseTransactionPrior))};
+                Int(prior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR,r*sizeof(qwen4exp::QwenSparseTransactionPrior))};
             snapshots.push_back(std::make_unique<Stage>(Stage::Params{
                 .device_id=device,.rowCapacity=capacity,.tokenCapacity=32,
-                .replay=Int(replay,BufferId::QFN_QSA_REPLAY,r*3*sizeof(int)),.operation=Stage::SnapshotPrior{
-                    Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),original,
-                    Int(priorTraffic,BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,r*sizeof(qwen4exp::QwenSparsePriorTraffic))}}));
+                .replay=Int(replay,qwen4exp::QFN_QSA_REPLAY,r*3*sizeof(int)),.operation=Stage::SnapshotPrior{
+                    Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),original,
+                    Int(priorTraffic,qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,r*sizeof(qwen4exp::QwenSparsePriorTraffic))}}));
             snapshots.back()->setGPUStream(stream);
             stages.push_back(std::make_unique<Stage>(Stage::Params{.device_id=device,.rowCapacity=capacity,.tokenCapacity=32,
                 .replay=original.storage,.operation=Stage::RetainCandidates{
-                    Float(source,BufferId::QFN_QSA_RAW_KEY,offset),Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS,offset),
-                    Int(observed,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES,r*sizeof(std::uint64_t)),
-                    Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),r,requests,
+                    Float(source,qwen4exp::QFN_QSA_RAW_KEY,offset),Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS,offset),
+                    Int(observed,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES,r*sizeof(std::uint64_t)),
+                    Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),r,requests,
                     RequestRowOrigins::fixedStride(0,capacity),original}}));
             stages.back()->setGPUStream(stream);
         }
@@ -77,9 +78,9 @@ void prove(DeviceId device, bool outerLedger = false)
             outerParams.verifier_state_stages.push_back(stage.get());
         MTPSpeculativeStatePublicationStage outer(outerParams);
         auto outerPlan = qfn_outer_publication_test::plan(outer,
-            {{BufferId::QFN_QSA_PARTIAL_KEYS, &partial},
-             {BufferId::QFN_QSA_TRANSACTION_PRIOR, &prior},
-             {BufferId::QFN_QSA_CANDIDATE_RAW_KEYS, &retained}});
+            {{qwen4exp::QFN_QSA_PARTIAL_KEYS, &partial},
+             {qwen4exp::QFN_QSA_TRANSACTION_PRIOR, &prior},
+             {qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS, &retained}});
         if (outerLedger)
         {
             qfn_outer_publication_test::rejectUnrelatedRead(outer);
@@ -87,7 +88,7 @@ void prove(DeviceId device, bool outerLedger = false)
             // Three request-local hooks share one physical partial-key owner.
             ASSERT_EQ(outerPlan.retained_parent_inputs.size(), 2u);
             EXPECT_THROW(qfn_outer_publication_test::plan(outer,
-                {{BufferId::QFN_QSA_PARTIAL_KEYS, &partial}}), std::logic_error);
+                {{qwen4exp::QFN_QSA_PARTIAL_KEYS, &partial}}), std::logic_error);
             qfn_outer_publication_test::rejectMissingWrites(worker, device, stream, outerPlan, [&] {
                 require(stages.front()->restoreVerifierStateCaptureRowsFromDeviceIndices(
                     std::span(static_cast<const int *>(decisions.gpu_data_ptr()), decisions.numel()), requests, 2, stream),

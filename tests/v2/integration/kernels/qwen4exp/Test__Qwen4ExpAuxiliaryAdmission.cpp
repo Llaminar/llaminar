@@ -27,6 +27,7 @@
 #include "../../../mocks/MockMPIContext.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../../../utils/Qwen4ExpPlacementFixture.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "tensors/TensorFactory.h"
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test
 {
@@ -250,9 +252,9 @@ void proveAdmission(DeviceId device,bool proveArchive=false)
         const auto schema=graph.getSchema();
         const auto requirements=BufferAllocator::resolveLayerBuffers(schema,graph.getResolverConfig(1));
         BufferArena arena(::llaminar2::test::cpuArenaFixtureConfig(&factory));
-        constexpr std::array owners{BufferId::QFN_PLE_TOKEN_HISTORY,BufferId::QFN_PLE_CONV_HISTORY,
-            BufferId::QFN_QSA_POOLED_KEYS,BufferId::QFN_QSA_PARTIAL_KEYS};
-        constexpr std::array protocols{BufferId::QFN_NGRAM_LOOKUP_STATE,BufferId::QFN_QSA_REPLAY};
+        constexpr std::array owners{qwen4exp::QFN_PLE_TOKEN_HISTORY,qwen4exp::QFN_PLE_CONV_HISTORY,
+            qwen4exp::QFN_QSA_POOLED_KEYS,qwen4exp::QFN_QSA_PARTIAL_KEYS};
+        constexpr std::array protocols{qwen4exp::QFN_NGRAM_LOOKUP_STATE,qwen4exp::QFN_QSA_REPLAY};
         for(const auto role:{owners[0],owners[1],owners[2],owners[3],protocols[0],protocols[1]}) {
             const auto declarations=qwen4ExpBufferDeclarations();
             const auto declaration=std::find_if(declarations.begin(),declarations.end(),
@@ -300,7 +302,7 @@ void proveAdmission(DeviceId device,bool proveArchive=false)
         // upload of unspecified host bytes is allowed to establish validity.
         ASSERT_NO_THROW(owner->requireReady(ExplicitGPUStream(streams.consumer).get()));
         const auto tokens=streams.read<std::int32_t>(tensor(owners[0]));
-        for(const auto value:tokens)EXPECT_EQ(value,config.flash_next->ngrams().hash_reset_token);
+        for(const auto value:tokens)EXPECT_EQ(value,qwen4exp::config(config)->ngrams().hash_reset_token);
         const auto history=streams.read<float>(tensor(owners[1]));
         for(const auto value:history)EXPECT_EQ(value,0.0f);
         const auto partial=streams.read<float>(tensor(owners[3]));

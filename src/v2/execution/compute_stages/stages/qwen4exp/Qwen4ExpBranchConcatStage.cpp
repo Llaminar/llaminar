@@ -29,7 +29,7 @@ Qwen4ExpBranchConcatStage::Qwen4ExpBranchConcatStage(Params params)
     const std::array bindings{params_.hidden,params_.embedding,params_.output};
     const std::array bytes{unit*4,unit,unit*8};
     for(std::size_t i=0;i<bindings.size();++i){const auto &b=bindings[i];
-        require(b.tensor&&b.buffer<BufferId::_COUNT&&b.tensor->native_type()==TensorType::FP32&&b.byteOffset%4==0&&
+        require(b.tensor&&isValidBufferId(b.buffer)&&b.tensor->native_type()==TensorType::FP32&&b.byteOffset%4==0&&
             b.byteOffset<=b.tensor->size_bytes()&&bytes[i]<=b.tensor->size_bytes()-b.byteOffset);
         for(std::size_t j=0;j<i;++j){const auto &p=bindings[j];
             require(b.buffer!=p.buffer||b.tensor==p.tensor);
@@ -64,7 +64,8 @@ bool Qwen4ExpBranchConcatStage::execute(IDeviceContext *context) {
     operation_({params_.rows,params_.hidden_dim,pointer(params_.hidden),pointer(params_.embedding),pointer(params_.output)},stream);
     return true;
 }
-ComputeStageType Qwen4ExpBranchConcatStage::type()const{return ComputeStageType::QWEN4EXP_BRANCH_CONCAT;}
+ComputeStageType Qwen4ExpBranchConcatStage::type()const{return ComputeStageType::MODEL_COMPUTE;}
+const char *Qwen4ExpBranchConcatStage::stageTypeName()const{return "QWEN4EXP_BRANCH_CONCAT";}
 std::size_t Qwen4ExpBranchConcatStage::estimatedMemoryBytes()const{
     return std::size_t(params_.rows.physicalRows())*std::size_t(params_.hidden_dim)*4*13;
 }

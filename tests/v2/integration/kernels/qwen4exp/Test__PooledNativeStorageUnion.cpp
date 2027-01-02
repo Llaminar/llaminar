@@ -57,6 +57,7 @@
 #include <optional>
 #include <type_traits>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test {
 namespace {

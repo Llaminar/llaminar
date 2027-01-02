@@ -19,7 +19,7 @@ namespace {
 void require(bool b){if(!b)throw std::invalid_argument("Invalid PLE retained stage binding/geometry");}
 }
 template<TensorType Type>void Qwen4ExpPLERetainedStage::add(Qwen4ExpArenaBinding<Type>b,std::size_t bytes,bool write,const char*name){
- require(b.tensor&&b.tensor->native_type()==Type&&b.buffer<BufferId::_COUNT&&bytes&&bytes%4==0&&b.byteOffset%4==0&&b.byteOffset<=b.tensor->size_bytes()&&bytes<=b.tensor->size_bytes()-b.byteOffset);
+ require(b.tensor&&b.tensor->native_type()==Type&&isValidBufferId(b.buffer)&&bytes&&bytes%4==0&&b.byteOffset%4==0&&b.byteOffset<=b.tensor->size_bytes()&&bytes<=b.tensor->size_bytes()-b.byteOffset);
  operands_.push_back({b.tensor,b.buffer,Type,b.byteOffset,bytes,write,name});
 }
 template<class T,TensorType Type>T*Qwen4ExpPLERetainedStage::pointer(Qwen4ExpArenaBinding<Type>b)const{
@@ -120,7 +120,8 @@ bool Qwen4ExpPLERetainedStage::restoreVerifierStateCaptureRowFromDeviceIndex(std
 bool Qwen4ExpPLERetainedStage::restoreVerifierStateCaptureRowsFromDeviceIndices(std::span<const int> r_view,int n,int stride,void*s){
     if (!deviceVerifierStateMetadataCovers(r_view, n, stride)) return false;
     const int *r = r_view.data();return device().is_gpu()&&publish(r,n,stride,s);}
-ComputeStageType Qwen4ExpPLERetainedStage::type()const{return params_.operation==Operation::SnapshotPrior?ComputeStageType::QWEN4EXP_PLE_SNAPSHOT_PRIOR:ComputeStageType::QWEN4EXP_PLE_RETAIN_CANDIDATES;}
+ComputeStageType Qwen4ExpPLERetainedStage::type()const{return ComputeStageType::MODEL_STATE_UPDATE;}
+const char *Qwen4ExpPLERetainedStage::stageTypeName()const{return params_.operation==Operation::SnapshotPrior?"QWEN4EXP_PLE_SNAPSHOT_PRIOR":"QWEN4EXP_PLE_RETAIN_CANDIDATES";}
 std::size_t Qwen4ExpPLERetainedStage::estimatedMemoryBytes()const{std::size_t n=0;for(const auto&o:operands_)n+=o.bytes;return n;}
 bool Qwen4ExpPLERetainedStage::supportsBackend(ComputeBackendType b)const{return (device().is_cpu()&&b==ComputeBackendType::CPU)||(device().is_cuda()&&b==ComputeBackendType::GPU_CUDA)||(device().is_rocm()&&b==ComputeBackendType::GPU_ROCM);}
 // Dedicated write-only prior/live/traffic roots are materialized by the ordinary

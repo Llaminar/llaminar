@@ -11,6 +11,7 @@
 #include "PooledImmutableDirectedOperation.h"
 #include "PooledImmutableParticipantLocalGraph.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <stdexcept>
 #include <set>
 #include <type_traits>
@@ -22,7 +23,7 @@ size_t index(PooledVictimWireRole role){const auto i=static_cast<unsigned>(role)
 /** @return True only for the current-wave Grant/receipt reverse direction. */
 bool reverse(PooledVictimWireRole role){(void)index(role);return role==PooledVictimWireRole::Grants || role==PooledVictimWireRole::Receipt;}
 /** @return Same original canonical frame/native root, without a view or packet allocation. */
-std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==BufferId::QFN_POOLED_COORDINATOR_FRAME || id==BufferId::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;}
+std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==qwen4exp::QFN_POOLED_COORDINATOR_FRAME || id==qwen4exp::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;}
 /** @brief Retain an exact original phase input; C0 has no dummy operand. */
 void operand(PooledNativeOperandSpans& out,PooledNativeOperand role,const PooledImmutableNativeRoots& roots,PooledPinWireSpan span){
     if(!span.bytes)return;const auto r=root(roots,span.buffer);if(!r || r->is_view() || r->transferStorageOwner()!=r.get() || span.offset>r->size_bytes() || span.bytes>r->size_bytes()-span.offset)throw std::invalid_argument("Victim wave lost its original canonical root/span");out[static_cast<size_t>(role)]=PooledNativeTensorSpan{r,span.buffer,span.offset,span.bytes};
@@ -31,10 +32,10 @@ void operand(PooledNativeOperandSpans& out,PooledNativeOperand role,const Pooled
 PooledPinWireSpan PooledImmutableVictimEdge::source(PooledVictimWireRole role)const {
     (void)index(role);const auto& c=previous_.original().coordinator().parameters();
     switch(role){
-    case PooledVictimWireRole::Plan:return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.victim_headers+size_t{coordinate()}*sizeof(n::VictimPlanHeader),sizeof(n::VictimPlanHeader)};
+    case PooledVictimWireRole::Plan:return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.victim_headers+size_t{coordinate()}*sizeof(n::VictimPlanHeader),sizeof(n::VictimPlanHeader)};
     case PooledVictimWireRole::Decisions:return previous_.source(PooledFreeWireRole::Decisions);
     case PooledVictimWireRole::Grants:return previous_.source(PooledFreeWireRole::Grants);
-    case PooledVictimWireRole::Receipt:return {BufferId::QFN_POOLED_OWNER_NATIVE,previous_.original().owner().parameters().native.header,sizeof(p::VictimAllocationReceipt)};
+    case PooledVictimWireRole::Receipt:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,previous_.original().owner().parameters().native.header,sizeof(p::VictimAllocationReceipt)};
     }
     throw std::invalid_argument("Unknown original victim source");
 }
@@ -47,7 +48,7 @@ PooledPinWireSpan PooledImmutableVictimEdge::destination(PooledVictimWireRole ro
     }
     throw std::invalid_argument("Unknown original victim destination");
 }
-PooledPinWireSpan PooledImmutableVictimEdge::decisionSlice()const noexcept{const auto& c=previous_.original().coordinator().parameters();return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.victim_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice)};}
+PooledPinWireSpan PooledImmutableVictimEdge::decisionSlice()const noexcept{const auto& c=previous_.original().coordinator().parameters();return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.victim_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice)};}
 uint64_t PooledImmutableVictimEdge::messageKey(PooledVictimWireRole role)const{(void)index(role);return ((previous_.original().identity()^(32+static_cast<unsigned>(role)))*1099511628211ULL)|1;}
 std::shared_ptr<const PooledImmutableCapturedVictimWave> PooledImmutableCapturedVictimWave::bind(
     std::shared_ptr<const PooledImmutableCapturedFreeWave> previous,std::shared_ptr<PhysicalMemoryAuthority> memory)
@@ -73,7 +74,7 @@ PooledNativeOperandSpans PooledImmutableCapturedVictimWave::ownerInputs(n::Owner
 PooledNativeOperandSpans PooledImmutableCapturedVictimWave::coordinatorInputs(n::CoordinatorAction action)const {
     requireCurrent();PooledNativeOperandSpans out{};const auto original=previous_->pin()->forward()->coordinatorStorage();const auto& c=original->plan().parameters();const auto roots=original->roots();
     if(action==n::CoordinatorAction::AcquireVictims && declaration_.hasPayload()){operand(out,PooledNativeOperand::Records,roots,declaration_.destination(PooledVictimWireRole::Grants));operand(out,PooledNativeOperand::RecordBytes,roots,*declaration_.incomingGrantCount());}
-    else if(action==n::CoordinatorAction::CompleteVictims)operand(out,PooledNativeOperand::Frontier,roots,{BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier,size_t{c.policy.participants()}*sizeof(p::VictimAllocationReceipt)});
+    else if(action==n::CoordinatorAction::CompleteVictims)operand(out,PooledNativeOperand::Frontier,roots,{qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier,size_t{c.policy.participants()}*sizeof(p::VictimAllocationReceipt)});
     else if(action!=n::CoordinatorAction::PlanVictims)throw std::invalid_argument("Victim binding cannot supply another coordinator phase");return out;
 }
 uint64_t PooledImmutableCapturedVictimWave::captureIdentity()const{requireCurrent();auto value=previous_->captureIdentity();for(size_t i=0;i<bindings_.size();++i){value=((value^i)*1099511628211ULL)|1;if(bindings_[i]){value=((value^bindings_[i]->first.captureIdentity())*1099511628211ULL)|1;value=((value^bindings_[i]->second.captureIdentity())*1099511628211ULL)|1;}}return value;}
@@ -104,7 +105,7 @@ public:
     /** @return Exact original holder/action/endpoint identity for cold successor-chain authentication. */
     bool matches(const q::PooledImmutableCapturedVictimWave* original,q::PooledVictimWireRole role,CapturedTransferEndpoint endpoint)const noexcept{return edge_.get()==original && role_==role && endpoint_==endpoint;}
     /** @return Explicit collective classification, never a hidden multi-device compute stage. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     /** @return This original bound endpoint executes native device-counted transfer kernels, independently from collective-runtime capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return native_collective_?CollectiveGraphCaptureAuthority::RuntimeBackend:CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;}
     /** @return Nominal second-wave name. */
@@ -120,12 +121,12 @@ public:
     /** @return No new packet/root/hot allocation. */
     StageBufferRequirements getBufferRequirements()const override{return {};}
     /** @return Actual original payload plus distinct descriptor/count roles visible to graph publication. */
-    StageBufferContract bufferContract()const override{requireDeclarations();auto c=StageBufferContract::build();const bool producer=endpoint_==CapturedTransferEndpoint::Producer;const auto span=producer?edge_->declaration().source(role_):edge_->declaration().destination(role_);if(producer)c.addInput(span.buffer,"INT8");else c.addPreallocatedInOut(span.buffer,"INT8");if(role_==q::PooledVictimWireRole::Decisions){const auto id=producer?BufferId::QFN_POOLED_COORDINATOR_NATIVE:BufferId::QFN_POOLED_OWNER_NATIVE;if(producer)c.addInput(id,"INT8");else c.addPreallocatedInOut(id,"INT8");}return c;}
+    StageBufferContract bufferContract()const override{requireDeclarations();auto c=StageBufferContract::build();const bool producer=endpoint_==CapturedTransferEndpoint::Producer;const auto span=producer?edge_->declaration().source(role_):edge_->declaration().destination(role_);if(producer)c.addInput(span.buffer,"INT8");else c.addPreallocatedInOut(span.buffer,"INT8");if(role_==q::PooledVictimWireRole::Decisions){const auto id=producer?qwen4exp::QFN_POOLED_COORDINATOR_NATIVE:qwen4exp::QFN_POOLED_OWNER_NATIVE;if(producer)c.addInput(id,"INT8");else c.addPreallocatedInOut(id,"INT8");}return c;}
     /** @return Metadata-only diagnostics. */
     StageDumpInfo buildDumpInfoImpl()const override{StageDumpInfo d;d.addScalarInt("victim_role",static_cast<unsigned>(role_));d.addScalarInt("victim_endpoint",static_cast<unsigned>(endpoint_));return d;}
 private:
     /** @brief Validate actual original arena payload/descriptor/count owners before capture or submission. */
-    void requireDeclarations()const{if(!arena_ || !edge_)throw std::logic_error("Victim endpoint lost original owners");edge_->requireCurrent();(void)edge_->binding(role_,endpoint_);const auto forward=edge_->previous()->pin()->forward();const bool own=reverseVictim(role_)==(endpoint_==CapturedTransferEndpoint::Producer);const auto roots=own?forward->ownerStorage()->roots():forward->coordinatorStorage()->roots();const auto native=own?BufferId::QFN_POOLED_OWNER_NATIVE:BufferId::QFN_POOLED_COORDINATOR_NATIVE,frame=own?BufferId::QFN_POOLED_OWNER_FRAME:BufferId::QFN_POOLED_COORDINATOR_FRAME;const auto span=endpoint_==CapturedTransferEndpoint::Producer?edge_->declaration().source(role_):edge_->declaration().destination(role_);if(arena_->getTensor(native)!=roots.native.get() || (span.buffer==frame && arena_->getTensor(frame)!=roots.frame.get()))throw std::logic_error("Victim arena substituted original native/frame roots");}
+    void requireDeclarations()const{if(!arena_ || !edge_)throw std::logic_error("Victim endpoint lost original owners");edge_->requireCurrent();(void)edge_->binding(role_,endpoint_);const auto forward=edge_->previous()->pin()->forward();const bool own=reverseVictim(role_)==(endpoint_==CapturedTransferEndpoint::Producer);const auto roots=own?forward->ownerStorage()->roots():forward->coordinatorStorage()->roots();const auto native=own?qwen4exp::QFN_POOLED_OWNER_NATIVE:qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,frame=own?qwen4exp::QFN_POOLED_OWNER_FRAME:qwen4exp::QFN_POOLED_COORDINATOR_FRAME;const auto span=endpoint_==CapturedTransferEndpoint::Producer?edge_->declaration().source(role_):edge_->declaration().destination(role_);if(arena_->getTensor(native)!=roots.native.get() || (span.buffer==frame && arena_->getTensor(frame)!=roots.frame.get()))throw std::logic_error("Victim arena substituted original native/frame roots");}
     BufferArena* arena_;std::shared_ptr<const q::PooledImmutableCapturedVictimWave> edge_;q::PooledVictimWireRole role_;CapturedTransferEndpoint endpoint_;
     bool native_collective_=false; // Cold-selected original transport; capture policy never probes runtime state.
     uint64_t identity_=0;
@@ -229,7 +230,7 @@ void requirePooledMixedVictimCompletion(const ComputeGraph& graph,const PooledIm
         }
         priorCommand=r.commandSent;priorReceipt=r.headerReceived;
     }
-    q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,storage->plan().parameters().native.ingress_frontier,count*sizeof(n::p::VictimAllocationReceipt)};
+    q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,storage->plan().parameters().native.ingress_frontier,count*sizeof(n::p::VictimAllocationReceipt)};
     coordinator(original.completed,n::CoordinatorAction::CompleteVictims,q::PooledImmutableCoordinatorOperands(n::CoordinatorAction::CompleteVictims,storage->plan(),{},std::move(spans)));depends(original.completed,priorReceipt);requirePooledOriginalDependencies(graph,original.completed,{priorReceipt});
 }
 PooledImmutableMixedVictimCompletion appendPooledVictimCoordinatorMembers(ComputeGraph& graph,BufferArena& arena,
@@ -266,7 +267,7 @@ PooledImmutableMixedVictimCompletion appendPooledVictimCoordinatorMembers(Comput
         if(!direct){names.push_back(b+"/plan_send");if(positive){names.push_back(b+"/decisions_send");names.push_back(b+"/grant_receive");}}
     }
     victimNames(graph,names);struct Node{std::string name;std::unique_ptr<IComputeStage> stage;};std::vector<Node> nodes;
-    const auto global=[&](n::CoordinatorAction action){q::PooledNativeOperandSpans spans{};if(action==n::CoordinatorAction::CompleteVictims)spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,plan.parameters().native.ingress_frontier,owners.size()*sizeof(n::p::VictimAllocationReceipt)};return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,storage,q::PooledImmutableCoordinatorOperands(action,plan,{},std::move(spans))});};
+    const auto global=[&](n::CoordinatorAction action){q::PooledNativeOperandSpans spans{};if(action==n::CoordinatorAction::CompleteVictims)spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,plan.parameters().native.ingress_frontier,owners.size()*sizeof(n::p::VictimAllocationReceipt)};return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,storage,q::PooledImmutableCoordinatorOperands(action,plan,{},std::move(spans))});};
     const auto localOwner=[&](n::OwnerAction action){return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Owner{action,local->ownerStorage(),local->ownerOperands(action)});};
     const auto localCoordinator=[&](n::CoordinatorAction action){return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,storage,local->coordinatorOperands(action)});};
     const auto transfer=[&](size_t i,q::PooledVictimWireRole role,CapturedTransferEndpoint endpoint){return std::make_unique<PooledVictimTransferStage>(arena,remote[i],role,endpoint);};

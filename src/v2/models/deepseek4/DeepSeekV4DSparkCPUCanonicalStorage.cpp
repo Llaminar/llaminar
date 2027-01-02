@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV4DSparkCPUCanonicalStorage.h"
 
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4NextNCPUGraph.h"
 #include "memory/BufferArena.h"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <vector>
 
 namespace llaminar2::deepseek4
 {
@@ -67,7 +69,7 @@ DSparkCPUCanonicalStorage::DSparkCPUCanonicalStorage(const DeepSeekV4DrafterMani
         append(makeNextNCPUProposalWorkspace(manifest, device, std::max(1, maxRows_ - 1), proposalSupport_));
     else append(makeDSparkCPUProposalWorkspace(manifest, device, proposalSupport_));
     const auto operand = [&](B id, std::size_t rows, std::size_t columns, BufferTensorType type) -> GraphArenaStorageEntry {
-        return {id, {.name = bufferIdName(id), .role = BufferRole::INOUT, .shape = {rows, columns},
+        return {id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::INOUT, .shape = {rows, columns},
                     .tensor_type = type, .device = device_}};
     };
     using T = BufferTensorType;
@@ -106,8 +108,8 @@ DSparkCPUCanonicalBinding DSparkCPUCanonicalStorage::bind(BufferArena &arena, st
 {
     require(memory && arena.usesPhysicalMemoryAuthority(*memory) && arena.isAllocated(),
         "controls must share the materialized arena's exact PMA");
-    std::array<const void *, static_cast<std::size_t>(B::_COUNT)> physical{};
-    std::size_t seen = 0;
+    std::vector<const void *> physical;
+    physical.reserve(entries_.size());
     for (const auto &entry : entries_)
     {
         const auto *tensor = dynamic_cast<const TensorBase *>(arena.getTensor(entry.id));
@@ -116,9 +118,9 @@ DSparkCPUCanonicalBinding DSparkCPUCanonicalStorage::bind(BufferArena &arena, st
             tensor->home_device() == device_ && tensor->raw_data() && tensor->native_type() == type &&
             tensor->shape() == entry.descriptor.shape && tensor->size_bytes() == entry.descriptor.sizeBytes(),
             "required native physical operand differs from the admitted declaration");
-        require(std::find(physical.begin(), physical.begin() + seen, tensor->raw_data()) == physical.begin() + seen,
+        require(std::find(physical.begin(), physical.end(), tensor->raw_data()) == physical.end(),
             "physical arena roots may not alias");
-        physical[seen++] = tensor->raw_data();
+        physical.push_back(tensor->raw_data());
     }
     auto transaction = transaction_.allocate(memory);
     auto comparisons = comparisons_.allocate(std::move(memory));
@@ -130,10 +132,10 @@ DSparkCPUCanonicalBinding::DSparkCPUCanonicalBinding(BufferArena &arena, Aligned
     : transaction_(std::move(transaction)), comparisons_(std::move(comparisons)),
       views_{.transaction = transaction_[0], .response = {ints(arena, B::MTP_GENERATION_CONTROL).data(),
           ints(arena, B::MTP_GENERATION_RESPONSE_TOKENS).data(), ints(arena, B::MTP_CONDITION_TOKEN).data(), context, vocab},
-        .targetInput = {ints(arena, B::DSPARK_PROPOSALS).data(), ints(arena, B::MTP_VERIFIER_INPUT_TOKENS).data(),
+        .targetInput = {ints(arena, deepseek4::DSPARK_PROPOSALS).data(), ints(arena, B::MTP_VERIFIER_INPUT_TOKENS).data(),
           ints(arena, B::MTP_VERIFIER_POSITION_IDS).data(), width}, .logits = floats(arena, B::ALL_POSITION_LOGITS),
-        .confidence = floats(arena, B::DSPARK_CONFIDENCE).data(),
-        .draft = {ints(arena, B::DSPARK_SUPPORT), floats(arena, B::DSPARK_PROBABILITY), proposalSupport},
+        .confidence = floats(arena, deepseek4::DSPARK_CONFIDENCE).data(),
+        .draft = {ints(arena, deepseek4::DSPARK_SUPPORT), floats(arena, deepseek4::DSPARK_PROBABILITY), proposalSupport},
         .targetIds = ints(arena, B::STOCHASTIC_TARGET_TOKEN_IDS), .targetMass = floats(arena, B::STOCHASTIC_TARGET_PROBS),
         .targetScratch = floats(arena, B::STOCHASTIC_TOPK_PARTIAL_VALS), .comparisons = {comparisons_.data(), comparisons_.size()}}
 {}

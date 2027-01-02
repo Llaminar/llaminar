@@ -44,6 +44,7 @@
 #include <thread>
 #include <tuple>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test { namespace {
 namespace q=qwen4exp;namespace n=q::pooled_native;namespace p=n::p;namespace h=q::local_hot;namespace t=q::local_hot_transport;
 #include "PooledImmutableProviderFile.inc"
@@ -287,7 +288,7 @@ void replayLocal(DeviceId device,std::uint32_t slots,bool wide,
             const auto activation=maximumOriginal*8+4+sampling_math::kDeviceGenerationControlCount*4+maximumOriginal*c.file->columns*4+
             (nextWindow?(2*(maximumOriginal/16+1)+4)*sizeof(std::int32_t):0);
             activationLease=memory->claimNewAllocation(device,PhysicalMemoryOwner::ActivationArena,activation);
-            const std::array roles{BufferId::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,BufferId::QFN_PLE_EMBEDDING};
+            const std::array roles{qwen4exp::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,qwen4exp::QFN_PLE_EMBEDDING};
             for(unsigned i=0;i<4;++i){std::shared_ptr<TensorBase> root(declarations[i].materialize(memory));std::memset(root->raw_mutable_data(),0,root->size_bytes());
                 TransferEngine::prepareDeviceInput(root.get(),device,stream);TransferEngine::requireDeviceInput(root.get(),device,stream);
                 requireProvider(arena.registerExternalBuffer(roles[i],root),"Original L1 arena declaration failed");}

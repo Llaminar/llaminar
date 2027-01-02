@@ -9,6 +9,7 @@
 #include "PooledImmutableParticipantLocalGraph.h"
 #include "execution/compute_stages/stages/qwen4exp/PooledImmutableSourcePhaseStage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <stdexcept>
 #include <type_traits>
 #include <algorithm>
@@ -59,23 +60,23 @@ std::uint64_t PooledImmutableLocalOwnerBinding::captureIdentity()const{
 PooledNativeOperandSpans PooledImmutableLocalOwnerBinding::ownerInputs(n::OwnerAction action)const{
     requireCurrent();const auto& c=coordinator_->plan().parameters();const auto& o=owner_->plan().parameters();
     const auto roots=coordinator_->roots();PooledNativeOperandSpans out{};
-    input(out,PooledNativeOperand::Invocation,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.invocation,sizeof(n::Invocation));
+    input(out,PooledNativeOperand::Invocation,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.invocation,sizeof(n::Invocation));
     switch(action){
     case n::OwnerAction::Pin:
         if(hasPayload()){
-            input(out,PooledNativeOperand::Records,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.pin_commands,size_t{c.native.reply_capacity}*sizeof(p::OwnerCommand));
-            input(out,PooledNativeOperand::AllocationSlice,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.pin_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice));
+            input(out,PooledNativeOperand::Records,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.pin_commands,size_t{c.native.reply_capacity}*sizeof(p::OwnerCommand));
+            input(out,PooledNativeOperand::AllocationSlice,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.pin_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice));
         }break;
     case n::OwnerAction::AcquirePins:case n::OwnerAction::AcquireFree:
-        input(out,PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier,
+        input(out,PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier,
             size_t{o.owner.participants()}*(action==n::OwnerAction::AcquirePins?sizeof(p::PinHeader):sizeof(p::FreeAllocationReceipt)));break;
     case n::OwnerAction::AcceptFree:case n::OwnerAction::AcceptVictim:{
         const bool victim=action==n::OwnerAction::AcceptVictim;
-        input(out,PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,
+        input(out,PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,
             (victim?c.native.victim_headers:c.native.free_headers)+size_t{coordinate()}*sizeof(n::FreePlanHeader),sizeof(n::FreePlanHeader));
         if(hasPayload()){
-            input(out,PooledNativeOperand::Records,roots.frame,BufferId::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,size_t{c.policy.maximumUnique()}*sizeof(p::AllocationDecision));
-            input(out,PooledNativeOperand::AllocationSlice,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,
+            input(out,PooledNativeOperand::Records,roots.frame,qwen4exp::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,size_t{c.policy.maximumUnique()}*sizeof(p::AllocationDecision));
+            input(out,PooledNativeOperand::AllocationSlice,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,
                 (victim?c.native.victim_slices:c.native.free_slices)+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice));
         }break;
     }
@@ -98,15 +99,15 @@ PooledImmutableOwnerOperands PooledImmutableLocalOwnerBinding::ownerOperands(n::
 PooledImmutableCoordinatorOperands PooledImmutableLocalOwnerBinding::coordinatorOperands(n::CoordinatorAction action)const{
     requireCurrent();const auto& o=owner_->plan().parameters();const auto roots=owner_->roots();PooledNativeOperandSpans out{};
     if(n::localFrontierImport(action)){
-        input(out,PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,n::localFrontierBytes(action));
-        input(out,PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,header_bytes),sizeof(std::uint64_t));
-        input(out,PooledNativeOperand::OwnerControl,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,o.frame.control,sizeof(p::OwnerFrame));
-        input(out,PooledNativeOperand::AllocationControl,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,o.frame.allocation_control,sizeof(p::AllocationFrame));
-        input(out,PooledNativeOperand::HeaderKind,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,header_kind),sizeof(n::OwnerHeaderKind));
+        input(out,PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,n::localFrontierBytes(action));
+        input(out,PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,header_bytes),sizeof(std::uint64_t));
+        input(out,PooledNativeOperand::OwnerControl,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.control,sizeof(p::OwnerFrame));
+        input(out,PooledNativeOperand::AllocationControl,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.allocation_control,sizeof(p::AllocationFrame));
+        input(out,PooledNativeOperand::HeaderKind,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,header_kind),sizeof(n::OwnerHeaderKind));
     }else if(action==n::CoordinatorAction::AcquirePins || action==n::CoordinatorAction::AcquireFree || action==n::CoordinatorAction::AcquireVictims){
         if(!hasPayload())throw std::invalid_argument("C0 has no local Grant acquisition operation");
-        input(out,PooledNativeOperand::Records,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.replies,size_t{o.native.reply_capacity}*sizeof(p::Grant));
-        input(out,PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,reply_bytes),sizeof(std::uint64_t));
+        input(out,PooledNativeOperand::Records,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.replies,size_t{o.native.reply_capacity}*sizeof(p::Grant));
+        input(out,PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.progress+offsetof(n::OwnerProgress,reply_bytes),sizeof(std::uint64_t));
     }else throw std::invalid_argument("Local adapter received an unrelated coordinator operation");
     return PooledImmutableCoordinatorOperands(action,coordinator_->plan(),std::nullopt,std::move(out),n::SourceCondition::Always,owner_);
 }

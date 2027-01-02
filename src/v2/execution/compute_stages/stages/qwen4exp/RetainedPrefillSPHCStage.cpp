@@ -16,6 +16,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "loaders/PreparedWeightStore.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "tensors/TensorClasses.h"
 #include "transfer/TransferEngine.h"
@@ -99,21 +100,21 @@ namespace llaminar2
 
             // Arena buffers (overlaid cleanly on existing prefill buffers -> 0 extra VRAM)
             TensorBase *prev_write_residual = nullptr;
-            BufferId prev_write_residual_id = BufferId::QFN_HC_NORMALIZED;
+            BufferId prev_write_residual_id = qwen4exp::QFN_HC_NORMALIZED;
             TensorBase *prev_write_block = nullptr;
-            BufferId prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+            BufferId prev_write_block_id = qwen4exp::QFN_HC_NORMALIZED;
             std::size_t prev_write_block_byte_offset = 0u;
             TensorBase *prev_write_gates = nullptr;
-            BufferId prev_write_gates_id = BufferId::QFN_HC_WRITE_LOGITS;
+            BufferId prev_write_gates_id = qwen4exp::QFN_HC_WRITE_LOGITS;
 
             TensorBase *trunk_out = nullptr;
-            BufferId trunk_out_id = BufferId::QFN_HC_NORMALIZED;
+            BufferId trunk_out_id = qwen4exp::QFN_HC_NORMALIZED;
             TensorBase *local_mixed_out = nullptr;
-            BufferId local_mixed_out_id = BufferId::QFN_HC_NORMALIZED;
+            BufferId local_mixed_out_id = qwen4exp::QFN_HC_NORMALIZED;
             std::size_t local_mixed_out_byte_offset = 0u;
 
             TensorBase *hc_normalized_scratch = nullptr;
-            BufferId hc_normalized_scratch_id = BufferId::QFN_HC_READ_LOGITS;
+            BufferId hc_normalized_scratch_id = qwen4exp::QFN_HC_READ_LOGITS;
             TensorBase *hc_read_logits_scratch = nullptr;
             BufferId hc_read_logits_scratch_id = BufferId::HIDDEN_STATE;
             TensorBase *hc_raw_down_scratch = nullptr;
@@ -256,7 +257,8 @@ namespace llaminar2
                 }
             }
 
-            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_RESIDUAL_READ; }
+            ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+            const char *stageTypeName() const override { return "QWEN4EXP_RESIDUAL_READ"; }
             std::string name() const override
             {
                 return params_.stage_name.empty() ? "retained_prefill_sp_hc" : params_.stage_name;
@@ -676,7 +678,7 @@ namespace llaminar2
             struct Port
             {
                 TensorBase *tensor = nullptr;
-                BufferId id = BufferId::QFN_HC_NORMALIZED;
+                BufferId id = qwen4exp::QFN_HC_NORMALIZED;
                 std::size_t bytes = 0u;
                 std::shared_ptr<const CapturedDeviceStorageLease> lease;
             };
@@ -776,9 +778,9 @@ namespace llaminar2
             const auto contract = stage->bufferContract();
             auto isProtected = [](BufferId id) noexcept {
                 return id == BufferId::HIDDEN_STATE ||
-                       id == BufferId::QFN_HC_NORMALIZED ||
-                       id == BufferId::QFN_HC_READ_LOGITS ||
-                       id == BufferId::QFN_HC_WRITE_LOGITS;
+                       id == qwen4exp::QFN_HC_NORMALIZED ||
+                       id == qwen4exp::QFN_HC_READ_LOGITS ||
+                       id == qwen4exp::QFN_HC_WRITE_LOGITS;
             };
             for (const auto &b : contract.inputs)
                 if (isProtected(b.id))
@@ -1256,7 +1258,7 @@ namespace llaminar2
             sp_p.local_tp = cfg.local_tp;
 
             sp_p.prev_write_residual = is_first ? cfg.hidden_state : cfg.hc_normalized;
-            sp_p.prev_write_residual_id = is_first ? BufferId::HIDDEN_STATE : BufferId::QFN_HC_NORMALIZED;
+            sp_p.prev_write_residual_id = is_first ? BufferId::HIDDEN_STATE : qwen4exp::QFN_HC_NORMALIZED;
             if (!is_first)
             {
                 if (is_dense_recv)
@@ -1265,7 +1267,7 @@ namespace llaminar2
                     sp_p.dense_pub_exchange = site.upstream_dense_recv_info.exchange;
                     sp_p.dense_pub_fp16 = site.upstream_dense_recv_info.dense_pub_fp16;
                     sp_p.prev_write_block = cfg.hc_normalized;
-                    sp_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+                    sp_p.prev_write_block_id = qwen4exp::QFN_HC_NORMALIZED;
                     sp_p.prev_write_block_byte_offset = block_offset;
                 }
                 else if (site.upstream_already_reduced)
@@ -1284,23 +1286,23 @@ namespace llaminar2
                     sp_p.peer_rs_via_fp16 = site.upstream_ar_via_fp16;
 
                     sp_p.prev_write_block = cfg.hc_normalized;
-                    sp_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+                    sp_p.prev_write_block_id = qwen4exp::QFN_HC_NORMALIZED;
                     sp_p.prev_write_block_byte_offset = block_offset;
                 }
                 sp_p.prev_write_gates = cfg.hc_write_logits;
-                sp_p.prev_write_gates_id = BufferId::QFN_HC_WRITE_LOGITS;
+                sp_p.prev_write_gates_id = qwen4exp::QFN_HC_WRITE_LOGITS;
             }
             sp_p.trunk_out = cfg.hc_normalized;
-            sp_p.trunk_out_id = BufferId::QFN_HC_NORMALIZED;
+            sp_p.trunk_out_id = qwen4exp::QFN_HC_NORMALIZED;
             sp_p.local_mixed_out = cfg.hc_normalized;
-            sp_p.local_mixed_out_id = BufferId::QFN_HC_NORMALIZED;
+            sp_p.local_mixed_out_id = qwen4exp::QFN_HC_NORMALIZED;
             sp_p.local_mixed_out_byte_offset = mixed_offset;
             sp_p.peer_ag_output = desc.read.output.tensor;
             sp_p.peer_ag_output_id = desc.read.output.buffer;
             sp_p.peer_ag_columns = uH;
 
             sp_p.hc_normalized_scratch = cfg.hc_read_logits;
-            sp_p.hc_normalized_scratch_id = BufferId::QFN_HC_READ_LOGITS;
+            sp_p.hc_normalized_scratch_id = qwen4exp::QFN_HC_READ_LOGITS;
             sp_p.hc_read_logits_scratch = cfg.hidden_state;
             sp_p.hc_read_logits_scratch_id = BufferId::HIDDEN_STATE;
             sp_p.hc_raw_down_scratch = dynamic_cast<TensorBase *>(desc.hc_down.C);
@@ -1319,7 +1321,7 @@ namespace llaminar2
             {
                 sp_p.injection = desc.injection;
                 sp_p.hc_injection_out = cfg.hc_write_logits;
-                sp_p.hc_injection_out_id = BufferId::QFN_HC_WRITE_LOGITS;
+                sp_p.hc_injection_out_id = qwen4exp::QFN_HC_WRITE_LOGITS;
             }
             sp_p.norm_gain = desc.branch_norm.gain.tensor;
             sp_p.hc_down = desc.hc_down;
@@ -1377,14 +1379,14 @@ namespace llaminar2
             bc_p.tp_ctx = cfg.local_tp;
             bc_p.participant_device_index = cfg.participant_index;
             bc_p.trunk_shard = cfg.hc_normalized;
-            bc_p.trunk_shard_buffer_id = BufferId::QFN_HC_NORMALIZED;
+            bc_p.trunk_shard_buffer_id = qwen4exp::QFN_HC_NORMALIZED;
             bc_p.trunk_row0 = cfg.hidden_state;
             bc_p.trunk_row0_buffer_id = BufferId::HIDDEN_STATE;
             bc_p.trunk_cols = 4u * uH;
             bc_p.gates_shard = cfg.hc_write_logits;
-            bc_p.gates_shard_buffer_id = BufferId::QFN_HC_WRITE_LOGITS;
+            bc_p.gates_shard_buffer_id = qwen4exp::QFN_HC_WRITE_LOGITS;
             bc_p.gates_row0 = cfg.hc_write_logits;
-            bc_p.gates_row0_buffer_id = BufferId::QFN_HC_WRITE_LOGITS;
+            bc_p.gates_row0_buffer_id = qwen4exp::QFN_HC_WRITE_LOGITS;
             bc_p.gate_cols = 4u;
             bc_p.rows = static_cast<std::size_t>(M);
             bc_p.live_rows_device = cfg.live_rows_device;
@@ -1448,15 +1450,15 @@ namespace llaminar2
                 exit_p.peer_rs_input_id = old_ar->params().tensor_buffer_id.value_or(block_buf_id);
                 exit_p.peer_rs_via_fp16 = exit_ar_via_fp16;
                 exit_p.prev_write_block = cfg.hc_normalized;
-                exit_p.prev_write_block_id = BufferId::QFN_HC_NORMALIZED;
+                exit_p.prev_write_block_id = qwen4exp::QFN_HC_NORMALIZED;
                 exit_p.prev_write_block_byte_offset = block_offset;
             }
             exit_p.prev_write_residual = cfg.hc_normalized;
-            exit_p.prev_write_residual_id = BufferId::QFN_HC_NORMALIZED;
+            exit_p.prev_write_residual_id = qwen4exp::QFN_HC_NORMALIZED;
             exit_p.prev_write_gates = cfg.hc_write_logits;
-            exit_p.prev_write_gates_id = BufferId::QFN_HC_WRITE_LOGITS;
+            exit_p.prev_write_gates_id = qwen4exp::QFN_HC_WRITE_LOGITS;
             exit_p.trunk_out = cfg.hc_normalized;
-            exit_p.trunk_out_id = BufferId::QFN_HC_NORMALIZED;
+            exit_p.trunk_out_id = qwen4exp::QFN_HC_NORMALIZED;
             exit_p.peer_ag_output = cfg.hidden_state;
             exit_p.peer_ag_output_id = BufferId::HIDDEN_STATE;
             exit_p.peer_ag_columns = 4u * uH;

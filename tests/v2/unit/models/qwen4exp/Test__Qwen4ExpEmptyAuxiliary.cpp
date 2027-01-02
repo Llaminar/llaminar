@@ -10,6 +10,7 @@
 #include "backends/BackendManager.h"
 #include "kernels/IHybridKVCache.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
@@ -101,7 +102,7 @@ TEST(Qwen4ExpEmptyAuxiliary, RejectsForeignCacheGeometryAndStreamsBeforeMutation
     EXPECT_THROW(Qwen4ExpGraph(gpu).initializeCacheAuxiliaryState(*cache,reinterpret_cast<void *>(std::uintptr_t{1})),std::invalid_argument);
     // Nonempty source ownership still requires actual declared banks and cannot
     // enter the no-state path merely because no arena has been provided.
-    auto ple=emptyAuxiliaryConfig(DeviceId::cpu(),config.flash_next->ngrams().decoder_layer);
+    auto ple=emptyAuxiliaryConfig(DeviceId::cpu(),qwen4exp::config(config)->ngrams().decoder_layer);
     auto pleCache=emptyAuxiliaryCache(ple,mpi);
     EXPECT_THROW(Qwen4ExpGraph(ple).initializeCacheAuxiliaryState(*pleCache,nullptr),std::invalid_argument);
     EXPECT_EQ(cache->auxiliaryState(),nullptr);EXPECT_EQ(pleCache->auxiliaryState(),nullptr);

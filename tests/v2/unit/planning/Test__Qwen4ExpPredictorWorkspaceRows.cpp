@@ -6,6 +6,7 @@
  * estimators and the Dense0 FC composer. It returns typed row inputs only;
  * PhysicalMemoryAuthority remains the sole allocation/admission ledger.
  */
+#include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include "planning/WorkspaceMemoryEstimator.h"
 #include <gtest/gtest.h>

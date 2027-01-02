@@ -35,7 +35,7 @@ void require(bool condition,const char *message)
 template<TensorType Type>
 void check(Qwen4ExpArenaBinding<Type> binding,std::size_t bytes,std::size_t alignment=4)
 {
-    require(binding.tensor && binding.tensor->native_type()==Type && binding.buffer<BufferId::_COUNT &&
+    require(binding.tensor && binding.tensor->native_type()==Type && isValidBufferId(binding.buffer) &&
         binding.byteOffset%alignment==0 && binding.byteOffset<=binding.tensor->size_bytes() &&
         bytes<=binding.tensor->size_bytes()-binding.byteOffset,
         "Immutable lookup stage requires aligned native arena views with sufficient admitted capacity");

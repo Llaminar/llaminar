@@ -14,6 +14,7 @@
 #include "GpuPreparedGemmHarness.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/GatedRMSNormStage.h"
 #include "backends/BackendManager.h"
@@ -23,6 +24,7 @@
 #include <array>
 #include <deque>
 #include <stdexcept>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test
 {
 /** @brief The three main composition sites, with both block-weight roles explicit. */
@@ -39,10 +41,10 @@ struct HCQueryActivations final
           inject({static_cast<size_t>(rows),4}), blockGain({128})
     {
         buffers.current_hidden=&trunk; buffers.normalized=&mixed; buffers.attn_proj=&block;
-        buffers.extensions[BufferId::QFN_HC_NORMALIZED]=&normalized;
-        buffers.extensions[BufferId::QFN_HC_DOWN]=&down;
-        buffers.extensions[BufferId::QFN_HC_READ_LOGITS]=&logits;
-        buffers.extensions[BufferId::QFN_HC_WRITE_LOGITS]=&inject;
+        buffers.extensions[qwen4exp::QFN_HC_NORMALIZED]=&normalized;
+        buffers.extensions[qwen4exp::QFN_HC_DOWN]=&down;
+        buffers.extensions[qwen4exp::QFN_HC_READ_LOGITS]=&logits;
+        buffers.extensions[qwen4exp::QFN_HC_WRITE_LOGITS]=&inject;
         std::fill_n(blockGain.mutable_data(),blockGain.numel(),1.0f);
     }
     FP32Tensor trunk,normalized,down,logits,mixed,block,inject,blockGain;
@@ -130,7 +132,9 @@ public:
             head_=weights("output_hc_");
             Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false),config);
             config.default_device=device;
-            config.qfn_hc_up_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+            qwen4exp::updateGraphExtension(config,[](auto &ext) {
+                ext.hc_up_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+            });
         }
         catch(...){retire();throw;}
     }
@@ -147,9 +151,13 @@ public:
         ModelWeightBindings bindings;
         bindings.get_layer_weights=[this](int layer) {
             if(layer!=0)throw std::invalid_argument("HC fixture was asked for another physical source layer");
-            LayerWeightBindings value;value.flash_next.attention=attention_;value.flash_next.ffn=ffn_;return value;
+            LayerWeightBindings value;
+            Qwen4ExpLayerWeights<const WeightBinding *> qfn;
+            qfn.attention=attention_;qfn.ffn=ffn_;
+            qwen4exp::setLayerWeightBindings(value,std::move(qfn));
+            return value;
         };
-        bindings.hyper_connection_head=head_;
+        qwen4exp::setHeadWeightBindings(bindings,head_);
         result->setWeightBindings(bindings);
         return result;
     }

@@ -9,12 +9,14 @@
 #include "Qwen4ExpPredictorProjectionLayout.h"
 #include "../../../../models/GraphTypes.h"
 #include "../../../../models/qwen4exp/Qwen4ExpConfig.h"
+#include "../../../../models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../../../../execution/local_execution/graph/GraphBuildUtils.h"
 namespace llaminar2 {
 Qwen4ExpPredictorProjectionLayout Qwen4ExpPredictorProjectionLayout::fromFrozen(
     MTPShiftedKVHeadLayout selected,const GraphConfig &config,const MTPDepthWeightBindings &weights,DeviceId device)
 {
-    if (!config.flash_next || weights.source_layer_index!=static_cast<int>(config.flash_next->mainLayers()) || weights.depth_index!=0)
+    const auto &qfn_cfg = qwen4exp::config(config);
+    if (!qfn_cfg || weights.source_layer_index!=static_cast<int>(qfn_cfg->mainLayers()) || weights.depth_index!=0)
         throw std::invalid_argument("Dense0 projection requires the separate sourceN/depth0 policy of its exact main model");
     const int participants=config.tp_config ? config.tp_config->worldSize() : 1;
     const int participant=config.tp_config ? config.local_rank : 0;

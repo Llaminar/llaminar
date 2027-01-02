@@ -30,6 +30,8 @@
 #include "MoEIntermediateShardStaticGraphAdmission.h"
 #include "MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4GroupedRoutedSource.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchange.h"
 #include "MoEOverlayActivationBatchResources.h"
@@ -704,16 +706,17 @@ namespace llaminar2
                 config.world_rank = rank_plan.rank;
                 config.device = device;
                 // Concrete attention policy is resolved once after this input is fully authored.
-                config.qfn_hc_up_activation = profile.flash_next
+                const bool is_qfn = qwen4exp::memoryGeometry(profile) != nullptr;
+                config.qfn_hc_up_activation = is_qfn
                     ? debugEnv().gemm.qfn_hc_up_activation
                     : QuantizedActivationOperandPrecision::SingleQ8;
-                config.qfn_gdn_output_activation = profile.flash_next
+                config.qfn_gdn_output_activation = is_qfn
                     ? debugEnv().gemm.qfn_gdn_output_activation
                     : QuantizedActivationOperandPrecision::SingleQ8;
-                config.qfn_fa_output_activation = profile.flash_next
+                config.qfn_fa_output_activation = is_qfn
                     ? debugEnv().gemm.qfn_fa_output_activation
                     : QuantizedActivationOperandPrecision::SingleQ8;
-                config.qfn_gdn_qkv_activation = profile.flash_next
+                config.qfn_gdn_qkv_activation = is_qfn
                     ? debugEnv().gemm.qfn_gdn_qkv_activation
                     : QuantizedActivationOperandPrecision::SingleQ8;
                 config.device_total_bytes = total_bytes;
@@ -760,7 +763,7 @@ namespace llaminar2
                 {
                     const auto &gpu = inventoryGPU(inventory, device);
                     config.device_compute_units = gpu.compute_units;
-                    if (profile.deepseek_v4 && device.is_cuda() && total_shards > 1)
+                    if (deepseek4::memoryGeometry(profile) && device.is_cuda() && total_shards > 1)
                         config.observed_cuda = ObservedCUDAArchitecture{device,
                             gpu.compute_capability_major, gpu.compute_capability_minor, gpu.compute_units};
                 }
@@ -857,7 +860,7 @@ namespace llaminar2
                         PrefixCacheStorageMode::Device;
                 if (device.is_gpu() &&
                     (owns_host_prefix_tier ||
-                     config.weight_load_staging.host_bytes != 0u || profile.flash_next.has_value()))
+                     config.weight_load_staging.host_bytes != 0u || qwen4exp::memoryGeometry(profile) != nullptr))
                 {
                     // Match the actual rank-local host allocator. NUMA binding
                     // controls placement, not DeviceId's CPU ordinal.
@@ -907,7 +910,7 @@ namespace llaminar2
                 if(device.is_cpu() && config.serial_routed_expert_participant_count>0)
                 {
                     const auto &capture=debugEnv().execution;
-                    const bool exact = profile.deepseek_v4 && deepseek4::requiresExactMappedWidths(&overlay_plan);
+                    const bool exact = deepseek4::memoryGeometry(profile) && deepseek4::requiresExactMappedWidths(&overlay_plan);
                     if(!exact && capture.prefill_graph_max_cached_buckets<=int(kExpertOverlayPrefillGraphIdentityReserve))
                         throw std::invalid_argument("CPU serial admission has no retained prefill identity budget");
                     // Project the CUDA exchange's actual width inventory, not
@@ -966,18 +969,18 @@ namespace llaminar2
                                 continuation_uses_dense_tp && total_shards > 1 &&
                                 domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
                             const auto shard_path = selectGPUIntermediateShardGraphPath(&overlay_plan, device,
-                                native_shard, profile.deepseek_v4.has_value(), config.mtp_enabled);
+                                native_shard, deepseek4::memoryGeometry(profile) != nullptr, config.mtp_enabled);
                             config.routed_projection_workspace = routedProjectionWorkspaceOwnership(shard_path);
                             if (shard_path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
                                 config.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::NoCompactEndpoint;
                             config.cuda_qfn_persistent_megakernels =
                                 device.is_cuda() &&
-                                profile.flash_next.has_value() &&
+                                qwen4exp::memoryGeometry(profile) != nullptr &&
                                 (hasStationaryTensorShardTopology(overlay_plan) ||
                                  hasMappedGPUCPUIntermediateShardTopology(overlay_plan));
                             config.rocm_qfn_persistent_megakernels =
                                 device.is_rocm() &&
-                                profile.flash_next.has_value() &&
+                                qwen4exp::memoryGeometry(profile) != nullptr &&
                                 domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded;
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;
@@ -1035,7 +1038,7 @@ namespace llaminar2
                 devices.reserve(participants.size());
                 for (const auto &participant : participants)
                     devices.push_back(participant.toLocalDeviceId());
-                if (profile.deepseek_v4)
+                if (deepseek4::memoryGeometry(profile))
                 {
                     const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
                     if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
@@ -1144,7 +1147,7 @@ namespace llaminar2
                          continuation_uses_dense_tp &&
                          dense_total_shards > 1)
                 {
-                    if (profile.deepseek_v4)
+                    if (const auto *dsv4 = deepseek4::memoryGeometry(profile))
                     {
                         if (const auto &retained = rank_plan.runtime.retained_local_tp_assignment;
                             retained && retained->worldSize() == dense_total_shards)
@@ -1156,7 +1159,7 @@ namespace llaminar2
                             std::vector<DeviceId> tp_devices(
                                 static_cast<size_t>(dense_total_shards), config.device);
                             auto assignments = DeepSeekV4TensorParallelGeometry::partition(
-                                    *profile.deepseek_v4, dense_total_shards)
+                                    *dsv4, dense_total_shards)
                                 .bindParticipants(tp_devices, profile.d_ff, profile.vocab_size);
                             if (originalSharedExpertTPGeometry(profile, rank_plan.runtime.mtp).has_value())
                                 assignments = bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignments);
@@ -1219,9 +1222,9 @@ namespace llaminar2
                     config.ngram_fixed_head_pipeline = fixed_ple_pipeline;
                 }
             }
-            if(profile.flash_next)
+            if(const auto *qfn = qwen4exp::memoryGeometry(profile))
             {
-                const auto layer=static_cast<int>(profile.flash_next->ple_decoder_layer);
+                const auto layer=static_cast<int>(qfn->ple_decoder_layer);
                 for(auto &config:configs)
                     if(config.execution_role==DeviceExecutionMemoryRole::ContinuationGraph&&
                         config.first_layer<=layer&&(config.last_layer<0||config.last_layer>=layer))
@@ -1281,9 +1284,10 @@ namespace llaminar2
             // Select one family for the entire cohort before pricing prepared weights
             // and arena planes. CPU experts, other source encodings and different
             // shard widths have their own original-weight execution contract.
-            if (profile.deepseek_v4 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() &&
+            if (const auto *dsv4 = deepseek4::memoryGeometry(profile);
+                dsv4 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() &&
                 !retainsMTPGraphCapacity(rank_plan.runtime.mtp) &&
-                deepseek4::groupedRoutedModelGeometry(*profile.deepseek_v4) &&
+                deepseek4::groupedRoutedModelGeometry(*dsv4) &&
                 // The local BOM alone cannot exclude a CPU expert on another rank.
                 std::all_of(overlay_plan.domains.begin(), overlay_plan.domains.end(), [](const auto &domain) {
                     return std::all_of(domain.participants.begin(), domain.participants.end(),
@@ -1333,7 +1337,7 @@ namespace llaminar2
                             !complete(deepseek4::groupedIndexerSources, indexed) ||
                             (indexed != priorIndex && compressed == prior)) return false;
                     }
-                    const auto &geometry = *profile.deepseek_v4;
+                    const auto &geometry = *dsv4;
                     return indexed == geometry.csa_layers && compressed == geometry.csa_layers + geometry.hca_layers;
                 };
                 const auto supportsGrouped = [&](const DevicePlanConfig &cfg) {
@@ -1704,7 +1708,7 @@ namespace llaminar2
             // An ordinary colocated DeepSeek continuation owns one exclusive
             // directory shared between serial publisher stages, not per graph
             // bucket. The host part is a temporary cold roster upload only.
-            if (const auto ordinary = profile.deepseek_v4 && family.max_mtp_draft_depth == 0 && family.mtp_source_layers.empty()
+            if (const auto ordinary = deepseek4::memoryGeometry(profile) && family.max_mtp_draft_depth == 0 && family.mtp_source_layers.empty()
                     ? deepseek4::OrdinaryResidentRequest::from(family.max_request_count, rank_plan.runtime.mtp) : std::nullopt)
             {
                 const auto transfer = debugEnv().moe_expert_overlay.dense_transfer
@@ -1826,7 +1830,7 @@ namespace llaminar2
                 if (device.is_gpu() && continuation == result.device_inputs.end() &&
                     endpoint_devices.contains(device) &&
                     input.activation_batch_inventory &&
-                    profile.flash_next &&
+                    qwen4exp::memoryGeometry(profile) &&
                     input.overlay_plan &&
                     input.overlay_plan->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident)
                 {
@@ -1903,7 +1907,7 @@ namespace llaminar2
                 // or continuation participants materialize these executables.
                 const bool owns_stage_graphs = device.is_gpu() &&
                     (endpoint_devices.contains(device) || continuation != result.device_inputs.end());
-                if (device.is_cuda() && profile.deepseek_v4 &&
+                if (device.is_cuda() && deepseek4::memoryGeometry(profile) &&
                     continuation != result.device_inputs.end() && continuation->gpu_serving_request &&
                     captured_inventory.bounded_megakernel_executable_count == 0u)
                 {
@@ -1915,7 +1919,7 @@ namespace llaminar2
                 }
                 std::size_t captured_graph_bytes = owns_stage_graphs
                     ? estimateCapturedGraphExecutableBytes(device, captured_inventory) : 0u;
-                if (device.is_cuda() && profile.deepseek_v4 &&
+                if (device.is_cuda() && deepseek4::memoryGeometry(profile) &&
                     continuation != result.device_inputs.end() && continuation->gpu_serving_request && owns_stage_graphs)
                 {
                     // Measured on 2x H100 NVL: 48 MiB at parallel=1, 80-86 MiB at parallel=8 (default drafts=3),
@@ -2227,9 +2231,10 @@ namespace llaminar2
         if (parent.runtime.ngram_table_policy.isGPUFixedHeadSharded()) {
             const auto* profile = stages.front().model_profile;
             const auto* inventory = stages.front().rank_inventory;
-            if (!profile || !profile->flash_next || !inventory || inventory->rank != parent.rank)
+            const auto* qfn = profile ? qwen4exp::memoryGeometry(*profile) : nullptr;
+            if (!profile || !qfn || !inventory || inventory->rank != parent.rank)
                 throw std::invalid_argument("Fixed PLE pipeline requires its original QFN source and rank inventory");
-            const auto layer = static_cast<int>(profile->flash_next->ple_decoder_layer);
+            const auto layer = static_cast<int>(qfn->ple_decoder_layer);
             int reader_stage = -1;
             std::set<std::string> uuids;
             std::vector<std::vector<PhysicalMemoryAllocatorIdentity>> roster;
@@ -2256,7 +2261,7 @@ namespace llaminar2
             }
             fixed_ple_pipeline = std::make_shared<const ImmutableFixedHeadPipelineProjection>(
                 ImmutableFixedHeadPipelineProjection::checked(parent.rank, reader_stage,
-                    profile->flash_next->ple_heads, stages.front().resident_graph_rows, roster));
+                    qfn->ple_heads, stages.front().resident_graph_rows, roster));
         }
         return planFixedGroups(stages, transfers, fixed_ple_pipeline);
     }

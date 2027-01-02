@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "GraphSnapshotMemoryCapacity.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include "snapshots/Qwen4ExpSnapshotGeometry.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"

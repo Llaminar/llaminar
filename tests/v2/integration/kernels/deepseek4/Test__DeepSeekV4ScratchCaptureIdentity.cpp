@@ -27,6 +27,7 @@
 #include <dlfcn.h>
 #include <iostream>
 #include <numeric>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 using namespace llaminar2;
 using namespace llaminar2::deepseek4;
@@ -81,21 +82,21 @@ TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
         ComputeGraph graph;
         graph.addNode("raw", std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = stage_rows,
             .operation = Stage::RawStore{format, window, NativeIntInput{device, count + 1, rows},
-                {kv, B::K_PROJ}, {ring, B::DSV4_RAW_RING}}}), device);
+                {kv, B::K_PROJ}, {ring, deepseek4::DSV4_RAW_RING}}}), device);
         graph.addNode("wo_a", std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = stage_rows,
             .operation = Stage::GroupedProjection{groups, rank, group_width, DeepSeekV4NativeWeightBinding(wo_a),
-                {attention, B::DSV4_ATTN}, {low, B::DSV4_OA}}}), device);
+                {attention, deepseek4::DSV4_ATTN}, {low, deepseek4::DSV4_OA}}}), device);
         graph.addNode("wo_b", std::make_unique<GEMMStage>(GEMMStage::Params{
             .device_id = device, .A = &low, .B = &wo_b, .C = &partial, .m = rows, .n = hidden, .k = k,
-            .a_buffer_id = B::DSV4_OA, .c_buffer_id = B::ATTN_PROJ,
+            .a_buffer_id = deepseek4::DSV4_OA, .c_buffer_id = B::ATTN_PROJ,
             .prepared_ref = weights.ref, .prepared_store = weights.store.get()}), device);
         graph.addNode("sum", std::make_unique<TPAllreduceStage>(TPAllreduceStage::Params{
             .device_id = device, .tp_ctx = &topology, .tensor = &partial, .count = rows * hidden,
             .precision = "fp32", .tensor_buffer_id = B::ATTN_PROJ, .sideband_device_index = 0,
             .live_rows = NativeCollectiveRows(live, hidden)}), device);
         graph.addNode("hc", std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = stage_rows,
-            .operation = Stage::HCWrite{hc, hidden, {partial, B::ATTN_PROJ}, {post, B::DSV4_HC_POST},
-                {comb, B::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}}), device);
+            .operation = Stage::HCWrite{hc, hidden, {partial, B::ATTN_PROJ}, {post, deepseek4::DSV4_HC_POST},
+                {comb, deepseek4::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}}), device);
         graph.addDependency("wo_b", "raw");
         graph.addDependency("wo_b", "wo_a");
         graph.addDependency("sum", "wo_b");

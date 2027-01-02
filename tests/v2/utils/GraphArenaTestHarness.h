@@ -76,13 +76,15 @@ namespace llaminar2::test
                 std::is_base_of_v<ITensor, TensorT>,
                 "GraphArenaTestHarness tensors must implement ITensor");
 
-            const size_t index = static_cast<size_t>(id);
-            if (index >= tensors_.size())
+            const size_t index = bufferIdSlotIndex(id);
+            if (index == static_cast<size_t>(-1))
                 throw std::out_of_range("GraphArenaTestHarness received an invalid BufferId");
+            if (index >= tensors_.size())
+                tensors_.resize(index + 1);
             if (tensors_[index] || arena_.isRegistered(id))
                 throw std::logic_error(
                     std::string("GraphArenaTestHarness duplicate BufferId: ") +
-                    bufferIdName(id));
+                    arena_.bufferName(id));
 
             auto tensor = std::make_unique<TensorT>(
                 std::forward<Args>(args)...);
@@ -91,7 +93,7 @@ namespace llaminar2::test
             {
                 throw std::runtime_error(
                     std::string("GraphArenaTestHarness failed to bind BufferId: ") +
-                    bufferIdName(id));
+                    arena_.bufferName(id));
             }
             tensors_[index] = std::move(tensor);
             return result;
@@ -108,11 +110,8 @@ namespace llaminar2::test
         }
 
     private:
-        static constexpr size_t kBufferCount =
-            static_cast<size_t>(BufferId::_COUNT);
-
         BufferArena arena_;
-        std::array<std::unique_ptr<ITensor>, kBufferCount> tensors_{};
+        std::vector<std::unique_ptr<ITensor>> tensors_{};
     };
 
 } // namespace llaminar2::test

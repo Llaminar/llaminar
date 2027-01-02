@@ -22,6 +22,7 @@
 #include "../../mocks/MockLocalTPContext.h"
 #include "loaders/ModelContext.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <limits>
@@ -329,8 +330,8 @@ namespace
     void expectQFNProjectionBanks(const ModelMemoryProfile &profile)
     {
         ASSERT_EQ(profile.d_model, 2560);
-        ASSERT_TRUE(profile.flash_next);
-        ASSERT_EQ(profile.flash_next->residual_width, 10240u);
+        ASSERT_NE(qwen4exp::memoryGeometry(profile), nullptr);
+        ASSERT_EQ(qwen4exp::memoryGeometry(profile)->residual_width, 10240u);
         for (const int degree : {2, 4, 8})
         {
             SCOPED_TRACE(::testing::Message() << "TP=" << degree);

@@ -21,6 +21,7 @@
 #include "loaders/GPUVramPreflight.h"
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/WeightManager.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "planning/ModelMemoryProfile.h"
@@ -233,7 +234,7 @@ TEST(DeepSeekV4CUDAShardReplay, FlashWidthOriginalProjectionsOnOnePhysicalGPU)
     });
     auto dsv4 = deepseek4::createCUDADeepSeekV4Kernels();
     ASSERT_TRUE(dsv4);
-    const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4,kDegree);
+    const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile),kDegree);
     std::array<std::vector<float>,kDegree> partials;
     for (int rank = 0; rank < kDegree; ++rank)
     {

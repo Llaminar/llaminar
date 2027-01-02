@@ -13,12 +13,14 @@
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "kernels/common/PagedBodyRecorder.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.h"
 #include "models/deepseek4/DeepSeekV4NextNCUDAGraph.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4VerifierUndoStage.h"
 
@@ -47,13 +49,14 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
     const bool kv_only = input.serving_predictor == ForwardInput::ServingPredictor::KV;
     if (gpu_serving_ && gpu_serving_->block_drafts)
     {
-        if (!dspark_cuda_cold_ || !dspark_cuda_sidecar_ || !input.paged_body || !input.paged_body->binding().model || !graph_builder_->config().deepseek_v4)
+        const auto *ds_ext = deepseek4::graphExtension(graph_builder_->config());
+        if (!dspark_cuda_cold_ || !dspark_cuda_sidecar_ || !input.paged_body || !input.paged_body->binding().model || !ds_ext || !ds_ext->config)
             return GraphBuildResult("DeepSeek-V4 serving drafter requires its prepared sidecar and seat state");
         const auto &m = dspark_cuda_sidecar_->manifest();
         const auto &binding = input.paged_body->binding();
         const auto &model_state = *binding.model;
-        const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_builder_->config().deepseek_v4)
-            .withIndexerStorage(deepseek4::indexerStorage(graph_builder_->config().deepseek_v4_routed_prefill_arithmetic))
+        const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*ds_ext->config)
+            .withIndexerStorage(deepseek4::indexerStorage(ds_ext->routed_prefill_arithmetic))
             .withDrafterRings(static_cast<std::uint32_t>(m.stages()),
                 m.method() == DrafterMethod::LearnedNextN ? m.contextLayout().ringBytes() : m.contextLayout().stageBytes());
         std::vector<std::uint8_t *> rings(m.stages());
@@ -144,7 +147,7 @@ GraphBuildResult DeviceGraphOrchestrator::buildServingPredictorGraph(const Forwa
         if (needs_undo)
         {
             auto *dsv4 = dynamic_cast<DeepSeekV4Graph *>(graph_builder_.get());
-            const auto &serving_rows = graph_builder_->config().deepseek_v4_serving_rows;
+            const auto &serving_rows = ds_ext->serving_rows;
             if (!dsv4 || !serving_rows || !dsv4->servingVerifierUndo())
                 return GraphBuildResult("DeepSeek-V4 serving verifier undo has no declared registry or workspace");
             auto undo = deepseek4::makeDeepSeekV4ServingVerifierUndoStage(
@@ -386,7 +389,7 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     {
         const float *conf = nullptr;
         if (dspark_cuda_sidecar_ && dspark_cuda_sidecar_->manifest().method() != DrafterMethod::LearnedNextN)
-            if (const auto *tensor = arena_->getTensor(BufferId::DSPARK_CONFIDENCE)) conf = at(tensor);
+            if (const auto *tensor = arena_->getTensor(deepseek4::DSPARK_CONFIDENCE)) conf = at(tensor);
         return ServingBody{body->capture, nullptr, nullptr, false, conf};
     }
     if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");

@@ -249,6 +249,8 @@ public:
     bool execute(IDeviceContext *context) override;
     /** @brief Semantic operation tag. */
     ComputeStageType type() const override;
+    /** @brief Specific DeepSeek-V4 operation label. */
+    const char *stageTypeName() const override;
     /**
      * @brief Position-indexed state banks are legitimately all-zero before their
      *        first completed block (e.g. a short prompt on a ratio-128 layer), and

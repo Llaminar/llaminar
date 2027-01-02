@@ -21,6 +21,7 @@
 #include "kernels/common/OrderedVisibleTileWork.h"
 #include <stdexcept>
 #include <string>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2
 {
@@ -113,10 +114,10 @@ namespace
         deepseek4::appendResidentPostWrites(out, StageBufferContract::build()
             .addPreallocatedOutput(B::MOE_CANONICAL_ROUTE_CONTRIBUTIONS, "FP32")
             .addPreallocatedOutput(B::ATTN_PROJ)
-            .addOutput(B::DSV4_OA, "FP32"));
+            .addOutput(deepseek4::DSV4_OA, "FP32"));
         deepseek4::appendResidentPostWrites(out, StageBufferContract::build()
             .addInOut(B::ATTN_PROJ, "FP32")
-            .addPreallocatedOutput(B::DSV4_OA, "FP32"));
+            .addPreallocatedOutput(deepseek4::DSV4_OA, "FP32"));
         ASSERT_EQ(out.allWrites().size(), 3u);
         EXPECT_TRUE(out.allArenaReads().empty());
         const auto prepare = out.writesRequiringPrepare();
@@ -124,8 +125,8 @@ namespace
         EXPECT_EQ(prepare[0].id, B::ATTN_PROJ);
         EXPECT_EQ(prepare[0].access, BufferAccess::WRITE);
         EXPECT_STREQ(prepare[0].dtype, "FP32");
-        EXPECT_EQ(prepare[1].id, B::DSV4_OA);
-        EXPECT_THROW(deepseek4::appendResidentPostWrites(out, StageBufferContract::build().addOutput(B::DSV4_OA, "INT32")),
+        EXPECT_EQ(prepare[1].id, deepseek4::DSV4_OA);
+        EXPECT_THROW(deepseek4::appendResidentPostWrites(out, StageBufferContract::build().addOutput(deepseek4::DSV4_OA, "INT32")),
             std::logic_error);
     }
 

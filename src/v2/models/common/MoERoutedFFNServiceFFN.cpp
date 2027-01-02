@@ -175,7 +175,7 @@ namespace llaminar2
             MoEOverlayHostServiceContract::resolveAdmitted(
                 *overlay_plan, *routedForwardRecipe(device).owners, *core_.config().moe.overlay_mpi_ctx)
                 .hasHostBoundary();
-        const bool cuda_apportioned_retained_m1 = core_.config().flash_next &&
+        const bool cuda_apportioned_retained_m1 = qwen4exp::config(core_.config()) &&
             core_.config().d_model == 2560 &&
             device.is_cuda() && !mapped_intermediate_shards && use_expert_overlay &&
             overlay_has_host_boundary &&
@@ -191,7 +191,7 @@ namespace llaminar2
         // path (retiring the legacy fragmented-Region-2 `lowerCUDAMappedRetainedM1HCFFN` path).
         const bool mapped_cuda_retained_m1 = cuda_apportioned_retained_m1;
         const bool mapped_decode_shared_overlap = [&] {
-            if (!core_.config().flash_next || !mapped_intermediate_shards || mapped_shard_grouped || mapped_cuda_retained_m1)
+            if (!qwen4exp::config(core_.config()) || !mapped_intermediate_shards || mapped_shard_grouped || mapped_cuda_retained_m1)
                 return false;
             // Qwen4-35B-A3B CUDA decode/MTP fuses shared_expert_ffn directly inside
             // RetainedCUDAMappedGroupedVerifierHCFFNStage, so no separate overlap ordering is needed.
@@ -410,9 +410,10 @@ namespace llaminar2
          */
         auto forceGroupedSharedMoEVerifierPrefill = [&](DeviceId candidate)
         {
-            // A DeepSeek-V4 verifier shard also groups a single row, like its router and routed experts.
+            // A model-owned verifier shard also groups a single row, like its router and routed experts.
             return forceGroupedMoEVerifierPrefill(candidate) ||
-                   (candidate.is_cuda() && core_.config().deepseek_v4_verifier && mapped_shard_grouped &&
+                   (candidate.is_cuda() && core_.config().model_extension &&
+                    core_.config().model_extension->hasActiveModelVerifierWorkspace() && mapped_shard_grouped &&
                     mapped_shard_phase == MoEOverlayServicePhaseHint::GroupedVerifier);
         };
         /*

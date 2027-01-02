@@ -11,6 +11,7 @@
 #pragma once
 #include "Qwen4ExpHCUpWorkspace.h"
 #include "Qwen4ExpConfig.h"
+#include "Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include <charconv>
 #include <limits>
@@ -56,7 +57,7 @@ struct Qwen4ExpProjectionWorkspace final
      * @param role Original canonical weight role.
      * @param name Original source name, never a stage label.
      * @param profile Borrowed existing retained profile; no metadata or pointer is stored here.
-     * @return Requested arithmetic only for a main GDN source identified by flashNextLayerKind.
+     * @return Requested arithmetic only for a main GDN source identified by qwen4exp::layerKind.
      * @throws std::invalid_argument For unknown policy or absent selected QFN profile geometry.
      */
     static QuantizedActivationOperandPrecision gdnQKVProfilePrecision(
@@ -67,14 +68,14 @@ struct Qwen4ExpProjectionWorkspace final
         if (requested == QuantizedActivationOperandPrecision::SingleQ8)
             return QuantizedActivationOperandPrecision::SingleQ8;
         if (flash_next && requested == QuantizedActivationOperandPrecision::TwoTermQ8 &&
-            (!profile || !profile->flash_next || profile->architecture != "qwen4exp"))
+            (!profile || !qwen4exp::memoryGeometry(*profile) || profile->architecture != "qwen4exp"))
             throw std::invalid_argument("QFN GDN-QKV correction requires its existing immutable planning profile");
-        if (!flash_next || !profile || !profile->flash_next || role != WeightRole::FusedQKV)
+        if (!flash_next || !profile || !qwen4exp::memoryGeometry(*profile) || role != WeightRole::FusedQKV)
             return QuantizedActivationOperandPrecision::SingleQ8;
         const auto layer = originalQKVLayer(name);
         if (!layer || *layer >= static_cast<uint32_t>(profile->mainLayerCount()))
             return QuantizedActivationOperandPrecision::SingleQ8;
-        return profile->flashNextLayerKind(static_cast<int>(*layer)) == Qwen4ExpLayerKind::GDN
+        return qwen4exp::layerKind(*profile, static_cast<int>(*layer)) == Qwen4ExpLayerKind::GDN
             ? requested : QuantizedActivationOperandPrecision::SingleQ8;
     }
 

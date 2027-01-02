@@ -9,6 +9,7 @@
  * identity and the ordered reset before sealing the family for request reuse.
  */
 #include "DeviceGraphOrchestrator.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "MTPGraphPolicyScopes.h"
 #include "PipelineForwardGraphEdges.h"
@@ -408,7 +409,7 @@ namespace llaminar2
             return false;
         }
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
+        const bool mapped = graph_builder_ && deepseek4::config(graph_builder_->config()) &&
             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
         if ((mapped || (placement && placement->fixedHeadPipeline())) &&
             normalized_buckets != exactPrefillGraphWidths(normalized_buckets.back()))

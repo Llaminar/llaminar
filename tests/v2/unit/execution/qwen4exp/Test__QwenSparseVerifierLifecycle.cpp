@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 using Stage=QwenSparseAttentionStage;using Float=Qwen4ExpFloatBinding;using Int=Qwen4ExpIntBinding;
@@ -41,10 +42,10 @@ struct Fixture {
         std::memset(traffic.raw_mutable_data(),0x6b,traffic.size_bytes());
         std::fill_n(pools.mutable_data(),pools.numel(),-91.0f);
         Qwen4ExpAuxiliaryState::Params p{.cache=*cache,.device=DeviceId::cpu(),.requestCapacity=1,.eosToken=42};
-        p.sparseLayers.push_back({3,0,0,16,Float(pools,BufferId::QFN_QSA_POOLED_KEYS),Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),
-            Qwen4ExpAuxiliaryState::SparseVerifierStorage{5,Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),
-                Int(copied,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES),{Int(prior,BufferId::QFN_QSA_TRANSACTION_PRIOR)},
-                Int(traffic,BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC)}});
+        p.sparseLayers.push_back({3,0,0,16,Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS),Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS),
+            Qwen4ExpAuxiliaryState::SparseVerifierStorage{5,Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS),
+                Int(copied,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES),{Int(prior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR)},
+                Int(traffic,qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC)}});
         auto state=std::make_unique<Qwen4ExpAuxiliaryState>(std::move(p));owner=state.get();cache->attachAuxiliaryState(std::move(state),nullptr);
         for(std::size_t i=0;i<partial.numel();++i)partial.mutable_data()[i]=float(i)+0.25f;
         for(std::size_t i=0;i<raw.numel();++i)raw.mutable_data()[i]=float(i)+1000.25f;
@@ -53,15 +54,15 @@ struct Fixture {
     /** @return Same-owner snapshot capability ordered after canonical replay publication. */
     ImmutableVerifierPrior snapshot(ComputeGraph&graph){
         graph.addNode("replay",std::make_unique<Endpoint>(),DeviceId::cpu());
-        return owner->appendSparseVerifierPrior(graph,"layer3.",3,0,5,Int(replay,BufferId::QFN_QSA_REPLAY),{"replay"});
+        return owner->appendSparseVerifierPrior(graph,"layer3.",3,0,5,Int(replay,qwen4exp::QFN_QSA_REPLAY),{"replay"});
     }
     /** @return Actual retained native stage, with packed immutable original source. */
     std::unique_ptr<Stage> retention(){
-        const QwenSparseTransactionPriorBinding original{Int(prior,BufferId::QFN_QSA_TRANSACTION_PRIOR)};
+        const QwenSparseTransactionPriorBinding original{Int(prior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR)};
         return std::make_unique<Stage>(Stage::Params{.device_id=DeviceId::cpu(),.rowCapacity=5,.tokenCapacity=16,
-            .replay=original.storage,.operation=Stage::RetainCandidates{Float(raw,BufferId::QFN_QSA_RAW_KEY),
-                Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),Int(copied,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES),
-                Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),0,1,RequestRowOrigins::fixedStride(0,5),original}});
+            .replay=original.storage,.operation=Stage::RetainCandidates{Float(raw,qwen4exp::QFN_QSA_RAW_KEY),
+                Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS),Int(copied,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES),
+                Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS),0,1,RequestRowOrigins::fixedStride(0,5),original}});
     }
 };
 }

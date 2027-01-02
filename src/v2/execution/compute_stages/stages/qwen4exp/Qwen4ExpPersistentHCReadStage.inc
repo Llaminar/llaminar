@@ -182,7 +182,8 @@ public:
     /** @brief Retire the original phase leases after enclosing execution retires. */
     void invalidatePhaseBindings() override {invalidateKernelDynamicState();}
     /** @return Original local read classification, never communication. */
-    ComputeStageType type() const override {return ComputeStageType::QWEN4EXP_RESIDUAL_READ;}
+    ComputeStageType type() const override {return ComputeStageType::MODEL_COMPUTE;}
+    const char *stageTypeName() const override {return "QWEN4EXP_RESIDUAL_READ";}
     /** @return The retained original read frontier name. */
     std::string name() const override {return terminal_;}
     /** @return Only the explicitly implemented native participant. */

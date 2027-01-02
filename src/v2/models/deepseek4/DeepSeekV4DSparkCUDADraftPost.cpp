@@ -6,6 +6,7 @@
  * is reused only after the ordered layer node has published its final trunk.
  */
 #include "DeepSeekV4DSparkCUDADraftPost.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4DrafterHalfLoad.h"
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4PreparedDrafter.h"
@@ -52,9 +53,9 @@ using Root = std::shared_ptr<TensorBase>;
 namespace moe = ::llaminar2::cuda::moe;
 constexpr std::array kDenseRoles{S::AttentionOutputB, S::SharedGate, S::SharedUp, S::SharedDown};
 constexpr std::array kRawRoles{S::AttentionOutputA, S::HCFFNFn, S::HCFFNScale, S::HCFFNBase, S::FFNNorm, S::Router, S::RouterBias};
-constexpr std::array kActivations{B::DSPARK_TRUNK, B::DSPARK_ATTN, B::DSPARK_HC_MIX, B::DSPARK_HC_POST,
-    B::DSPARK_HC_COMB, B::DSPARK_NORMALIZED, B::DSPARK_OUT_RANK, B::DSPARK_OUT, B::DSPARK_ROUTE_IDS,
-    B::DSPARK_ROUTE_WEIGHTS, B::DSPARK_ROUTED, B::DSPARK_SHARED, B::DSPARK_COMBINED, B::DSPARK_SHARED_GATE, B::DSPARK_SHARED_UP};
+constexpr std::array kActivations{deepseek4::DSPARK_TRUNK, deepseek4::DSPARK_ATTN, deepseek4::DSPARK_HC_MIX, deepseek4::DSPARK_HC_POST,
+    deepseek4::DSPARK_HC_COMB, deepseek4::DSPARK_NORMALIZED, deepseek4::DSPARK_OUT_RANK, deepseek4::DSPARK_OUT, deepseek4::DSPARK_ROUTE_IDS,
+    deepseek4::DSPARK_ROUTE_WEIGHTS, deepseek4::DSPARK_ROUTED, deepseek4::DSPARK_SHARED, deepseek4::DSPARK_COMBINED, deepseek4::DSPARK_SHARED_GATE, deepseek4::DSPARK_SHARED_UP};
 
 /** @brief Exact typed serial workspaces; byte counts also own cold allocation admission. */
 struct Scratch
@@ -355,16 +356,16 @@ std::array<GraphArenaStorageEntry, 9> DSparkCUDADraftPost::declareActivations(co
     const auto &g = m.block();
     const auto root = [&](B id, int width, std::size_t rowOverride = 0u) -> GraphArenaStorageEntry {
         const auto rows = rowOverride ? rowOverride : static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
-        return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
+        return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = BufferRole::SCRATCH,
             .shape = {rows, static_cast<std::size_t>(width)},
             .tensor_type = BufferTensorType::FP32, .device = device}};
     };
     const int sharedCols = shardDivisor > 1 ? 1 : g.sharedWidth;
     const std::size_t sharedRows = shardDivisor > 1 ? 1u : 0u;
-    return {root(B::DSPARK_OUT_RANK, g.outputWidth / shardDivisor), root(B::DSPARK_OUT, m.hidden()),
-        root(B::DSPARK_ROUTE_IDS, g.selectedExperts), root(B::DSPARK_ROUTE_WEIGHTS, g.selectedExperts),
-        root(B::DSPARK_ROUTED, m.hidden()), root(B::DSPARK_SHARED, m.hidden()), root(B::DSPARK_COMBINED, m.hidden()),
-        root(B::DSPARK_SHARED_GATE, sharedCols, sharedRows), root(B::DSPARK_SHARED_UP, sharedCols, sharedRows)};
+    return {root(deepseek4::DSPARK_OUT_RANK, g.outputWidth / shardDivisor), root(deepseek4::DSPARK_OUT, m.hidden()),
+        root(deepseek4::DSPARK_ROUTE_IDS, g.selectedExperts), root(deepseek4::DSPARK_ROUTE_WEIGHTS, g.selectedExperts),
+        root(deepseek4::DSPARK_ROUTED, m.hidden()), root(deepseek4::DSPARK_SHARED, m.hidden()), root(deepseek4::DSPARK_COMBINED, m.hidden()),
+        root(deepseek4::DSPARK_SHARED_GATE, sharedCols, sharedRows), root(deepseek4::DSPARK_SHARED_UP, sharedCols, sharedRows)};
 }
 
 WorkspaceRequirements DSparkCUDADraftPost::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, bool splitExperts, int maxRequests)

@@ -21,6 +21,7 @@
 #include "execution/local_execution/graph/ReadAheadParticipantContract.h"
 #include "kernels/qwen4exp/PooledImmutableSourcePreparedStorage.h"
 #include "Qwen4ExpConfig.h"
+#include "Qwen4ExpGraphExtension.h"
 #include "Qwen4ExpReplicatedPLECohort.h"
 #include "execution/local_execution/orchestrators/Qwen4ExpFixedHeadPipelinePort.h"
 #include "../../execution/prefix_cache/PrefixCacheFingerprint.h"
@@ -76,10 +77,10 @@ namespace llaminar2
 {
     Qwen4ExpGraph::Qwen4ExpGraph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi)
         : Qwen35MoEGraph(config, std::move(mpi)),
-          sparse_attention_arithmetic_(config_.attention_arithmetic),
-          sparse_attention_phase_schedule_(config_.attention_phase_schedule)
+          sparse_attention_arithmetic_(qwen4exp::graphExtensionOrDefault(config_).attention_arithmetic),
+          sparse_attention_phase_schedule_(qwen4exp::graphExtensionOrDefault(config_).attention_phase_schedule)
     {
-        if (!config_.flash_next)
+        if (!qwen4exp::config(config_))
             throw std::invalid_argument(
                 "Flash Next graph requires an authenticated exact GGUF configuration");
         qwen4exp::validateQwenSparseAttentionArithmetic(sparse_attention_arithmetic_,
@@ -515,7 +516,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
     {
         if (isGDNLayer(composition.layer) && usesRetainedGDNPreAttention(
                 qfnRetainedGDNPreAttentionEnabled(qualified_mi50_gdn &&
-                    config_.flash_next->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
+                    qwen4exp::config(config_)->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
                 composition.device, config_.moe.routed_compute_policy, input.execution_phase,
                 input.execution_role, input.seq_len, input.batch_size))
         {
@@ -546,7 +547,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         if (composition.device.is_cuda() && isGDNLayer(composition.layer) &&
             usesRetainedCUDAGDN(
                 qfnRetainedCUDAGDNEnabled(
-                    config_.flash_next->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
+                    qwen4exp::config(config_)->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
                 composition.device, input.execution_phase, input.execution_role,
                 input.seq_len, input.batch_size))
         {
@@ -658,16 +659,17 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         }
     }
 #endif
+    const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
     if(config_.d_model == 2560 &&
        useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(qualified_domain &&
         config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
-        config_.flash_next->hasRetainedM1HCFFNSources(composition.layer)),
+        qfn_ext.config->hasRetainedM1HCFFNSources(composition.layer)),
         input.execution_phase,input.execution_role,input.seq_len,input.batch_size)) {
         if(!boundary || !boundary->device.is_rocm())
             throw std::invalid_argument("QFN retained full HC/FFN requires original ROCm layer composition");
-        if(config_.qfn_hc_norm_q8_candidate||
-           config_.qfn_hc_short_k_read_candidate||config_.qfn_hc_down_publish_candidate||
-           config_.qfn_hidden_q8_reuse_candidate)
+        if(qfn_ext.hc_norm_q8_candidate||
+           qfn_ext.hc_short_k_read_candidate||qfn_ext.hc_down_publish_candidate||
+           qfn_ext.hidden_q8_reuse_candidate)
             throw std::invalid_argument("QFN retained full HC/FFN requires the original staged HC and router declarations");
         lowerRetainedM1HCFFNMainInference(graph,internalBoundary);
         return;
@@ -743,7 +745,7 @@ void Qwen4ExpGraph::bindReadAheadNativeResources(std::shared_ptr<ReadAheadNative
 }
 Qwen4ExpGraph::AuxiliaryContent Qwen4ExpGraph::auxiliaryContent() const
 {
-    const auto &mixers=config_.flash_next->mixers();
+    const auto &mixers=qwen4exp::config(config_)->mixers();
     const auto first=config_.pp_layer_offset;
     if(first<0 || config_.n_layers<=0 || std::int64_t(first)+config_.n_layers>std::int64_t(mixers.size()))
         throw std::invalid_argument("Flash Next auxiliary ownership requires an exact admitted model-layer interval");
@@ -779,13 +781,13 @@ void Qwen4ExpGraph::initializeCacheAuxiliaryState(IKVCache &cache,void *publicat
 }
 bool Qwen4ExpGraph::ownsPLE() const
 {
-    const auto layer=static_cast<int>(config_.flash_next->ngrams().decoder_layer);
+    const auto layer=static_cast<int>(qwen4exp::config(config_)->ngrams().decoder_layer);
     return layer>=config_.pp_layer_offset && layer<config_.pp_layer_offset+config_.n_layers;
 }
 TensorBase &Qwen4ExpGraph::tensor(BufferId role) const
 {
     auto *value=buffers_.layer_buffers.get(buffers_.layer_buffers.idFor(role));
-    if(!value)throw std::invalid_argument("Flash Next missing admitted role "+std::string(bufferIdName(role)));
+    if(!value)throw std::invalid_argument("Flash Next missing admitted role "+std::string(qwen4exp::bufferIdName(role)));
     return *value;
 }
 Qwen4ExpFloatBinding Qwen4ExpGraph::fp32(BufferId role,std::size_t offset) const
@@ -878,15 +880,15 @@ std::shared_ptr<IRetainedGraphStorageBoundary> Qwen4ExpGraph::retainedStorageBou
         throw std::logic_error("Flash Next immutable storage must bind before graph capture");
     if(!model_ctx_ || !memory_ || !model_ctx_->hostImmutableRowProvider())
         throw std::logic_error("Flash Next GPU lookup requires admitted model table and physical-memory authority");
-    auto &protocol=tensor(BufferId::QFN_NGRAM_LOOKUP_STATE);
+    auto &protocol=tensor(qwen4exp::QFN_NGRAM_LOOKUP_STATE);
     // The storage lane retains its original protocol tensor before ordinary graph
     // scratch materialization. Its declared arena tensor remains the sole
     // physical owner; request admission publishes the actual initial bytes.
     TransferEngine::allocateDeviceStorage(&protocol,device);
-    auto protocol_owner=arena_->getSharedTensor(BufferId::QFN_NGRAM_LOOKUP_STATE);
+    auto protocol_owner=arena_->getSharedTensor(qwen4exp::QFN_NGRAM_LOOKUP_STATE);
     if(!protocol_owner || protocol_owner.get()!=&protocol)
         throw std::logic_error("Flash Next immutable lookup protocol lost its original arena owner");
-    const auto rows=tensor(BufferId::QFN_PLE_EMBEDDING).rows();
+    const auto rows=tensor(qwen4exp::QFN_PLE_EMBEDDING).rows();
     lookup_=qwen4exp::ImmutableLookupExecutionBoundary::create(
         model_ctx_->hostImmutableRowProvider(),device,std::move(protocol_owner),rows,memory_,
         model_ctx_->borrowRetainedHostService({memory_->worldRank(),device},RetainedHostServiceRole::ImmutableLookupIO,memory_));
@@ -895,14 +897,14 @@ std::shared_ptr<IRetainedGraphStorageBoundary> Qwen4ExpGraph::retainedStorageBou
 std::optional<Qwen4ExpIntBinding> Qwen4ExpGraph::rowParameters(DeviceId device) const
 {
     if(!device.is_gpu()) return {};
-    return integer(BufferId::QFN_QSA_REPLAY,
+    return integer(qwen4exp::QFN_QSA_REPLAY,
         static_cast<std::size_t>(config_.max_request_count)*sizeof(qwen4exp::QwenSparseReplay));
 }
 int Qwen4ExpGraph::poolCapacity() const
 {
     // BufferArena preserves axis zero and flattens trailing axes. A declared
     // [sparse_layers * requests, blocks, 128] bank is therefore [banks, blocks*128].
-    const auto &pool=tensor(BufferId::QFN_QSA_POOLED_KEYS);
+    const auto &pool=tensor(qwen4exp::QFN_QSA_POOLED_KEYS);
     if(pool.shape().size()!=2 || pool.cols()%qwen4exp::QwenSparseIndexDim!=0 ||
         pool.cols()/qwen4exp::QwenSparseIndexDim>static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::logic_error("Flash Next pooled-key matrix does not preserve its declared block geometry");
@@ -910,13 +912,13 @@ int Qwen4ExpGraph::poolCapacity() const
 }
 Qwen4ExpAuxiliaryState::PLEHistory Qwen4ExpGraph::pleHistory(int sequence) const
 {
-    const auto layer=static_cast<int>(config_.flash_next->ngrams().decoder_layer);
+    const auto layer=static_cast<int>(qwen4exp::config(config_)->ngrams().decoder_layer);
     const std::size_t tokens=static_cast<std::size_t>(sequence)*4*sizeof(std::int32_t);
     const std::size_t tail=9*config_.residualWidth()*sizeof(float),conv=static_cast<std::size_t>(sequence)*2*tail;
     return {layer,layer,sequence,config_.residualWidth(),
-        integer(BufferId::QFN_PLE_TOKEN_HISTORY,tokens),
-        integer(BufferId::QFN_PLE_TOKEN_HISTORY,tokens+2*sizeof(std::int32_t)),
-        fp32(BufferId::QFN_PLE_CONV_HISTORY,conv),fp32(BufferId::QFN_PLE_CONV_HISTORY,conv+tail)};
+        integer(qwen4exp::QFN_PLE_TOKEN_HISTORY,tokens),
+        integer(qwen4exp::QFN_PLE_TOKEN_HISTORY,tokens+2*sizeof(std::int32_t)),
+        fp32(qwen4exp::QFN_PLE_CONV_HISTORY,conv),fp32(qwen4exp::QFN_PLE_CONV_HISTORY,conv+tail)};
 }
 std::size_t Qwen4ExpGraph::partialKeysOffset(int sparseIndex,int sequence) const
 {
@@ -929,12 +931,13 @@ std::vector<ServingSeatPiece> Qwen4ExpGraph::servingSeatPieces() const
     const auto trunk=static_cast<std::size_t>(config_.residualWidth());
     std::vector<ServingSeatPiece> pieces;
     int sparse=0;
+    const auto &qfn_cfg = qwen4exp::config(config_);
     for(int layer=0;layer<config_.n_layers;++layer)
-        if(config_.flash_next->mixers().at(layer)==Qwen4ExpMixer::SparseAttention)
-            pieces.push_back({tensor(BufferId::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse++,0),kPartial,kPartial});
-    pieces.push_back({static_cast<float *>(tensor(BufferId::QFN_PLE_TOKEN_HISTORY).raw_mutable_data()),2,4,
-        std::bit_cast<float>(static_cast<std::int32_t>(config_.flash_next->ngrams().hash_reset_token))});
-    pieces.push_back({tensor(BufferId::QFN_PLE_CONV_HISTORY).mutable_data(),9*trunk,18*trunk});
+        if(qfn_cfg->mixers().at(layer)==Qwen4ExpMixer::SparseAttention)
+            pieces.push_back({tensor(qwen4exp::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse++,0),kPartial,kPartial});
+    pieces.push_back({static_cast<float *>(tensor(qwen4exp::QFN_PLE_TOKEN_HISTORY).raw_mutable_data()),2,4,
+        std::bit_cast<float>(static_cast<std::int32_t>(qfn_cfg->ngrams().hash_reset_token))});
+    pieces.push_back({tensor(qwen4exp::QFN_PLE_CONV_HISTORY).mutable_data(),9*trunk,18*trunk});
     return pieces;
 }
 Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationStream)
@@ -948,8 +951,9 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
             throw std::logic_error("Flash Next cache already owns an incompatible auxiliary state");
         qfn->requireReady(publicationStream);return *qfn;
     }
+    const auto &qfn_cfg = qwen4exp::config(config_);
     Qwen4ExpAuxiliaryState::Params params{.cache=cache,.device=config_.default_device,
-        .requestCapacity=config_.max_request_count,.eosToken=static_cast<int>(config_.flash_next->ngrams().hash_reset_token)};
+        .requestCapacity=config_.max_request_count,.eosToken=static_cast<int>(qfn_cfg->ngrams().hash_reset_token)};
     std::size_t sparseIndex=0;
     for(int layer=config_.pp_layer_offset;layer<config_.pp_layer_offset+config_.n_layers;++layer)
     {
@@ -957,7 +961,7 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
         // participants whose interval does not begin at zero. Local/compressed
         // indices are an implementation detail owned by the cache itself.
         const int cacheLayer=layer;
-        if(config_.flash_next->mixers().at(layer)==Qwen4ExpMixer::SparseAttention)
+        if(qfn_cfg->mixers().at(layer)==Qwen4ExpMixer::SparseAttention)
         {
             const auto poolBytes=static_cast<std::size_t>(poolCapacity())*qwen4exp::QwenSparseIndexDim*sizeof(float);
             const bool useQ8Screening=qwen4exp::usesQwenSparseQ8Screening(
@@ -972,19 +976,19 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
                 // remain guarded until request-major model composition is installed.
                 if(retainedRows>0 && sequence==0)
                     verifier=Qwen4ExpAuxiliaryState::SparseVerifierStorage{retainedRows,
-                        fp32(BufferId::QFN_QSA_CANDIDATE_RAW_KEYS,sparseIndex*retainedRows*128*sizeof(float)),
-                        integer(BufferId::QFN_QSA_CANDIDATE_COPY_BYTES,bank*sizeof(std::uint64_t)),
-                        {integer(BufferId::QFN_QSA_TRANSACTION_PRIOR,bank*sizeof(qwen4exp::QwenSparseTransactionPrior))},
-                        integer(BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,bank*sizeof(qwen4exp::QwenSparsePriorTraffic))};
+                        fp32(qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS,sparseIndex*retainedRows*128*sizeof(float)),
+                        integer(qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES,bank*sizeof(std::uint64_t)),
+                        {integer(qwen4exp::QFN_QSA_TRANSACTION_PRIOR,bank*sizeof(qwen4exp::QwenSparseTransactionPrior))},
+                        integer(qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,bank*sizeof(qwen4exp::QwenSparsePriorTraffic))};
                 params.sparseLayers.push_back({layer,cacheLayer,sequence,cache.max_seq_len(),
-                    fp32(BufferId::QFN_QSA_POOLED_KEYS,bank*poolBytes),
-                    fp32(BufferId::QFN_QSA_PARTIAL_KEYS,partialKeysOffset(static_cast<int>(sparseIndex),sequence)*sizeof(float)),
+                    fp32(qwen4exp::QFN_QSA_POOLED_KEYS,bank*poolBytes),
+                    fp32(qwen4exp::QFN_QSA_PARTIAL_KEYS,partialKeysOffset(static_cast<int>(sparseIndex),sequence)*sizeof(float)),
                     std::move(verifier),
-                    useQ8Screening ? std::optional{integer(BufferId::QFN_QSA_POOLED_KEYS_Q8,bank*poolQ8Bytes)} : std::nullopt});
+                    useQ8Screening ? std::optional{integer(qwen4exp::QFN_QSA_POOLED_KEYS_Q8,bank*poolQ8Bytes)} : std::nullopt});
             }
             ++sparseIndex;
         }
-        if(layer==static_cast<int>(config_.flash_next->ngrams().decoder_layer))
+        if(layer==static_cast<int>(qfn_cfg->ngrams().decoder_layer))
             for(int sequence=0;sequence<config_.max_request_count;++sequence)
             {
                 auto history=pleHistory(sequence);
@@ -995,9 +999,9 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
                 if(sequence==0&&retainsMTPGraphCapacity(config_.mtp)) {
                     const int retained=resolveMTPRetainedTargetQueryRows(config_.mtp);
                     history.verifier=Qwen4ExpAuxiliaryState::PLEVerifierStorage{retained,
-                        integer(BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY),integer(BufferId::QFN_PLE_TRANSACTION_LIVE),
-                        integer(BufferId::QFN_PLE_RETAINED_TOKENS),integer(BufferId::QFN_PLE_TRANSACTION_COPY_BYTES),
-                        fp32(BufferId::QFN_PLE_PRIOR_CONV_HISTORY),fp32(BufferId::QFN_PLE_RETAINED_NORMALIZED)};
+                        integer(qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY),integer(qwen4exp::QFN_PLE_TRANSACTION_LIVE),
+                        integer(qwen4exp::QFN_PLE_RETAINED_TOKENS),integer(qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES),
+                        fp32(qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY),fp32(qwen4exp::QFN_PLE_RETAINED_NORMALIZED)};
                 }
                 params.pleHistories.push_back(std::move(history));
             }
@@ -1015,7 +1019,7 @@ Qwen4ExpPLEContext Qwen4ExpGraph::pleContext(const ForwardInput &input,DeviceId 
     if(config_.grouped_mtp_verifier &&
         (input.execution_role!=ForwardExecutionRole::GroupedMTPVerifier || input.execution_phase!=ForwardExecutionPhase::Decode))
         throw std::invalid_argument("PLE grouped projections require GroupedMTPVerifier Decode invocation");
-    const auto &ngram=config_.flash_next->ngrams();
+    const auto &ngram=qwen4exp::config(config_)->ngrams();
     qwen4exp::NgramHashPolicy hash;
     std::copy(ngram.multipliers.begin(),ngram.multipliers.end(),hash.multipliers.begin());
     std::copy(ngram.head_vocab_sizes.begin(),ngram.head_vocab_sizes.end(),hash.moduli.begin());
@@ -1093,16 +1097,17 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
                 return Qwen4ExpPLEBuilder::FixedPipelineLookupStorage{input.fixed_head_pipeline_port,
                     *input.replicated_ple_query, nativePLECountBinding(input, original)};
             }
-            if (!config_.ngram_replicated_ple_cohort || input.fixed_head_pipeline_port)
+            const auto &ple_cohort = qwen4exp::graphExtensionOrDefault(config_).replicated_ple_cohort;
+            if (!ple_cohort || input.fixed_head_pipeline_port)
                 throw std::invalid_argument("Standalone fixed-head PLE requires its original Rank cohort");
-            config_.ngram_replicated_ple_cohort->requireQuery(*input.replicated_ple_query,input,original,owner);
+            ple_cohort->requireQuery(*input.replicated_ple_query,input,original,owner);
             auto table=model_ctx_->residentImmutableRowTable(device);
             if(!table)throw std::invalid_argument("Fixed-head PLE exact range owner is not materialized");
-            return Qwen4ExpFixedHeadLookupStorage{config_.ngram_replicated_ple_cohort,*input.replicated_ple_query,std::move(table),
+            return Qwen4ExpFixedHeadLookupStorage{ple_cohort,*input.replicated_ple_query,std::move(table),
                 DeviceGenerationControlBinding::admit(*arena_,device,0),
-                integer(BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER),integer(BufferId::QFN_NGRAM_SHARD_HEADERS),
-                integer(BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS),integer(BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE),
-                integer(BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE)};
+                integer(qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER),integer(qwen4exp::QFN_NGRAM_SHARD_HEADERS),
+                integer(qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS),integer(qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE),
+                integer(qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE)};
         }
         if (tier == ImmutableRowLookupExecution::AdaptiveGPUCache)
         {
@@ -1111,9 +1116,10 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
             const auto participants=model_ctx_->adaptiveImmutableLookupParticipants(device);
             if(participants && participants->transport()->readerGeometry())
             {
-                if(!config_.ngram_replicated_ple_cohort || !input.replicated_ple_query || !arena_ || !cached)
+                const auto &ple_cohort = qwen4exp::graphExtensionOrDefault(config_).replicated_ple_cohort;
+                if(!ple_cohort || !input.replicated_ple_query || !arena_ || !cached)
                     throw std::logic_error("Shared PLE requires its actual Rank cohort and original query producer");
-                config_.ngram_replicated_ple_cohort->requireQuery(*input.replicated_ple_query,input,original,*cached);
+                ple_cohort->requireQuery(*input.replicated_ple_query,input,original,*cached);
                 if(!lookup_)
                     return Qwen4ExpPooledReaderLookupStorage{arena_,participants,
                         DeviceGenerationControlBinding::admit(*arena_,device,0),original,nativePLECountBinding(input,original),
@@ -1154,7 +1160,7 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
             if (!global_tp || global_tp->degree() != coords.total_shards ||
                 global_tp->myIndex() != coords.shard_index)
                 throw std::logic_error("Flash Next CPU fixed-head PLE requires its exact GlobalTPContext communicator");
-            const auto native = integer(BufferId::QFN_NGRAM_NATIVE_ROWS);
+            const auto native = integer(qwen4exp::QFN_NGRAM_NATIVE_ROWS);
             return ImmutableLookupStage::Storage{ImmutableLookupStage::CPUStorage{
                 std::move(table), native, global_tp,
                 coords.first_head, coords.head_count, coords.shard_index, coords.total_shards}};
@@ -1164,10 +1170,10 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
             ? table->mode()!=HostImmutableRowMode::AdaptiveRAMSSD
             : table->wholeStorage()!=config_.ngram_table_placement->storage()))
             throw std::logic_error("Flash Next hosted PLE provider differs from its admitted actual mode");
-        const auto native=integer(BufferId::QFN_NGRAM_NATIVE_ROWS);
+        const auto native=integer(qwen4exp::QFN_NGRAM_NATIVE_ROWS);
         if (device.is_cpu()) return ImmutableLookupStage::Storage{ImmutableLookupStage::CPUStorage{std::move(table),native}};
         (void)retainedStorageBoundary(device);
-        return ImmutableLookupStage::Storage{ImmutableLookupStage::GPUStorage{lookup_,integer(BufferId::QFN_NGRAM_LOOKUP_STATE),native}};
+        return ImmutableLookupStage::Storage{ImmutableLookupStage::GPUStorage{lookup_,integer(qwen4exp::QFN_NGRAM_LOOKUP_STATE),native}};
     }();
 }
 
@@ -1235,9 +1241,10 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         }
         // Overlap CUDA serving HostProvider n-gram hash+publish at graph entry with
         // embedding + Layer 0 compute before Layer 1 PLE consumes the host response.
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         if(shape!=ModelInvocationShape::FullLocal || config_.pipeline_config || !device.is_cuda() ||
            !config_.ngram_table_placement || config_.ngram_table_placement->isGPUAdaptive() ||
-           config_.ngram_replicated_ple_cohort ||
+           qfn_ext.replicated_ple_cohort ||
            config_.ngram_table_placement->lookupForConsumer(
                {config_.ngram_table_placement->worldRank(),device})!=ImmutableRowLookupExecution::HostProvider ||
            !model_ctx_ || !memory_ || !arena_)
@@ -1248,7 +1255,7 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         const int rows=input.batch_size*input.seq_len;
         if(!bank || !tokens || !bank->pleTokenHistoryBank() || body->binding().rows!=rows)
             return std::make_unique<ModelInvocationPrefix>();
-        const auto &ngram=config_.flash_next->ngrams();
+        const auto &ngram=qfn_ext.config->ngrams();
         const std::string prefix="layer"+std::to_string(ngram.decoder_layer)+"_ple_";
         qwen4exp::NgramHashPolicy hash_policy;
         std::copy(ngram.multipliers.begin(),ngram.multipliers.end(),hash_policy.multipliers.begin());
@@ -1264,8 +1271,8 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         const auto *whole=std::get_if<ImmutableLookupStage::Storage>(&lookup_storage);
         const auto *hosted=whole?std::get_if<ImmutableLookupStage::GPUStorage>(whole):nullptr;
         if(!hosted)return std::make_unique<ModelInvocationPrefix>();
-        const auto ids=integer(BufferId::QFN_NGRAM_ROW_IDS);
-        const auto embedding=fp32(BufferId::QFN_PLE_EMBEDDING);
+        const auto ids=integer(qwen4exp::QFN_NGRAM_ROW_IDS);
+        const auto embedding=fp32(qwen4exp::QFN_PLE_EMBEDDING);
         auto hash_stage=std::make_unique<CUDAServingPLEStage>(CUDAServingPLEStage::Params{
             .device_id=device,.mpi_ctx=mpi_ctx_.get(),.body=body,
             .operation=CUDAServingPLEStage::Hash{tokens,bank->pleTokenHistoryBank(),ids.tensor,ids.buffer,hash_policy}});
@@ -1315,10 +1322,11 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
             groupedVerifierEarly ||
             (input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1) ||
             (input.execution_phase == ForwardExecutionPhase::Prefill && input.seq_len > 0);
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         if (shape != ModelInvocationShape::FullLocal || config_.pipeline_config || !device.is_gpu() ||
             input.batch_size != 1 || !eligibleRole || !eligiblePhase ||
             !config_.ngram_table_placement || config_.ngram_table_placement->isGPUAdaptive() ||
-            config_.ngram_replicated_ple_cohort ||
+            qfn_ext.replicated_ple_cohort ||
             config_.ngram_table_placement->lookupForConsumer(
                 {config_.ngram_table_placement->worldRank(), device}) != ImmutableRowLookupExecution::HostProvider ||
             !model_ctx_ || !memory_ || !arena_ ||
@@ -1328,7 +1336,7 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         {
             return std::make_unique<ModelInvocationPrefix>();
         }
-        const auto prefix = "layer" + std::to_string(config_.flash_next->ngrams().decoder_layer) + "_ple_";
+        const auto prefix = "layer" + std::to_string(qfn_ext.config->ngrams().decoder_layer) + "_ple_";
         const auto context = pleContext(input, device, prefix);
         if (!groupedVerifierEarly && input.execution_phase == ForwardExecutionPhase::Decode && context.rows.liveRows)
             return std::make_unique<ModelInvocationPrefix>();
@@ -1346,12 +1354,12 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         if (groupedVerifierEarly)
         {
             prior.emplace(owner.appendVerifierPLEPrior(
-                graph, prefix, 0, context.rows, tokens, fp32(BufferId::QFN_PLE_NORMALIZED), {}));
+                graph, prefix, 0, context.rows, tokens, fp32(qwen4exp::QFN_PLE_NORMALIZED), {}));
             hashDeps.push_back(prior->snapshotProducer());
         }
         return std::make_unique<EarlyPrefix>(Qwen4ExpEarlyLookupFrame::publish(
             graph, context, tokens, prior ? prior->tokens() : owner.ple(0).acceptedTokens,
-            integer(BufferId::QFN_NGRAM_ROW_IDS), fp32(BufferId::QFN_PLE_EMBEDDING), *hosted, hashDeps),
+            integer(qwen4exp::QFN_NGRAM_ROW_IDS), fp32(qwen4exp::QFN_PLE_EMBEDDING), *hosted, hashDeps),
             std::move(prior));
     }
     const bool residentCandidate=selected==ImmutableLookupInvocationSchedule::ResidentSideLane;
@@ -1366,14 +1374,15 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
     const bool pooledCandidate=!residentCandidate && config_.ngram_table_placement->isGPUAdaptive();
     if ((verifier || input.execution_role == ForwardExecutionRole::MTPCondition) && !pooledCandidate)
         throw std::invalid_argument("MTP current read-ahead requires its original pooled retained transaction");
-    if(!pooledCandidate && (config_.ngram_table_placement->isGPUAdaptive() || config_.ngram_replicated_ple_cohort))
+    const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
+    if(!pooledCandidate && (config_.ngram_table_placement->isGPUAdaptive() || qfn_ext.replicated_ple_cohort))
         throw std::invalid_argument("Resident or whole-source read-ahead cannot adopt pooled/shared ownership");
     const auto tier=config_.ngram_table_placement->lookupForConsumer({config_.ngram_table_placement->worldRank(),device});
     const bool hostedParticipantLocal=!residentCandidate && !pooledCandidate && tier==ImmutableRowLookupExecution::HostProvider;
-    if(pooledCandidate && config_.ngram_replicated_ple_cohort){
+    if(pooledCandidate && qfn_ext.replicated_ple_cohort){
         const auto* local=dynamic_cast<const ILocalTPContext*>(config_.tp_ctx);
         if(!local || !local->isLocal() || local->degree()<2 || local->devices().size()!=static_cast<std::size_t>(local->degree()) ||
-           &config_.ngram_replicated_ple_cohort->context()!=local)
+           &qfn_ext.replicated_ple_cohort->context()!=local)
             throw std::invalid_argument("Pooled read-ahead requires the same original addressed native shared reader communicator");
     } else if (!hostedParticipantLocal)
     {
@@ -1400,7 +1409,7 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
     }
     if(!residentCandidate && !pooledCandidate && immutableRowLookupUsesNativeDeviceStorage(tier))
         throw std::invalid_argument("Early current hosted lookup candidate does not implement resident/fixed-head GPU overlap");
-    const auto prefix="layer"+std::to_string(config_.flash_next->ngrams().decoder_layer)+"_ple_";
+    const auto prefix="layer"+std::to_string(qfn_ext.config->ngrams().decoder_layer)+"_ple_";
     const auto context=pleContext(input,device,prefix);
     if((input.execution_phase==ForwardExecutionPhase::Decode &&
         (verifier ? (input.seq_len<=0 || !context.rows.liveRows || !context.projectionRows) :
@@ -1423,7 +1432,7 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         graph.setReadAheadPhasePolicy(input.execution_phase,selected);
         const Qwen4ExpIntInput tokens=Qwen4ExpNativeIntInput{device,static_cast<const std::int32_t*>(input.token_ids_device),static_cast<std::size_t>(input.seq_len)};
         return std::make_unique<ResidentPrefix>(Qwen4ExpResidentReadAheadFrame::publish(graph,context,tokens,
-            owner.ple(0).acceptedTokens,integer(BufferId::QFN_NGRAM_ROW_IDS),fp32(BufferId::QFN_PLE_EMBEDDING),
+            owner.ple(0).acceptedTokens,integer(qwen4exp::QFN_NGRAM_ROW_IDS),fp32(qwen4exp::QFN_PLE_EMBEDDING),
             *resident,config_.ngram_read_ahead_resources));
     }
     if(pooledCandidate){
@@ -1435,11 +1444,11 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
                 :throw std::invalid_argument("Pooled read-ahead lost its actual source or shared-reader declaration");
         std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> prior;
         if(verifier)prior.emplace(owner.appendVerifierPLEPrior(graph,prefix,0,context.rows,tokens,
-            fp32(BufferId::QFN_PLE_NORMALIZED),{}));
+            fp32(qwen4exp::QFN_PLE_NORMALIZED),{}));
         auto frame=Qwen4ExpPooledReadAheadFrame::publish(graph,context,
-            {tokens,prior?prior->tokens():owner.ple(0).acceptedTokens,integer(BufferId::QFN_NGRAM_ROW_IDS),
-             fp32(BufferId::QFN_PLE_EMBEDDING),fp32(BufferId::QFN_PLE_KEY),fp32(BufferId::QFN_PLE_VALUE),
-             fp32(BufferId::QFN_PLE_QUERY),fp32(BufferId::QFN_PLE_GATED),fp32(BufferId::QFN_PLE_NORMALIZED),
+            {tokens,prior?prior->tokens():owner.ple(0).acceptedTokens,integer(qwen4exp::QFN_NGRAM_ROW_IDS),
+             fp32(qwen4exp::QFN_PLE_EMBEDDING),fp32(qwen4exp::QFN_PLE_KEY),fp32(qwen4exp::QFN_PLE_VALUE),
+             fp32(qwen4exp::QFN_PLE_QUERY),fp32(qwen4exp::QFN_PLE_GATED),fp32(qwen4exp::QFN_PLE_NORMALIZED),
              prior?prior->convolution():owner.ple(0).acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},
             declaration,prior?&*prior:nullptr);
         return std::make_unique<PooledPrefix>(std::move(frame),std::move(prior));
@@ -1448,13 +1457,13 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
     if(!hosted)throw std::invalid_argument("Early lookup candidate lost its original hosted GPU source");
     const Qwen4ExpIntInput tokens=Qwen4ExpNativeIntInput{device,static_cast<const std::int32_t*>(input.token_ids_device),static_cast<std::size_t>(input.seq_len)};
     return std::make_unique<EarlyPrefix>(Qwen4ExpEarlyLookupFrame::publish(graph,context,tokens,
-        owner.ple(0).acceptedTokens,integer(BufferId::QFN_NGRAM_ROW_IDS),fp32(BufferId::QFN_PLE_EMBEDDING),*hosted));
+        owner.ple(0).acceptedTokens,integer(qwen4exp::QFN_NGRAM_ROW_IDS),fp32(qwen4exp::QFN_PLE_EMBEDDING),*hosted));
 }
 
 std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardInput &input,
     int layer,DeviceId device,const std::string &dependency,ModelInvocationPrefix &invocationPrefix)
 {
-    const auto &ngram=config_.flash_next->ngrams();
+    const auto &ngram=qwen4exp::config(config_)->ngrams();
     if(layer!=static_cast<int>(ngram.decoder_layer))return dependency;
     if(input.paged_body)
     {
@@ -1491,9 +1500,9 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
     if(!tokens)throw std::invalid_argument("Flash Next PLE requires exact native token rows on its execution authority");
     const Qwen4ExpIntInput tokenRows=Qwen4ExpNativeIntInput{device,tokens,static_cast<std::size_t>(input.seq_len)};
     const auto &history=owner.ple(0);
-    const auto &weights=layerWeightBindingsForGraph(layer).flash_next.ple;
+    const auto &weights=qwen4exp::layerWeightBindings(layerWeightBindingsForGraph(layer)).ple;
     const auto storage=pleLookupStorage(input,device,rows,&owner);
-    const auto normalized=fp32(BufferId::QFN_PLE_NORMALIZED);
+    const auto normalized=fp32(qwen4exp::QFN_PLE_NORMALIZED);
     std::vector<std::string> dependencies=dependency.empty()?std::vector<std::string>{}:std::vector<std::string>{dependency};
     std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> prior;
     if(config_.grouped_mtp_verifier) {
@@ -1515,9 +1524,9 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
         context,
         {projection(weights.key,device),projection(weights.value,device),gain(weights.key_norm),gain(weights.query_norm),
             gain(weights.convolution_norm),gain(weights.convolution)},
-        {tokenRows,prior?prior->tokens():history.acceptedTokens,integer(BufferId::QFN_NGRAM_ROW_IDS),
-            fp32(BufferId::QFN_PLE_EMBEDDING),fp32(BufferId::QFN_PLE_KEY),fp32(BufferId::QFN_PLE_VALUE),
-            fp32(BufferId::QFN_PLE_QUERY),fp32(BufferId::QFN_PLE_GATED),fp32(BufferId::QFN_PLE_NORMALIZED),
+        {tokenRows,prior?prior->tokens():history.acceptedTokens,integer(qwen4exp::QFN_NGRAM_ROW_IDS),
+            fp32(qwen4exp::QFN_PLE_EMBEDDING),fp32(qwen4exp::QFN_PLE_KEY),fp32(qwen4exp::QFN_PLE_VALUE),
+            fp32(qwen4exp::QFN_PLE_QUERY),fp32(qwen4exp::QFN_PLE_GATED),fp32(qwen4exp::QFN_PLE_NORMALIZED),
             prior?prior->convolution():history.acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},storage,
         dependencies,early?early->frame.get():nullptr,residentEarly?residentEarly->frame.get():nullptr,
         pooledEarly?pooledEarly->frame.get():nullptr);
@@ -1546,18 +1555,18 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
     if(prior)
         return owner.appendVerifierPLERetain(graph,prefix,std::move(*prior),tokenRows,normalized,{terminal,prefix+"conv_norm"});
     return owner.appendAcceptedPLECommit(graph,prefix,0,rows,{rows.liveRows,rows.capacity},tokenRows,
-        fp32(BufferId::QFN_PLE_NORMALIZED),{terminal});
+        fp32(qwen4exp::QFN_PLE_NORMALIZED),{terminal});
 }
 std::string Qwen4ExpGraph::addServingLayerInput(ComputeGraph &graph,const ForwardInput &input,DeviceId device,
     const std::string &dependency)
 {
-    const int layer=static_cast<int>(config_.flash_next->ngrams().decoder_layer);
+    const int layer=static_cast<int>(qwen4exp::config(config_)->ngrams().decoder_layer);
     const std::string prefix="layer"+std::to_string(layer)+"_ple_";
     const auto context=pleContext(input,device,prefix);
     const auto rows=static_cast<std::size_t>(context.rows.capacity);
     const Qwen4ExpNativeIntInput tokens{device,reinterpret_cast<const std::int32_t *>(input.token_ids),rows};
-    const auto &weights=layerWeightBindingsForGraph(layer).flash_next.ple;
-    const auto normalized=fp32(BufferId::QFN_PLE_NORMALIZED);
+    const auto &weights=qwen4exp::layerWeightBindings(layerWeightBindingsForGraph(layer)).ple;
+    const auto normalized=fp32(qwen4exp::QFN_PLE_NORMALIZED);
     std::vector<Qwen4ExpAuxiliaryState::PLEHistory> histories;
     std::vector<Qwen4ExpPLERequestHistory> requests;
     for(const auto *seat:input.servingSeats())
@@ -1568,9 +1577,9 @@ std::string Qwen4ExpGraph::addServingLayerInput(ComputeGraph &graph,const Forwar
     auto terminal=Qwen4ExpPLEBuilder::append(graph,context,
         {projection(weights.key,device),projection(weights.value,device),gain(weights.key_norm),gain(weights.query_norm),
             gain(weights.convolution_norm),gain(weights.convolution)},
-        {tokens,requests.front().tokens,integer(BufferId::QFN_NGRAM_ROW_IDS),
-            fp32(BufferId::QFN_PLE_EMBEDDING),fp32(BufferId::QFN_PLE_KEY),fp32(BufferId::QFN_PLE_VALUE),
-            fp32(BufferId::QFN_PLE_QUERY),fp32(BufferId::QFN_PLE_GATED),normalized,
+        {tokens,requests.front().tokens,integer(qwen4exp::QFN_NGRAM_ROW_IDS),
+            fp32(qwen4exp::QFN_PLE_EMBEDDING),fp32(qwen4exp::QFN_PLE_KEY),fp32(qwen4exp::QFN_PLE_VALUE),
+            fp32(qwen4exp::QFN_PLE_QUERY),fp32(qwen4exp::QFN_PLE_GATED),normalized,
             requests.front().convolution,qwen4ExpTrunkBinding(buffers_.layer_buffers),requests},
         pleLookupStorage(input,device,context.rows,nullptr),
         dependency.empty()?std::vector<std::string>{}:std::vector<std::string>{dependency});
@@ -1591,8 +1600,8 @@ std::string Qwen4ExpGraph::addServingLayerInput(ComputeGraph &graph,const Forwar
         };
         for(std::size_t i=0;i<seats.size();++i)
         {
-            keep("keep_tokens",i,tokens.data,BufferId::QFN_PLE_RETAINED_TOKENS,at(histories[i].acceptedTokens),sizeof(std::int32_t),2);
-            keep("keep_convolution",i,at(normalized),BufferId::QFN_PLE_RETAINED_NORMALIZED,at(histories[i].acceptedConvolution),
+            keep("keep_tokens",i,tokens.data,qwen4exp::QFN_PLE_RETAINED_TOKENS,at(histories[i].acceptedTokens),sizeof(std::int32_t),2);
+            keep("keep_convolution",i,at(normalized),qwen4exp::QFN_PLE_RETAINED_NORMALIZED,at(histories[i].acceptedConvolution),
                 config_.residualWidth()*sizeof(float),9);
         }
         return terminal;
@@ -1605,7 +1614,7 @@ std::string Qwen4ExpGraph::addServingLayerInput(ComputeGraph &graph,const Forwar
         const Qwen4ExpStageRows ownRows{static_cast<int>(each),std::nullopt};
         terminal=Qwen4ExpAuxiliaryState::appendPLECommit(graph,histories.size()==1?prefix:prefix+"r"+std::to_string(i)+"_",device,
             histories[i],ownRows,{std::nullopt,ownRows.capacity},own,
-            fp32(BufferId::QFN_PLE_NORMALIZED,i*each*config_.residualWidth()*sizeof(float)),{terminal});
+            fp32(qwen4exp::QFN_PLE_NORMALIZED,i*each*config_.residualWidth()*sizeof(float)),{terminal});
     }
     return terminal;
 }
@@ -1614,8 +1623,9 @@ std::string Qwen4ExpGraph::addServingAttention(ComputeGraph &graph,const Attenti
     const auto &input=modelForwardInput();
     const auto seats=input.servingSeats();
     const int rows=binding.queryRows/static_cast<int>(seats.size());
-    const auto &weights=layerWeightBindingsForGraph(binding.modelLayer).flash_next.indexer;
-    const auto &mixers=config_.flash_next->mixers();
+    const auto &qfn_cfg = qwen4exp::config(config_);
+    const auto &weights=qwen4exp::layerWeightBindings(layerWeightBindingsForGraph(binding.modelLayer)).indexer;
+    const auto &mixers=qfn_cfg->mixers();
     const auto sparse=static_cast<int>(std::count(mixers.begin(),mixers.begin()+binding.modelLayer,Qwen4ExpMixer::SparseAttention));
     // While a request sees all its tokens nothing is ranked, and its index queries are not needed.
     const bool ranks=std::any_of(seats.begin(),seats.end(),[&](const auto *seat) {
@@ -1634,20 +1644,20 @@ std::string Qwen4ExpGraph::addServingAttention(ComputeGraph &graph,const Attenti
         graph.addDependency(node,binding.projectionInputReady);
         ready.push_back(node);
     };
-    if(ranks)project("qsa_query_proj",weights.query,BufferId::QFN_QSA_QUERY,512);
-    project("qsa_key_proj",weights.key,BufferId::QFN_QSA_RAW_KEY,128);
+    if(ranks)project("qsa_query_proj",weights.query,qwen4exp::QFN_QSA_QUERY,512);
+    project("qsa_key_proj",weights.key,qwen4exp::QFN_QSA_RAW_KEY,128);
     std::vector<PooledSparseAttentionStage::Request> requests;
     for(auto *seat:seats)
-        requests.push_back({seat,tensor(BufferId::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse,seat->slot())});
+        requests.push_back({seat,tensor(qwen4exp::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse,seat->slot())});
     const auto node=binding.prefix+"attention";
     graph.addNode(node,std::make_unique<PooledSparseAttentionStage>(PooledSparseAttentionStage::Params{
         .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.requests=std::move(requests),.rows=binding.queryRows,
         .section=pooledKVLayerFor(*seats.front(),binding.cacheLayer),.token_capacity=config_.max_seq_len,
-        .position_capacity=static_cast<int>(config_.flash_next->contextLength()),.query_heads=binding.queryHeads,
-        .query=&binding.preparedQuery.tensor,.index_query=ranks?&tensor(BufferId::QFN_QSA_QUERY):nullptr,
-        .index_keys=&tensor(BufferId::QFN_QSA_RAW_KEY),.output=&binding.output.tensor,
-        .prepared_query=&tensor(BufferId::QFN_QSA_PREPARED_QUERY),.scores=&tensor(BufferId::QFN_QSA_SCORES),
-        .selected=&tensor(BufferId::QFN_QSA_SELECTED),.selected_count=&tensor(BufferId::QFN_QSA_SELECTED_COUNT),
+        .position_capacity=static_cast<int>(qfn_cfg->contextLength()),.query_heads=binding.queryHeads,
+        .query=&binding.preparedQuery.tensor,.index_query=ranks?&tensor(qwen4exp::QFN_QSA_QUERY):nullptr,
+        .index_keys=&tensor(qwen4exp::QFN_QSA_RAW_KEY),.output=&binding.output.tensor,
+        .prepared_query=&tensor(qwen4exp::QFN_QSA_PREPARED_QUERY),.scores=&tensor(qwen4exp::QFN_QSA_SCORES),
+        .selected=&tensor(qwen4exp::QFN_QSA_SELECTED),.selected_count=&tensor(qwen4exp::QFN_QSA_SELECTED_COUNT),
         .query_norm=gain(weights.query_norm).tensor,.key_norm=gain(weights.key_norm).tensor,
         .norm_epsilon=config_.rms_norm_eps,.rope_theta=config_.rope_theta,.key_policy=binding.keyPolicy,
         .keeps_partial=!config_.grouped_mtp_verifier,.kv_rotation=binding.kvRotation}),binding.device);
@@ -1662,10 +1672,10 @@ std::string Qwen4ExpGraph::addServingAttention(ComputeGraph &graph,const Attenti
         const auto first=i*static_cast<std::size_t>(rows)*kKeyBytes;
         graph.addNode(keep,std::make_unique<ServingRowHistoryStage>(ServingRowHistoryStage::Params{
             .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.seat=seats[i],
-            .source=static_cast<const std::byte *>(tensor(BufferId::QFN_QSA_RAW_KEY).raw_data())+first,
-            .kept=static_cast<std::byte *>(tensor(BufferId::QFN_QSA_CANDIDATE_RAW_KEYS).raw_mutable_data())+
+            .source=static_cast<const std::byte *>(tensor(qwen4exp::QFN_QSA_RAW_KEY).raw_data())+first,
+            .kept=static_cast<std::byte *>(tensor(qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS).raw_mutable_data())+
                 static_cast<std::size_t>(sparse)*candidates*kKeyBytes+first,
-            .history=tensor(BufferId::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse,seats[i]->slot()),
+            .history=tensor(qwen4exp::QFN_QSA_PARTIAL_KEYS).mutable_data()+partialKeysOffset(sparse,seats[i]->slot()),
             .row_bytes=kKeyBytes,.rows=rows,.request=static_cast<int>(i),.history_rows=qwen4exp::QwenSparsePool,.groups=true}),binding.device);
         graph.addDependency(keep,ready_state);
         ready_state=keep;
@@ -1681,9 +1691,10 @@ std::string Qwen4ExpGraph::addGPUServingLayerInput(ComputeGraph &graph,const For
     const auto *tokens=static_cast<const std::int32_t *>(input.token_ids_device);
     if(!device.is_cuda() || !body || !bank || !tokens || !bank->pleTokenHistoryBank() || !bank->pleConvHistoryBank())
         throw std::invalid_argument("GPU serving PLE requires CUDA, a paged body, device tokens, and per-seat PLE history banks");
-    const int layer=static_cast<int>(config_.flash_next->ngrams().decoder_layer);
+    const auto &qfn_cfg = qwen4exp::config(config_);
+    const int layer=static_cast<int>(qfn_cfg->ngrams().decoder_layer);
     const std::string prefix="layer"+std::to_string(layer)+"_ple_";
-    const auto &ngram=config_.flash_next->ngrams();
+    const auto &ngram=qfn_cfg->ngrams();
     const int rows=input.batch_size*input.seq_len;
     if(body->binding().rows!=rows)
         throw std::invalid_argument("GPU serving PLE row count differs from paged body binding");
@@ -1697,15 +1708,15 @@ std::string Qwen4ExpGraph::addGPUServingLayerInput(ComputeGraph &graph,const For
         ? reinterpret_cast<const std::int32_t *>(&body->binding().piece->rows)
         : reinterpret_cast<const std::int32_t *>(&body->binding().decode->rows);
     const Qwen4ExpStageRows stage_rows{rows,Qwen4ExpNativeIntInput{device,live_rows_ptr,1u}};
-    const auto &weights=layerWeightBindingsForGraph(layer).flash_next.ple;
+    const auto &weights=qwen4exp::layerWeightBindings(layerWeightBindingsForGraph(layer)).ple;
     const auto trunk=qwen4ExpTrunkBinding(buffers_.layer_buffers);
-    const auto ids=integer(BufferId::QFN_NGRAM_ROW_IDS);
-    const auto embedding=fp32(BufferId::QFN_PLE_EMBEDDING);
-    const auto key_buf=fp32(BufferId::QFN_PLE_KEY);
-    const auto value_buf=fp32(BufferId::QFN_PLE_VALUE);
-    const auto query_buf=fp32(BufferId::QFN_PLE_QUERY);
-    const auto gated_buf=fp32(BufferId::QFN_PLE_GATED);
-    const auto norm_buf=fp32(BufferId::QFN_PLE_NORMALIZED);
+    const auto ids=integer(qwen4exp::QFN_NGRAM_ROW_IDS);
+    const auto embedding=fp32(qwen4exp::QFN_PLE_EMBEDDING);
+    const auto key_buf=fp32(qwen4exp::QFN_PLE_KEY);
+    const auto value_buf=fp32(qwen4exp::QFN_PLE_VALUE);
+    const auto query_buf=fp32(qwen4exp::QFN_PLE_QUERY);
+    const auto gated_buf=fp32(qwen4exp::QFN_PLE_GATED);
+    const auto norm_buf=fp32(qwen4exp::QFN_PLE_NORMALIZED);
     const bool piece=body->binding().piece!=nullptr;
     const bool decode_equiv=(!piece || rows<=kServingDecodeRows) && rows>1;
 
@@ -1804,8 +1815,8 @@ std::string Qwen4ExpGraph::addGPUServingAttention(ComputeGraph &graph,const Atte
     auto *bank=dynamic_cast<GPUServingRecurrentStateBank *>(input.gdn_live_state);
     if(!binding.device.is_cuda() || !body || !bank)
         throw std::invalid_argument("GPU serving QSA requires CUDA, a paged body, and per-seat state bank");
-    const auto &weights=layerWeightBindingsForGraph(binding.modelLayer).flash_next.indexer;
-    const auto &mixers=config_.flash_next->mixers();
+    const auto &weights=qwen4exp::layerWeightBindings(layerWeightBindingsForGraph(binding.modelLayer)).indexer;
+    const auto &mixers=qwen4exp::config(config_)->mixers();
     const auto sparse=static_cast<int>(std::count(mixers.begin(),mixers.begin()+binding.modelLayer,Qwen4ExpMixer::SparseAttention));
     const int paged_layer=pooledKVLayer(binding.cacheLayer);
     const bool piece=body->binding().piece!=nullptr;
@@ -1824,26 +1835,26 @@ std::string Qwen4ExpGraph::addGPUServingAttention(ComputeGraph &graph,const Atte
         graph.addDependency(node,binding.projectionInputReady);
         ready.push_back(node);
     };
-    project("qsa_query_proj",weights.query,BufferId::QFN_QSA_QUERY,512);
-    project("qsa_key_proj",weights.key,BufferId::QFN_QSA_RAW_KEY,128);
+    project("qsa_query_proj",weights.query,qwen4exp::QFN_QSA_QUERY,512);
+    project("qsa_key_proj",weights.key,qwen4exp::QFN_QSA_RAW_KEY,128);
 
     const bool traced=body->binding().decode && body->binding().width>1;
     const auto node=binding.prefix+"attention";
     graph.addNode(node,std::make_unique<CUDAPagedSparseAttentionStage>(CUDAPagedSparseAttentionStage::Params{
         .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.body=body,.layer=paged_layer,
-        .block_capacity=static_cast<int>(tensor(BufferId::QFN_QSA_SCORES).cols()),
-        .Q=&binding.preparedQuery.tensor,.index_query=&tensor(BufferId::QFN_QSA_QUERY),
-        .raw_keys=&tensor(BufferId::QFN_QSA_RAW_KEY),.query_norm=gain(weights.query_norm).tensor,
+        .block_capacity=static_cast<int>(tensor(qwen4exp::QFN_QSA_SCORES).cols()),
+        .Q=&binding.preparedQuery.tensor,.index_query=&tensor(qwen4exp::QFN_QSA_QUERY),
+        .raw_keys=&tensor(qwen4exp::QFN_QSA_RAW_KEY),.query_norm=gain(weights.query_norm).tensor,
         .key_norm=gain(weights.key_norm).tensor,.norm_epsilon=config_.rms_norm_eps,.rope_theta=config_.rope_theta,
         .partial_keys_bank=bank->qsaPartialKeysBank(sparse),
         .partial_keys_trace=traced?bank->qsaPartialKeysTrace(sparse):nullptr,
-        .prepared_query=&tensor(BufferId::QFN_QSA_PREPARED_QUERY),.scores=&tensor(BufferId::QFN_QSA_SCORES),
-        .selected=&tensor(BufferId::QFN_QSA_SELECTED),.selected_count=&tensor(BufferId::QFN_QSA_SELECTED_COUNT),
+        .prepared_query=&tensor(qwen4exp::QFN_QSA_PREPARED_QUERY),.scores=&tensor(qwen4exp::QFN_QSA_SCORES),
+        .selected=&tensor(qwen4exp::QFN_QSA_SELECTED),.selected_count=&tensor(qwen4exp::QFN_QSA_SELECTED_COUNT),
         .output=&binding.output.tensor,
-        .q_buffer_id=binding.preparedQuery.buffer,.index_query_buffer_id=BufferId::QFN_QSA_QUERY,
-        .raw_keys_buffer_id=BufferId::QFN_QSA_RAW_KEY,.prepared_query_buffer_id=BufferId::QFN_QSA_PREPARED_QUERY,
-        .scores_buffer_id=BufferId::QFN_QSA_SCORES,.selected_buffer_id=BufferId::QFN_QSA_SELECTED,
-        .selected_count_buffer_id=BufferId::QFN_QSA_SELECTED_COUNT,.output_buffer_id=binding.output.buffer}),binding.device);
+        .q_buffer_id=binding.preparedQuery.buffer,.index_query_buffer_id=qwen4exp::QFN_QSA_QUERY,
+        .raw_keys_buffer_id=qwen4exp::QFN_QSA_RAW_KEY,.prepared_query_buffer_id=qwen4exp::QFN_QSA_PREPARED_QUERY,
+        .scores_buffer_id=qwen4exp::QFN_QSA_SCORES,.selected_buffer_id=qwen4exp::QFN_QSA_SELECTED,
+        .selected_count_buffer_id=qwen4exp::QFN_QSA_SELECTED_COUNT,.output_buffer_id=binding.output.buffer}),binding.device);
     for(const auto &dependency:ready)graph.addDependency(node,dependency);
     return node;
 #else
@@ -1874,7 +1885,7 @@ std::string Qwen4ExpGraph::addModelAttentionPreparation(ComputeGraph &graph,cons
     const auto name=binding.prefix+"qsa_prepare_replay";
     graph.addNode(name,std::make_unique<Stage>(Stage::Params{
         .device_id=binding.device,.mpi_ctx=mpi_ctx_.get(),.rowCapacity=binding.queryRows,.tokenCapacity=binding.cache->max_seq_len(),
-        .replay=integer(BufferId::QFN_QSA_REPLAY),.operation=Stage::PrepareReplay{*binding.cache,binding.cacheLayer,0,
+        .replay=integer(qwen4exp::QFN_QSA_REPLAY),.operation=Stage::PrepareReplay{*binding.cache,binding.cacheLayer,0,
             modelExtensionRows(binding.queryRows,binding.device).liveRows,positions,rowParameters(binding.device)}}),binding.device);
     graph.addDependency(name,binding.preparedQueryReady);return name;
 }
@@ -1898,9 +1909,9 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
         retainedRows,sparse_attention_arithmetic_,sparse_attention_phase_schedule_);
     auto &owner=state(*binding.cache,input.device_state_publication_stream);
     const auto &pool=owner.sparse(binding.modelLayer,0);
-    const auto &weights=layerWeightBindingsForGraph(binding.modelLayer).flash_next.indexer;
+    const auto &weights=qwen4exp::layerWeightBindings(layerWeightBindingsForGraph(binding.modelLayer)).indexer;
     const auto ready=binding.prefix+"qsa_prepare_replay";
-    auto replay=integer(BufferId::QFN_QSA_REPLAY);
+    auto replay=integer(qwen4exp::QFN_QSA_REPLAY);
     std::string replayReady=ready;
     std::optional<ImmutableVerifierPrior> priorLease;
     std::optional<Qwen4ExpSparseAttentionRetention> retained;
@@ -1928,7 +1939,7 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
     const auto terminal=Qwen4ExpSparseAttentionBuilder::append(graph,binding,
         {.hidden=config_.d_model,.tokenCapacity=binding.cache->max_seq_len(),
             .blockCapacity=poolCapacity(),
-            .positionCapacity=static_cast<int>(config_.flash_next->contextLength()),.rotaryDimension=64,
+            .positionCapacity=static_cast<int>(qwen4exp::config(config_)->contextLength()),.rotaryDimension=64,
             .epsilon=config_.rms_norm_eps,.projectionArithmetic=verifier ? Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier :
                 Qwen4ExpProjectionArithmetic::Ordinary,
             .projectionRows=verifier ? Qwen4ExpSparseAttentionBuilder::verifierProjectionRows(binding.device,
@@ -1943,13 +1954,13 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
             .prefillQueryProof=input.sparse_query_prefill_proof,.submissionIntent=input.graph_submission_intent,
             .gqaGroupSize=config_.n_heads / config_.n_kv_heads},
         {projection(weights.query,binding.device),projection(weights.key,binding.device),gain(weights.query_norm),gain(weights.key_norm),{},{}},
-        {replay,fp32(BufferId::QFN_QSA_QUERY),fp32(BufferId::QFN_QSA_RAW_KEY),
-            pool.partialKeys,pool.pooledKeys,fp32(BufferId::QFN_QSA_PREPARED_QUERY),fp32(BufferId::QFN_QSA_SCORES),
-            integer(BufferId::QFN_QSA_SELECTED),integer(BufferId::QFN_QSA_SELECTED_COUNT),rowParameters(binding.device),
-            binding.device.is_gpu()?std::optional{integer(BufferId::QFN_QSA_PARTIALS)}:std::nullopt,
-            integer(BufferId::QFN_QSA_OBSERVATIONS),replayReady,ready,retained,
+        {replay,fp32(qwen4exp::QFN_QSA_QUERY),fp32(qwen4exp::QFN_QSA_RAW_KEY),
+            pool.partialKeys,pool.pooledKeys,fp32(qwen4exp::QFN_QSA_PREPARED_QUERY),fp32(qwen4exp::QFN_QSA_SCORES),
+            integer(qwen4exp::QFN_QSA_SELECTED),integer(qwen4exp::QFN_QSA_SELECTED_COUNT),rowParameters(binding.device),
+            binding.device.is_gpu()?std::optional{integer(qwen4exp::QFN_QSA_PARTIALS)}:std::nullopt,
+            integer(qwen4exp::QFN_QSA_OBSERVATIONS),replayReady,ready,retained,
             pool.pooledKeysQ8,
-            pool.pooledKeysQ8 ? std::optional{integer(BufferId::QFN_QSA_QUERY_Q8_META)} : std::nullopt});
+            pool.pooledKeysQ8 ? std::optional{integer(qwen4exp::QFN_QSA_QUERY_Q8_META)} : std::nullopt});
     if(priorLease)std::move(*priorLease).retainForPublication(graph,binding.prefix+"qsa_retain_candidates");
     return terminal;
 }
@@ -1969,7 +1980,7 @@ void Qwen4ExpGraph::postForwardGraphComposition(
         config_.tp_ctx && config_.tp_ctx->degree() >= 2)
     {
         auto *hidden_state = buffers_.current_hidden;
-        auto *hc_write_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_WRITE_LOGITS);
+        auto *hc_write_logits = buffers_.layer_buffers.get(qwen4exp::QFN_HC_WRITE_LOGITS);
         if (hidden_state && hc_write_logits)
         {
             const CPUPrefillSPHCConfig cpu_sp_cfg{
@@ -1982,7 +1993,7 @@ void Qwen4ExpGraph::postForwardGraphComposition(
                 .n_layers = config_.n_layers,
                 .first_layer = first_layer,
                 .last_layer_exclusive = last_layer_exclusive,
-                .ple_layer = ownsPLE() ? static_cast<int>(config_.flash_next->ngrams().decoder_layer) : -1,
+                .ple_layer = ownsPLE() ? static_cast<int>(qwen4exp::config(config_)->ngrams().decoder_layer) : -1,
                 .has_live_rows_scalar = (input.sequence_lengths_device != nullptr),
                 .hidden_state = hidden_state,
                 .hc_write_logits = hc_write_logits,
@@ -2038,9 +2049,9 @@ void Qwen4ExpGraph::postForwardGraphComposition(
         return;
 
     auto *hidden_state = buffers_.current_hidden;
-    auto *hc_normalized = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
-    auto *hc_read_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
-    auto *hc_write_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_WRITE_LOGITS);
+    auto *hc_normalized = buffers_.layer_buffers.get(qwen4exp::QFN_HC_NORMALIZED);
+    auto *hc_read_logits = buffers_.layer_buffers.get(qwen4exp::QFN_HC_READ_LOGITS);
+    auto *hc_write_logits = buffers_.layer_buffers.get(qwen4exp::QFN_HC_WRITE_LOGITS);
     if (!hidden_state || !hc_normalized || !hc_read_logits || !hc_write_logits)
         return;
 
@@ -2060,7 +2071,7 @@ void Qwen4ExpGraph::postForwardGraphComposition(
         .n_layers = config_.n_layers,
         .first_layer = first_layer,
         .last_layer_exclusive = last_layer_exclusive,
-        .ple_layer = ownsPLE() ? static_cast<int>(config_.flash_next->ngrams().decoder_layer) : -1,
+        .ple_layer = ownsPLE() ? static_cast<int>(qwen4exp::config(config_)->ngrams().decoder_layer) : -1,
         .high_bandwidth_p2p = false,
         .reserve_coresidency = reserve_rocm_sp_hc_coresidency,
         .hidden_state = hidden_state,

@@ -30,6 +30,7 @@ public:
     bool execute(IDeviceContext *context) override;
     /** @brief Return the dedicated branch-concatenation semantic tag. */
     ComputeStageType type() const override;
+    const char *stageTypeName() const override;
     /** @brief No floating point arithmetic is performed. */
     std::size_t estimatedFlops() const override { return 0; }
     /** @brief Return admitted operand bytes, never a live transfer claim. */

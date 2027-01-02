@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "Qwen4ExpGDNOutputStageFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "execution/compute_stages/stages/AttentionOutputGateStage.h"
 namespace llaminar2::test
 {
@@ -42,8 +43,10 @@ struct Qwen4ExpFAOutputStageFixture final
     explicit Qwen4ExpFAOutputStageFixture(DeviceId device, void *stream = nullptr)
         : source(device, stream, "blk.3.attn_output.weight")
     {
-        source.config.qfn_gdn_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
-        source.config.qfn_fa_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
+        qwen4exp::updateGraphExtension(source.config, [](auto &ext) {
+            ext.gdn_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
+            ext.fa_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
+        });
     }
     /** @return New production builder sharing the sole unchanged prepared source. */
     std::unique_ptr<Qwen4ExpFAOutputStageBuilder> builder(const GraphConfig &policy) const

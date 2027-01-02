@@ -18,6 +18,7 @@
 #include "kernels/qwen4exp/PooledImmutableRetirementOps.h"
 #include "transfer/TransferEngine.h"
 #include "memory/BufferArena.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include <algorithm>
@@ -31,22 +32,22 @@ size_t index(PooledRetirementWireRole role){const auto i=static_cast<unsigned>(r
 /** @return Original reverse channel, never a dynamically selected alternate transport. */
 bool reverse(PooledRetirementWireRole role){return role!=PooledRetirementWireRole::ReadersRetired;}
 /** @return Exact original retained physical root for one declared span. */
-std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==BufferId::QFN_POOLED_OWNER_FRAME || id==BufferId::QFN_POOLED_SOURCE_FRAME?roots.frame:roots.native;}
+std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==qwen4exp::QFN_POOLED_OWNER_FRAME || id==qwen4exp::QFN_POOLED_SOURCE_FRAME?roots.frame:roots.native;}
 }
 PooledPinWireSpan PooledImmutableCapturedRetirementWave::source(PooledRetirementWireRole role)const{
     (void)index(role);const auto source=read_->publication()->sourceWave();const auto& s=source->boundary()->pooledStorage()->geometry().parameters();const auto& o=pooledSourceOwner(source)->plan().parameters();
     switch(role){
-    case PooledRetirementWireRole::ReadersRetired:return {BufferId::QFN_POOLED_SOURCE_NATIVE,s.offsets.seal_receipt,sizeof(n::ReadersRetiredGate)};
-    case PooledRetirementWireRole::Releases:return {BufferId::QFN_POOLED_OWNER_FRAME,o.frame.release_receipts,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).releases()};
-    case PooledRetirementWireRole::Retired:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,n::NominalHeaderWireBytes};
+    case PooledRetirementWireRole::ReadersRetired:return {qwen4exp::QFN_POOLED_SOURCE_NATIVE,s.offsets.seal_receipt,sizeof(n::ReadersRetiredGate)};
+    case PooledRetirementWireRole::Releases:return {qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.release_receipts,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).releases()};
+    case PooledRetirementWireRole::Retired:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,n::NominalHeaderWireBytes};
     }throw std::invalid_argument("Unknown retirement source");
 }
 PooledPinWireSpan PooledImmutableCapturedRetirementWave::destination(PooledRetirementWireRole role)const{
     (void)index(role);const auto source=read_->publication()->sourceWave();const auto& s=source->boundary()->pooledStorage()->geometry().parameters();const auto& o=pooledSourceOwner(source)->plan().parameters();
     switch(role){
-    case PooledRetirementWireRole::ReadersRetired:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::ReadersRetiredGate)};
-    case PooledRetirementWireRole::Releases:return {BufferId::QFN_POOLED_SOURCE_FRAME,s.offsets.fills,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).releases()};
-    case PooledRetirementWireRole::Retired:return {BufferId::QFN_POOLED_SOURCE_NATIVE,s.offsets.seal_receipt,n::NominalHeaderWireBytes};
+    case PooledRetirementWireRole::ReadersRetired:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::ReadersRetiredGate)};
+    case PooledRetirementWireRole::Releases:return {qwen4exp::QFN_POOLED_SOURCE_FRAME,s.offsets.fills,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).releases()};
+    case PooledRetirementWireRole::Retired:return {qwen4exp::QFN_POOLED_SOURCE_NATIVE,s.offsets.seal_receipt,n::NominalHeaderWireBytes};
     }throw std::invalid_argument("Unknown retirement receiver");
 }
 std::shared_ptr<const PooledImmutableCapturedRetirementWave> PooledImmutableCapturedRetirementWave::bind(
@@ -70,8 +71,8 @@ const PooledImmutableTransferBinding& PooledImmutableCapturedRetirementWave::bin
 PooledNativeOperandSpans PooledImmutableCapturedRetirementWave::ownerInputs(n::OwnerAction action)const{
     requireCurrent();const auto source=read_->publication()->sourceWave();const auto owner=pooledSourceOwner(source);const auto& o=owner->plan().parameters();
     auto out=source->previous()->previous()->pin()->forward()->ownerInputs(n::OwnerAction::Begin);
-    if(action==n::OwnerAction::AcquireReaderRetirement)out[static_cast<size_t>(PooledNativeOperand::Frontier)]=PooledNativeTensorSpan{owner->roots().native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::ReadersRetiredGate)};
-    else if(action==n::OwnerAction::DrainSourceFailure)out[static_cast<size_t>(PooledNativeOperand::Frontier)]=PooledNativeTensorSpan{owner->roots().native,BufferId::QFN_POOLED_OWNER_NATIVE,o.native.source_outcome,sizeof(n::SourceFrontier)};
+    if(action==n::OwnerAction::AcquireReaderRetirement)out[static_cast<size_t>(PooledNativeOperand::Frontier)]=PooledNativeTensorSpan{owner->roots().native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::ReadersRetiredGate)};
+    else if(action==n::OwnerAction::DrainSourceFailure)out[static_cast<size_t>(PooledNativeOperand::Frontier)]=PooledNativeTensorSpan{owner->roots().native,qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.source_outcome,sizeof(n::SourceFrontier)};
     else if(action!=n::OwnerAction::Release && action!=n::OwnerAction::Retire && action!=n::OwnerAction::RetiredWire)throw std::invalid_argument("Retirement changed original owner phase");
     return out;
 }
@@ -106,7 +107,7 @@ public:
     /** @brief Enqueue the exact fixed/counted transfer under original event-aware publication. */
     bool execute(IDeviceContext* context)override{if(!context || context->deviceId()!=device())throw std::invalid_argument("Retirement changed participant");requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Retirement binding changed");edge_->binding(role_,side_).enqueue(requireGPUStream());return true;}
     /** @return Explicit participant-local graph collective role. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     /** @return This original bound endpoint executes native device-counted transfer kernels, independently from collective-runtime capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return native_collective_?CollectiveGraphCaptureAuthority::RuntimeBackend:CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;}
     /** @return Exact diagnostic leaf family. */
@@ -127,7 +128,7 @@ public:
     StageBufferContract bufferContract()const override{
         requireDeclarations();auto c=StageBufferContract::build();const auto span=side_==CapturedTransferEndpoint::Producer?edge_->source(role_):edge_->destination(role_);
         if(side_==CapturedTransferEndpoint::Producer)c.addInput(span.buffer,"INT8");else c.addPreallocatedInOut(span.buffer,"INT8");
-        if(role_==q::PooledRetirementWireRole::Releases){if(side_==CapturedTransferEndpoint::Producer)c.addInput(BufferId::QFN_POOLED_OWNER_NATIVE,"INT8");else c.addPreallocatedInOut(BufferId::QFN_POOLED_SOURCE_NATIVE,"INT8");}
+        if(role_==q::PooledRetirementWireRole::Releases){if(side_==CapturedTransferEndpoint::Producer)c.addInput(qwen4exp::QFN_POOLED_OWNER_NATIVE,"INT8");else c.addPreallocatedInOut(qwen4exp::QFN_POOLED_SOURCE_NATIVE,"INT8");}
         return c;
     }
     /** @return Only static role/endpoint diagnostics. */
@@ -138,9 +139,9 @@ private:
         if(!arena_ || !edge_)throw std::logic_error("Retirement lost original owner");edge_->requireCurrent();(void)edge_->binding(role_,side_);
         const auto span=side_==CapturedTransferEndpoint::Producer?edge_->source(role_):edge_->destination(role_);const auto source=edge_->read()->publication()->sourceWave();
         const auto roots=ownerEndpoint(role_,side_)?q::pooledSourceOwner(source)->roots():source->boundary()->pooledStorage()->roots();
-        const auto original=span.buffer==BufferId::QFN_POOLED_OWNER_FRAME || span.buffer==BufferId::QFN_POOLED_SOURCE_FRAME?roots.frame:roots.native;
+        const auto original=span.buffer==qwen4exp::QFN_POOLED_OWNER_FRAME || span.buffer==qwen4exp::QFN_POOLED_SOURCE_FRAME?roots.frame:roots.native;
         if(arena_->getTensor(span.buffer)!=original.get())throw std::logic_error("Retirement replaced original payload/metadata root");
-        if(role_==q::PooledRetirementWireRole::Releases){const auto role=side_==CapturedTransferEndpoint::Producer?BufferId::QFN_POOLED_OWNER_NATIVE:BufferId::QFN_POOLED_SOURCE_NATIVE;if(arena_->getTensor(role)!=roots.native.get())throw std::logic_error("Retirement replaced original UInt64 extent root");}
+        if(role_==q::PooledRetirementWireRole::Releases){const auto role=side_==CapturedTransferEndpoint::Producer?qwen4exp::QFN_POOLED_OWNER_NATIVE:qwen4exp::QFN_POOLED_SOURCE_NATIVE;if(arena_->getTensor(role)!=roots.native.get())throw std::logic_error("Retirement replaced original UInt64 extent root");}
     }
     BufferArena* arena_;std::shared_ptr<const q::PooledImmutableCapturedRetirementWave> edge_;q::PooledRetirementWireRole role_;CapturedTransferEndpoint side_;
     bool native_collective_=false; // Cold-selected original transport; capture policy never probes runtime state.
@@ -232,7 +233,7 @@ PooledImmutableRetirementCompletion appendPooledRetirementCoordinator(ComputeGra
     const auto source=[&](const std::string& name,q::PooledSourceAction action,uint32_t owner=q::adaptive_lookup::None){nodes.push_back({name,std::make_unique<PooledImmutableSourcePhaseStage>(arena,boundary,action,*read.publication.source.control,std::nullopt,owner)});};
     const auto wire=[&](const std::string& name,size_t i,q::PooledRetirementWireRole role){nodes.push_back({name,std::make_unique<PooledRetirementTransferStage>(arena,std::get<std::shared_ptr<const q::PooledImmutableCapturedRetirementWave>>(owners[i]),role,role==q::PooledRetirementWireRole::ReadersRetired?CapturedTransferEndpoint::Producer:CapturedTransferEndpoint::Consumer)});};
     const auto localPhase=[&](const std::string& name,n::OwnerAction action){auto spans=local->ownerInputs(n::OwnerAction::Begin);
-        if(action==n::OwnerAction::DrainSourceFailure)spans[static_cast<size_t>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,p.offsets.frontier,sizeof(n::SourceFrontier)};
+        if(action==n::OwnerAction::DrainSourceFailure)spans[static_cast<size_t>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,p.offsets.frontier,sizeof(n::SourceFrontier)};
         nodes.push_back({name,std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Owner{action,local->ownerStorage(),q::PooledImmutableOwnerOperands(action,local->ownerStorage()->plan(),spans)})});};
     source(out.readersRetired,q::PooledSourceAction::ReadersRetired);source(out.planned,q::PooledSourceAction::PlanReleases);
     for(size_t i=0;i<count;++i){const auto stem=prefix+"/owner"+std::to_string(i);const bool direct=i==p.local_owner;
@@ -332,7 +333,7 @@ void requirePooledRetirementCompletion(const ComputeGraph& graph,const PooledImm
         else{const auto* value=std::get_if<std::shared_ptr<const q::PooledImmutableCapturedRetirementWave>>(&original.owners[i]);if(!value || !*value)throw std::invalid_argument("Retirement lost remote holder");(*value)->requireCurrent();source(original.gatePacked[i],q::PooledSourceAction::PackReaderRetirement,i);endpoint(original.gateSent[i],*value,q::PooledRetirementWireRole::ReadersRetired,CapturedTransferEndpoint::Producer);requirePooledOriginalDependencies(graph,original.gatePacked[i],{gates});requirePooledOriginalDependencies(graph,original.gateSent[i],{original.gatePacked[i]});gates=original.gateSent[i];}
     }
     if(bool(local)!=(p.local_owner!=q::adaptive_lookup::None))throw std::invalid_argument("Retirement changed actual local membership");
-    if(local){const auto phase=[&](const std::string& name,n::OwnerAction action){const auto* stage=dynamic_cast<const PooledImmutableNativePhaseStage*>(node(name)->stage.get());const auto* value=stage?std::get_if<PooledImmutableNativePhaseStage::Owner>(&stage->phase()):nullptr;auto spans=local->ownerInputs(n::OwnerAction::Begin);if(action==n::OwnerAction::DrainSourceFailure)spans[static_cast<size_t>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,p.offsets.frontier,sizeof(n::SourceFrontier)};const q::PooledImmutableOwnerOperands expected(action,local->ownerStorage()->plan(),spans);if(!value || value->storage!=local->ownerStorage() || value->action!=action || value->operands.declarationIdentity()!=expected.declarationIdentity())throw std::invalid_argument("Retirement replaced actual local physical producer");};phase(original.localDrain,n::OwnerAction::DrainSourceFailure);phase(original.localRelease,n::OwnerAction::Release);phase(original.localRetire,n::OwnerAction::Retire);requirePooledOriginalDependencies(graph,original.localDrain,{original.planned});requirePooledOriginalDependencies(graph,original.localRelease,{original.localDrain});requirePooledOriginalDependencies(graph,original.localRetire,{original.releaseImported[p.local_owner]});}
+    if(local){const auto phase=[&](const std::string& name,n::OwnerAction action){const auto* stage=dynamic_cast<const PooledImmutableNativePhaseStage*>(node(name)->stage.get());const auto* value=stage?std::get_if<PooledImmutableNativePhaseStage::Owner>(&stage->phase()):nullptr;auto spans=local->ownerInputs(n::OwnerAction::Begin);if(action==n::OwnerAction::DrainSourceFailure)spans[static_cast<size_t>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,p.offsets.frontier,sizeof(n::SourceFrontier)};const q::PooledImmutableOwnerOperands expected(action,local->ownerStorage()->plan(),spans);if(!value || value->storage!=local->ownerStorage() || value->action!=action || value->operands.declarationIdentity()!=expected.declarationIdentity())throw std::invalid_argument("Retirement replaced actual local physical producer");};phase(original.localDrain,n::OwnerAction::DrainSourceFailure);phase(original.localRelease,n::OwnerAction::Release);phase(original.localRetire,n::OwnerAction::Retire);requirePooledOriginalDependencies(graph,original.localDrain,{original.planned});requirePooledOriginalDependencies(graph,original.localRelease,{original.localDrain});requirePooledOriginalDependencies(graph,original.localRetire,{original.releaseImported[p.local_owner]});}
     else if(!original.localDrain.empty() || !original.localRelease.empty() || !original.localRetire.empty())throw std::invalid_argument("Retirement invented a local phase");
     auto prior=gates;
     for(size_t i=0;i<count;++i){source(original.releaseImported[i],q::PooledSourceAction::ImportReleases,i);std::vector<std::string> expected;

@@ -10,6 +10,8 @@
 #include <iomanip>
 #include "execution/moe/CpuRoutedExpertStorageCache.h"
 #include "models/nemochonk/NemoChonkConfig.h"
+#include "models/nemochonk/NemoChonkGraphExtension.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1878,14 +1880,14 @@ namespace llaminar2
             return true;
 
         const auto bindings = makeModelWeightBindings(
-            *frozen_weight_set_, state_.device_id);
+            *frozen_weight_set_, state_.device_id, graph_builder_->architectureName());
         if (bindings.mtp.empty() || bindings.mtp.depths.empty())
             return true;
 
         const GraphConfig &cfg = graph_builder_->config();
         // These slabs hold gate, up and down. The graph of a model without gates takes the engines
         // of its experts from the registry.
-        if (cfg.nemochonk) return true;
+        if (nemochonk::config(cfg)) return true;
         int prepared_depths = 0;
         int reused_depths = 0;
 
@@ -1925,7 +1927,7 @@ namespace llaminar2
                 continue;
             }
 
-            if (cfg.nemochonk)
+            if (const auto &nc_cfg = nemochonk::config(cfg))
             {
                 const int source_layer = depth.source_layer_index >= 0
                                              ? depth.source_layer_index
@@ -1943,10 +1945,10 @@ namespace llaminar2
                                                           << " has no prepared CPU expert registry");
                     return false;
                 }
-                const int num_experts = static_cast<int>(cfg.nemochonk->moe().expert_count);
-                const int d_latent = static_cast<int>(cfg.nemochonk->moe().latent_dim);
+                const int num_experts = static_cast<int>(nc_cfg->moe().expert_count);
+                const int d_latent = static_cast<int>(nc_cfg->moe().latent_dim);
                 const int tp_size = std::max(1, cfg.tp_ctx ? cfg.tp_ctx->degree() : 1);
-                const int full_inter = static_cast<int>(cfg.nemochonk->moe().expert_intermediate);
+                const int full_inter = static_cast<int>(nc_cfg->moe().expert_intermediate);
                 const bool nemochonk_tensor_sharded =
                     tp_size > 1 && (full_inter % tp_size) == 0 && ((full_inter / tp_size) % 256) == 0;
                 const int expected_inter = nemochonk_tensor_sharded ? (full_inter / tp_size) : full_inter;
@@ -3232,7 +3234,8 @@ namespace llaminar2
             return false;
         const ModelWeightBindings bindings =
             makeModelWeightBindings(
-                *mtp_weight_set, state_.device_id);
+                *mtp_weight_set, state_.device_id,
+                graph_builder_ ? std::string_view(graph_builder_->architectureName()) : std::string_view{});
         if (bindings.mtp.empty() || bindings.mtp.depths.empty())
         {
             LOG_ERROR("[DGO] Cannot declare the GPU MTP workspace family without depth-zero weight bindings");
@@ -3426,7 +3429,7 @@ namespace llaminar2
          * different terminal-hidden owners. Declare both because BufferId and
          * stage policy can legitimately select different workspace consumers.
          */
-        const int draft_requests = pooled_shifted_history && !graph_builder_->config().flash_next
+        const int draft_requests = pooled_shifted_history && !qwen4exp::config(graph_builder_->config())
             ? std::min(maximum_rows, state_.batch_size) : 1;
         if (!append_sidecar(
                 MTPSidecarCaptureRole::Full,
@@ -3555,7 +3558,7 @@ namespace llaminar2
     bool DeviceGraphOrchestrator::declareServingWorkspace(
         const std::vector<PooledKVBlockForward *> &seats, PooledKVBlockForward *shifted)
     {
-        if (forward_workspace_family_materialized_ || !graph_builder_ || !graph_builder_->config().flash_next ||
+        if (forward_workspace_family_materialized_ || !graph_builder_ || !qwen4exp::config(graph_builder_->config()) ||
             !graph_builder_->config().paged_serving_state)
             return true;
         if (seats.empty() || pooled_kv_binding_ || !pooled_kv_binding_group_.empty())

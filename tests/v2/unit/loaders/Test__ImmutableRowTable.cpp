@@ -14,6 +14,7 @@
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "transfer/TransferEngine.h"
@@ -651,8 +652,8 @@ TEST(ImmutableRowTable, ModelContextAdaptiveProviderHasOneOwnerAndNoRawTableEsca
         auto first=context->hostImmutableRowProvider();ASSERT_TRUE(first);
         EXPECT_EQ(first->mode(),HostImmutableRowMode::AdaptiveRAMSSD);
         EXPECT_THROW((void)first->wholeStorage(),std::logic_error);
-        EXPECT_EQ(first->source().format,static_cast<GGUFTensorType>(profile.flash_next->ple_table_gguf_type));
-        EXPECT_EQ(first->source().rows,profile.flash_next->ple_table_rows);
+        EXPECT_EQ(first->source().format,static_cast<GGUFTensorType>(qwen4exp::memoryGeometry(profile)->ple_table_gguf_type));
+        EXPECT_EQ(first->source().rows,qwen4exp::memoryGeometry(profile)->ple_table_rows);
         EXPECT_EQ(first->maximumLiveRows(),p.hostAdaptiveMaximumLiveRows());
         const auto observed=first->retainedOwnerObservation();
         EXPECT_EQ(observed.authority().get(),memory.get());EXPECT_EQ(observed.allocator(),p.allocators().front());

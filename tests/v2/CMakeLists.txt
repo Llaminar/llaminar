@@ -21883,7 +21883,7 @@ set(_reduced_qwen4exp_dir ${CMAKE_CURRENT_BINARY_DIR}/reduced_qwen4exp)
 foreach(_edit IN ITEMS
         "models/qwen4exp/Qwen4ExpPublishedGeometry.h|.main_layers = 48|.main_layers = ${_reduced_qwen4exp_layers}|.expert_count = 512|.expert_count = ${_reduced_qwen4exp_experts}"
         "models/qwen4exp/Qwen4ExpConfig.cpp"
-        "planning/ModelMemoryProfile.cpp")
+        "models/qwen4exp/Qwen4ExpPlanningGeometry.cpp")
     string(REPLACE "|" ";" _edit "${_edit}")
     list(POP_FRONT _edit _file)
     configure_file(${_production_dir}/${_file} ${_reduced_qwen4exp_dir}/${_file}.in COPYONLY)
@@ -21902,7 +21902,7 @@ add_executable(v2_integration_reduced_qwen4exp_serving
     integration/serving/Test__ContinuousBatchingCPU.cpp
     integration/mpi_gtest_main.cpp
     ${_reduced_qwen4exp_dir}/models/qwen4exp/Qwen4ExpConfig.cpp
-    ${_reduced_qwen4exp_dir}/planning/ModelMemoryProfile.cpp
+    ${_reduced_qwen4exp_dir}/models/qwen4exp/Qwen4ExpPlanningGeometry.cpp
 )
 target_compile_definitions(v2_integration_reduced_qwen4exp_serving PRIVATE
     LLAMINAR_TEST_QWEN4EXP_LAYERS=${_reduced_qwen4exp_layers}
@@ -30047,7 +30047,7 @@ if(HAVE_CUDA)
         integration/serving/Test__ContinuousBatchingCUDAQwen4Exp.cpp
         integration/mpi_gtest_main.cpp
         ${_reduced_qwen4exp_dir}/models/qwen4exp/Qwen4ExpConfig.cpp
-        ${_reduced_qwen4exp_dir}/planning/ModelMemoryProfile.cpp)
+        ${_reduced_qwen4exp_dir}/models/qwen4exp/Qwen4ExpPlanningGeometry.cpp)
     target_compile_definitions(v2_integration_continuous_batching_cuda_qwen4exp PRIVATE
         LLAMINAR_TEST_QWEN4EXP_LAYERS=${_reduced_qwen4exp_layers}
         LLAMINAR_TEST_QWEN4EXP_EXPERTS=${_reduced_qwen4exp_experts})

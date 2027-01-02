@@ -21,6 +21,7 @@
 
 #include "backends/DeviceId.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 {
@@ -48,7 +49,9 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "memory/GraphArenaStorageLayout.h"
 #include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/KVCacheMemoryEstimator.h"
 #include "planning/ModelMemoryProfile.h"
@@ -70,6 +73,7 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
 #include <algorithm>
@@ -130,7 +134,7 @@ ModelMemoryProfile deepSeekV4Profile()
     profile.expert_used_count = 6;
     profile.expert_feed_forward_length = 2048;
     profile.expert_shared_feed_forward_length = 2048;
-    profile.deepseek_v4 = releaseGeometry();
+    deepseek4::setMemoryGeometry(profile, releaseGeometry());
     return profile;
 }
 
@@ -254,7 +258,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
         }
     const auto profile = ModelMemoryProfile::fromGGUF(directory);
     const std::vector<DeviceId> devices{DeviceId::cuda(0), DeviceId::cuda(1)};
-    const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2).bindParticipants(devices, profile.d_ff, profile.vocab_size);
+    const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 2).bindParticipants(devices, profile.d_ff, profile.vocab_size);
     constexpr std::size_t GiB = std::size_t{1} << 30;
     const auto cardsWith = [&](std::size_t first, std::size_t second, bool lower) {
         std::vector<DevicePlanConfig> cards;
@@ -294,7 +298,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     EXPECT_EQ(session->most_body_rows, 4u) << "dynamically computed from seats * (1 + drafts)";
     EXPECT_EQ(session->mostRows(), 4u);
     EXPECT_EQ(session->refusal(), "");
-    const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
+    const auto state = deepseek4::memoryGeometry(profile)->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
     EXPECT_EQ(session->pages.sections.size(), state.sections.size());
     EXPECT_EQ(session->state_spans, state.regions.size());
     EXPECT_TRUE(session->pages.layers.empty());
@@ -373,7 +377,7 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
 
     // Rows of more requests in one body: the arena grows by exactly what the graph will register.
     const auto rowsFor = [&](DeviceId device, int rows) {
-        return deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4, {.device = device, .rows = rows, .context = static_cast<int>(session->context), .cards = 2,
+        return deepseek4::DeepSeekV4ServingRows::declare(*deepseek4::memoryGeometry(profile), {.device = device, .rows = rows, .context = static_cast<int>(session->context), .cards = 2,
             .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16})->bytes();
     };
     auto fewer = cardsWith(64 * GiB, 64 * GiB, false);
@@ -404,7 +408,8 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     EXPECT_EQ(computeServingBodyRows(profile, 8u, 2u, false, 16u), 11u);
     // QFN 16-row hardware kernel cap still bounds demand cleanly.
     ModelMemoryProfile qfn_profile = profile;
-    qfn_profile.flash_next.emplace();
+    qfn_profile.model_geometry.reset();
+    qwen4exp::setMemoryGeometry(qfn_profile, {});
     EXPECT_EQ(computeServingBodyRows(qfn_profile, 4u, 0u, false), 4u);
     EXPECT_EQ(computeServingBodyRows(qfn_profile, 8u, 5u, false), 16u);
 
@@ -438,9 +443,9 @@ TEST(DeepSeekV4Admission, NativeFP32DenseTPDoesNotOwnFP16Scratch)
             directory.tensors.push_back(std::move(gate));
         }
     const auto profile = ModelMemoryProfile::fromGGUF(directory);
-    ASSERT_TRUE(profile.deepseek_v4);
+    ASSERT_NE(deepseek4::memoryGeometry(profile), nullptr);
     const std::vector<DeviceId> devices{DeviceId::cuda(0), DeviceId::cuda(1)};
-    const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+    const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 2)
         .bindParticipants(devices, profile.d_ff, profile.vocab_size);
     for (const int context : {512, 32768, 1 << 20})
     {
@@ -516,7 +521,7 @@ TEST(DeepSeekV4Admission, NoKVConversionScratchWithoutAttentionLayers)
     longContext.max_context_rows = 1 << 20;
     EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
               WorkspaceMemoryEstimator::estimate(profile, longContext));
-    profile.deepseek_v4.reset();
+    profile.model_geometry.reset();
     profile.architecture = "llama";
     profile.n_heads = 32;
     profile.n_kv_heads = 8;
@@ -532,7 +537,7 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
 {
     const auto directory = test::deepSeekV4MetadataFixture();
     const auto profile = ModelMemoryProfile::fromGGUF(directory);
-    ASSERT_TRUE(profile.deepseek_v4.has_value());
+    ASSERT_NE(deepseek4::memoryGeometry(profile), nullptr);
     for (const auto device : {DeviceId{DeviceType::CPU, 1}, DeviceId::cuda(0)})
         for (const int rows : {1, 3, 64})
         {
@@ -568,7 +573,7 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
             EXPECT_EQ(got.size(), want.size());
             using Policy = BufferDescriptor::StoragePolicy;
             const auto expected = device.is_gpu() ? Policy::DeviceOnly : Policy::Standard;
-            for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
+            for (const auto id : {deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL,
                                   BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ, BufferId::HIDDEN_STATE,
                                   BufferId::LM_HEAD_INPUT_ROW, BufferId::LM_HEAD_INPUT_ROWS,
                                   BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
@@ -576,17 +581,17 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
                                   BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
             {
                 ASSERT_TRUE(want.contains(id));
-                EXPECT_EQ(want.at(id)->storage, expected) << bufferIdName(id);
+                EXPECT_EQ(want.at(id)->storage, expected) << deepseek4::bufferIdName(id);
             }
             for (const auto &entry : deepSeekV4BufferDeclarations())
                 if (entry.spec.semantic == BufferSemantic::Scratch)
                 {
                     ASSERT_TRUE(want.contains(entry.id));
-                    EXPECT_EQ(want.at(entry.id)->storage, expected) << bufferIdName(entry.id);
+                    EXPECT_EQ(want.at(entry.id)->storage, expected) << deepseek4::bufferIdName(entry.id);
                 }
             for (const auto &[id, descriptor] : want)
             {
-                SCOPED_TRACE(std::string(bufferIdName(id)) + " root " + descriptor->name);
+                SCOPED_TRACE(std::string(deepseek4::bufferIdName(id)) + " root " + descriptor->name);
                 const auto found = got.find(id);
                 ASSERT_NE(found, got.end());
                 EXPECT_EQ(found->second->tensor_type, descriptor->tensor_type);
@@ -609,8 +614,8 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
         directory.tensors.push_back({.name = "blk." + std::to_string(layer) + ".exp_probs_b_vl.bias",
             .dimensions = {4}, .type = GGUFTensorType::F32, .offset = 0, .size_bytes = 16, .split_idx = 0});
     const auto profile = ModelMemoryProfile::fromGGUF(directory);
-    ASSERT_TRUE(profile.deepseek_v4);
-    ASSERT_GT(profile.deepseek_v4->image_bank_rows, 0u);
+    ASSERT_NE(deepseek4::memoryGeometry(profile), nullptr);
+    ASSERT_GT(profile.imageBankRows(), 0u);
     constexpr int rows = 3, context = 256;
     // Text TP (no --mmproj) keeps zero image roots even on this vision-capable
     // checkpoint; sealed rooted publication admits one bank and one map on
@@ -622,7 +627,7 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
         const bool images = publication == PromptEmbeddingPeerPublication::RootedBroadcast;
         std::vector<DeviceId> devices;
         for (int p = 0; p < width; ++p) devices.push_back(DeviceId::cuda(p));
-        const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, width);
+        const auto partition = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), width);
         const auto tp = std::make_shared<TensorParallelConfig>(partition.bindParticipants(devices, profile.d_ff,
             profile.vocab_size).withPromptEmbeddingPublication(publication));
         for (const auto &assignment : tp->assignments())
@@ -673,7 +678,7 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                 };
                 const auto slot = find(graphLayout), claim = find(admitted);
                 if (!images &&
-                    (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP))
+                    (declaration.id == deepseek4::DSV4_IMAGE_BANK || declaration.id == deepseek4::DSV4_IMAGE_ROW_MAP))
                 {
                     EXPECT_EQ(slot, graphLayout.entries().end());
                     EXPECT_EQ(claim, admitted.entries().end());
@@ -683,7 +688,7 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                 ASSERT_NE(slot, graphLayout.entries().end());
                 ASSERT_NE(claim, admitted.entries().end());
                 EXPECT_EQ(slot->descriptor.shape, claim->descriptor.shape) << declaration.spec.name;
-                if (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP)
+                if (declaration.id == deepseek4::DSV4_IMAGE_BANK || declaration.id == deepseek4::DSV4_IMAGE_ROW_MAP)
                     EXPECT_EQ(slot->descriptor.storage, BufferDescriptor::StoragePolicy::DeviceOnly);
             }
             const auto &formula = resolver.custom_formulas;
@@ -697,8 +702,8 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
             if (!images)
                 textBytes[key] = bytes;
             else
-                EXPECT_EQ(bytes - textBytes.at(key), sizeof(float) * profile.deepseek_v4->image_bank_rows *
-                    profile.deepseek_v4->hidden + sizeof(std::int32_t) * static_cast<std::size_t>(context))
+                EXPECT_EQ(bytes - textBytes.at(key), sizeof(float) * deepseek4::memoryGeometry(profile)->image_bank_rows *
+                    deepseek4::memoryGeometry(profile)->hidden + sizeof(std::int32_t) * static_cast<std::size_t>(context))
                     << "exactly one bank and one map per member";
             geometry.shared_tp_assignment->head_start++;
             EXPECT_THROW((void)ActivationMemoryEstimator::estimate(profile, geometry, assignment.device), std::invalid_argument);
@@ -717,19 +722,19 @@ TEST(DeepSeekV4Admission, PlanningPrefixArchiveGeometryEqualsTheLiveOwner)
 {
     const auto directory = test::deepSeekV4MetadataFixture();
     const auto profile = ModelMemoryProfile::fromGGUF(directory);
-    ASSERT_TRUE(profile.deepseek_v4.has_value());
+    ASSERT_NE(deepseek4::memoryGeometry(profile), nullptr);
     GraphConfig config;
     config.default_device = DeviceId::cuda(0);
     DeepSeekV4GraphConfigBuilder::populateFromDirectory(directory, config);
-    ASSERT_TRUE(config.deepseek_v4);
+    ASSERT_TRUE(deepseek4::config(config));
     const auto key = [](const deepseek4::DeepSeekV4LayerArchive &l) {
         return std::make_tuple(l.ratio, l.compressorWidth, l.indexerWidth);
     };
     for (const int context : {1, 63, 64, 127, 128, 129, 255, 513, 4096})
     {
         SCOPED_TRACE(::testing::Message() << "context=" << context);
-        const auto live = deepSeekV4ArchiveGeometry(*config.deepseek_v4, context);
-        const auto planned = deepSeekV4ArchiveGeometry(*profile.deepseek_v4, context);
+        const auto live = deepSeekV4ArchiveGeometry(*deepseek4::config(config), context);
+        const auto planned = deepSeekV4ArchiveGeometry(*deepseek4::memoryGeometry(profile), context);
         EXPECT_EQ(planned.window, live.window);
         EXPECT_EQ(planned.kvEntryBytes, live.kvEntryBytes);
         EXPECT_EQ(planned.indexerEntryBytes, live.indexerEntryBytes);
@@ -806,7 +811,7 @@ TEST(DeepSeekV4Admission, PrefixCacheTiersArePricedForModelOwnedState)
             base.block_size = cfg.prefix_cache.block_size;
             base.model_state_layers = 43;
             const auto slot = deepSeekV4PrefixCapacityLayout(
-                base, deepSeekV4ArchiveGeometry(*profile.deepseek_v4, context)).totalBytes();
+                base, deepSeekV4ArchiveGeometry(*deepseek4::memoryGeometry(profile), context)).totalBytes();
             ASSERT_GT(slot, 0u);
             // The planned slot additionally carries the terminal logits row,
             // so it is at least the auxiliary-only slot computed here.

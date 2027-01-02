@@ -10,6 +10,9 @@
  */
 #include <gtest/gtest.h>
 #include "planning/ModelMemoryProfile.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "models/nemochonk/NemoChonkPlanningGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "loaders/ModelLoader.h"
 #include "../models/qwen4exp/Qwen4ExpMetadataFixture.h"
 #include <cstring>
@@ -209,6 +212,113 @@ namespace
             {GGUFTensorType::MXFP4, "MXFP4"},
         };
         return types;
+    }
+
+    /** @brief Byte offset of the v9 `has_model_geometry` presence flag for @p architecture. */
+    size_t geometryFlagOffset(const std::string &architecture)
+    {
+        // magic(4) + version(4) + arch_len(4) + arch + 20*int32(80) + uint64 total_native_bytes(8)
+        return 3u * sizeof(uint32_t) + architecture.size() + 20u * sizeof(int32_t) + sizeof(uint64_t);
+    }
+
+    uint32_t readWireU32(const std::vector<uint8_t> &wire, size_t offset)
+    {
+        uint32_t value = 0;
+        std::memcpy(&value, wire.data() + offset, sizeof(value));
+        return value;
+    }
+
+    void writeWireU32(std::vector<uint8_t> &wire, size_t offset, uint32_t value)
+    {
+        std::memcpy(wire.data() + offset, &value, sizeof(value));
+    }
+
+    ModelMemoryProfile createDeepSeekV4Profile()
+    {
+        ModelMemoryProfile profile;
+        profile.architecture = "deepseek4";
+        profile.n_layers = 4;
+        profile.d_model = 512;
+        profile.d_ff = 1024;
+        profile.n_heads = 16;
+        profile.n_kv_heads = 1;
+        profile.head_dim = 256;
+        profile.rope_dimension_count = 64;
+        profile.vocab_size = 32000;
+        profile.max_seq_len = 8192;
+        profile.expert_count = 16;
+        profile.expert_used_count = 2;
+        profile.expert_feed_forward_length = 1024;
+        profile.expert_shared_feed_forward_length = 1024;
+
+        DeepSeekV4MemoryGeometry geom;
+        geom.layers = 4;
+        geom.hidden = 512;
+        geom.hc = 4;
+        geom.heads = 16;
+        geom.head_dim = 256;
+        geom.q_rank = 128;
+        geom.o_groups = 4;
+        geom.o_rank = 128;
+        geom.window = 128;
+        geom.index_heads = 8;
+        geom.index_head_dim = 64;
+        geom.index_topk = 64;
+        geom.experts = 16;
+        geom.experts_used = 2;
+        geom.csa_layers = 2;
+        geom.hca_layers = 1;
+        geom.rope_dim = 64;
+        geom.image_bank_rows = 257;
+        geom.compress_ratios = {0u, 4u, 128u, 4u};
+        deepseek4::setMemoryGeometry(profile, std::move(geom));
+        return profile;
+    }
+
+    ModelMemoryProfile createNemoChonkProfile()
+    {
+        ModelMemoryProfile profile;
+        profile.architecture = "nemochonk";
+        profile.n_layers = 10;
+        profile.mtp_layer_count = 1;
+        profile.d_model = 512;
+        profile.d_ff = 1024;
+        profile.n_heads = 16;
+        profile.n_kv_heads = 1;
+        profile.head_dim = 128;
+        profile.rope_dimension_count = 0;
+        profile.vocab_size = 32000;
+        profile.max_seq_len = 8192;
+        profile.expert_count = 16;
+        profile.expert_used_count = 2;
+        profile.expert_feed_forward_length = 512;
+        profile.expert_shared_feed_forward_length = 512;
+        profile.full_attention_interval = 5;
+        profile.gdn_conv_kernel_size = 4;
+        profile.gdn_state_size = 64;
+        profile.gdn_inner_size = 512;
+        profile.gdn_group_count = 8;
+        profile.gdn_time_step_rank = 8;
+
+        NemoChonkMemoryGeometry geom;
+        geom.hidden = 512;
+        geom.latent = 128;
+        geom.gdp_heads = 8;
+        geom.gdp_key_dim = 64;
+        geom.gdp_value_dim = 64;
+        geom.query_heads = 16;
+        geom.head_dim = 128;
+        geom.index_heads = 4;
+        geom.index_dim = 64;
+        geom.index_top_k = 128;
+        geom.experts = 16;
+        geom.experts_used = 2;
+        geom.expert_width = 512;
+        geom.dense_width = 1024;
+        geom.gdp_layers = 8;
+        geom.mqa_layers = 2;
+        nemochonk::setMemoryGeometry(profile, geom);
+        return profile;
     }
 
 } // anonymous namespace
@@ -634,16 +744,16 @@ TEST(Test__ModelMemoryProfile, Deserialize_RejectsUnknownWireVersion)
     auto original = ModelMemoryProfile::fromGGUF(createTestModel());
     auto buffer = original.serialize();
     ASSERT_GE(buffer.size(), 2 * sizeof(uint32_t));
+    EXPECT_EQ(readWireU32(buffer, sizeof(uint32_t)), 9U);
 
-    const uint32_t unknown_version = 0xFFFFFFFFU;
-    std::memcpy(
-        buffer.data() + sizeof(uint32_t),
-        &unknown_version,
-        sizeof(unknown_version));
-
-    EXPECT_THROW(
-        ModelMemoryProfile::deserialize(buffer.data(), buffer.size()),
-        std::runtime_error);
+    for (const uint32_t bad_version : {8U, 0xFFFFFFFFU})
+    {
+        auto stale = buffer;
+        writeWireU32(stale, sizeof(uint32_t), bad_version);
+        EXPECT_THROW(
+            ModelMemoryProfile::deserialize(stale.data(), stale.size()),
+            std::runtime_error);
+    }
 }
 
 TEST(Test__ModelMemoryProfile, Deserialize_RejectsNullOrTrailingPayload)
@@ -670,26 +780,38 @@ TEST(Test__ModelMemoryProfile, FlashNextGeometryAndNativeRowTableRoundTrip)
     auto model = llaminar2::test::qwen4MetadataFixture();
     model.findTensor("token_embd.weight")->size_bytes = 248320ULL * 2560 * 2;
     const auto profile = ModelMemoryProfile::fromGGUF(model);
-    ASSERT_TRUE(profile.flash_next.has_value());
+    const auto *fn = qwen4exp::memoryGeometry(profile);
+    ASSERT_NE(fn, nullptr);
     EXPECT_EQ(profile.n_layers, 48);
     EXPECT_EQ(profile.mtp_layer_count, 1);
     EXPECT_EQ(profile.d_model, 2560);
-    EXPECT_EQ(profile.flash_next->residual_width, 10240u);
-    EXPECT_EQ(profile.flash_next->terminal_head_width, 2560u);
-    EXPECT_EQ(profile.flash_next->maximum_selected_tokens, 2051u);
-    EXPECT_EQ(profile.flash_next->ple_convolution_history, 9u);
-    EXPECT_EQ(profile.flash_next->ple_table_row_bytes, 90u);
-    EXPECT_EQ(profile.flash_next->ple_table_native_bytes, 28800138240ULL);
-    EXPECT_EQ(profile.flash_next->sparse_decoder_layers.size(), 13u);
-    EXPECT_EQ(profile.flash_next->sparse_decoder_layers.back(), 48u);
+    EXPECT_EQ(profile.residualWidth(), 10240);
+    EXPECT_TRUE(profile.hasImmutableRowTable());
+    EXPECT_EQ(profile.imageBankRows(), 0u);
+    EXPECT_EQ(profile.sparseQueryProgramCount(), 2u);
+    EXPECT_EQ(profile.sparseLayerCount(0, 48), 13u);
+    EXPECT_EQ(fn->residual_width, 10240u);
+    EXPECT_EQ(fn->terminal_head_width, 2560u);
+    EXPECT_EQ(fn->maximum_selected_tokens, 2051u);
+    EXPECT_EQ(fn->ple_convolution_history, 9u);
+    EXPECT_EQ(fn->ple_table_row_bytes, 90u);
+    EXPECT_EQ(fn->ple_table_native_bytes, 28800138240ULL);
+    EXPECT_EQ(fn->sparse_decoder_layers.size(), 13u);
+    EXPECT_EQ(fn->sparse_decoder_layers.back(), 48u);
     // The PLE tensor appears before ordinary embeddings in the fixture. Name
     // substrings must not charge the 26.8GiB row store as token embeddings.
     EXPECT_EQ(profile.embeddingBytes(), 248320ULL * 2560 * 2);
     const auto wire = profile.serialize();
+    EXPECT_EQ(readWireU32(wire, sizeof(uint32_t)), 9U);
     const auto restored = ModelMemoryProfile::deserialize(wire.data(), wire.size());
-    EXPECT_EQ(restored.flash_next, profile.flash_next);
+    const auto *restored_fn = qwen4exp::memoryGeometry(restored);
+    ASSERT_NE(restored_fn, nullptr);
+    EXPECT_EQ(*restored_fn, *fn);
+    EXPECT_EQ(qwen4exp::predictorMetadata(restored), qwen4exp::predictorMetadata(profile));
     EXPECT_EQ(restored.d_model, profile.d_model);
     EXPECT_EQ(restored.n_layers, profile.n_layers);
+    EXPECT_EQ(restored.residualWidth(), 10240);
+    EXPECT_TRUE(restored.hasImmutableRowTable());
     EXPECT_EQ(restored.tensors.front().quant_type, "F16");
 }
 
@@ -697,19 +819,22 @@ TEST(Test__ModelMemoryProfile, FlashNextGeometryAndNativeRowTableRoundTrip)
 TEST(Test__ModelMemoryProfile, FlashNextGeometryRejectsStaleAndCorruptAllocationInputs)
 {
     auto profile = ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture());
-    profile.flash_next->residual_width = 2560;
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) { pg.geometry.residual_width = 2560; });
     EXPECT_THROW(profile.serialize(), std::runtime_error);
     profile = ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture());
-    profile.flash_next->ple_table_row_bytes = 89;
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) { pg.geometry.ple_table_row_bytes = 89; });
     EXPECT_THROW(profile.serialize(), std::runtime_error);
     profile = ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture());
     profile.architecture = "qwen35moe";
     EXPECT_THROW(profile.serialize(), std::runtime_error);
     profile.architecture = "qwen4exp";
     auto wire = profile.serialize();
-    const uint32_t previous_version = 2;
-    std::memcpy(wire.data() + sizeof(uint32_t), &previous_version, sizeof(previous_version));
-    EXPECT_THROW(ModelMemoryProfile::deserialize(wire.data(), wire.size()), std::runtime_error);
+    for (const uint32_t stale_version : {2U, 8U})
+    {
+        auto stale = wire;
+        writeWireU32(stale, sizeof(uint32_t), stale_version);
+        EXPECT_THROW(ModelMemoryProfile::deserialize(stale.data(), stale.size()), std::runtime_error);
+    }
 }
 
 /** @test Physical BF16 projection facts retain their true native format name. */
@@ -725,19 +850,27 @@ TEST(Test__ModelMemoryProfile, FlashNextWireAuthenticatesPublishedGeometry)
 {
     const auto source = ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture());
     auto changed = source;
-    changed.flash_next->sparse_decoder_layers.erase(changed.flash_next->sparse_decoder_layers.begin());
+    qwen4exp::updatePlanningGeometry(changed, [](auto &pg) {
+        pg.geometry.sparse_decoder_layers.erase(pg.geometry.sparse_decoder_layers.begin());
+    });
     EXPECT_THROW(changed.serialize(), std::runtime_error);
     changed = source;
-    changed.flash_next->selected_token_budget = 1024;
-    changed.flash_next->maximum_selected_tokens = 1027;
+    qwen4exp::updatePlanningGeometry(changed, [](auto &pg) {
+        pg.geometry.selected_token_budget = 1024;
+        pg.geometry.maximum_selected_tokens = 1027;
+    });
     EXPECT_THROW(changed.serialize(), std::runtime_error);
     changed = source;
-    changed.flash_next->residual_branches = 2;
-    changed.flash_next->residual_width = 5120;
+    qwen4exp::updatePlanningGeometry(changed, [](auto &pg) {
+        pg.geometry.residual_branches = 2;
+        pg.geometry.residual_width = 5120;
+    });
     EXPECT_THROW(changed.serialize(), std::runtime_error);
     changed = source;
-    changed.flash_next->ple_convolution_dilation = 2;
-    changed.flash_next->ple_convolution_history = 6;
+    qwen4exp::updatePlanningGeometry(changed, [](auto &pg) {
+        pg.geometry.ple_convolution_dilation = 2;
+        pg.geometry.ple_convolution_history = 6;
+    });
     EXPECT_THROW(changed.serialize(), std::runtime_error);
 }
 
@@ -779,4 +912,277 @@ TEST(Test__ModelMemoryProfile, NativeByteQueriesRejectSelectedOverflow)
     EXPECT_THROW((void)profile.layerWeightBytes(-1), std::overflow_error);
     EXPECT_EQ(profile.weightBytesForLayers(0, 48), 0u);
     EXPECT_EQ(profile.layerWeightBytes(48), 0u);
+}
+
+// =========================================================================
+// Version 9 tagged planning geometry wire round-trip & mismatch tests
+// =========================================================================
+
+/** @test DeepSeek-V4 tagged v9 wire round-trip preserves compress_ratios, imageBankRows, servingState, and residualWidth. */
+TEST(Test__ModelMemoryProfile, DeepSeekV4TaggedWireRoundTrip)
+{
+    const auto original = createDeepSeekV4Profile();
+    const auto *orig_geom = deepseek4::memoryGeometry(original);
+    ASSERT_NE(orig_geom, nullptr);
+    EXPECT_EQ(original.residualWidth(), 2048);
+    EXPECT_EQ(original.imageBankRows(), 257u);
+    EXPECT_FALSE(original.hasImmutableRowTable());
+    const auto orig_state = original.servingState();
+    ASSERT_TRUE(orig_state.has_value());
+    EXPECT_FALSE(orig_state->sections.empty());
+    EXPECT_FALSE(orig_state->regions.empty());
+
+    const auto wire = original.serialize();
+    EXPECT_EQ(readWireU32(wire, sizeof(uint32_t)), 9U);
+    const size_t flag_off = geometryFlagOffset(original.architecture);
+    ASSERT_LT(flag_off + 1u + sizeof(uint32_t), wire.size());
+    EXPECT_EQ(wire[flag_off], 1u);
+    const uint32_t tag_len = readWireU32(wire, flag_off + 1u);
+    ASSERT_EQ(tag_len, 9u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(wire.data() + flag_off + 5u), tag_len), "deepseek4");
+
+    const auto restored = ModelMemoryProfile::deserialize(wire.data(), wire.size());
+    const auto *restored_geom = deepseek4::memoryGeometry(restored);
+    ASSERT_NE(restored_geom, nullptr);
+    EXPECT_EQ(qwen4exp::memoryGeometry(restored), nullptr);
+    EXPECT_EQ(nemochonk::memoryGeometry(restored), nullptr);
+
+    EXPECT_EQ(restored_geom->layers, orig_geom->layers);
+    EXPECT_EQ(restored_geom->hidden, orig_geom->hidden);
+    EXPECT_EQ(restored_geom->hc, orig_geom->hc);
+    EXPECT_EQ(restored_geom->heads, orig_geom->heads);
+    EXPECT_EQ(restored_geom->head_dim, orig_geom->head_dim);
+    EXPECT_EQ(restored_geom->q_rank, orig_geom->q_rank);
+    EXPECT_EQ(restored_geom->o_groups, orig_geom->o_groups);
+    EXPECT_EQ(restored_geom->o_rank, orig_geom->o_rank);
+    EXPECT_EQ(restored_geom->window, orig_geom->window);
+    EXPECT_EQ(restored_geom->index_heads, orig_geom->index_heads);
+    EXPECT_EQ(restored_geom->index_head_dim, orig_geom->index_head_dim);
+    EXPECT_EQ(restored_geom->index_topk, orig_geom->index_topk);
+    EXPECT_EQ(restored_geom->experts, orig_geom->experts);
+    EXPECT_EQ(restored_geom->experts_used, orig_geom->experts_used);
+    EXPECT_EQ(restored_geom->csa_layers, orig_geom->csa_layers);
+    EXPECT_EQ(restored_geom->hca_layers, orig_geom->hca_layers);
+    EXPECT_EQ(restored_geom->rope_dim, orig_geom->rope_dim);
+    EXPECT_EQ(restored_geom->image_bank_rows, 257u);
+    EXPECT_EQ(restored_geom->compress_ratios, (std::vector<uint32_t>{0u, 4u, 128u, 4u}));
+
+    EXPECT_EQ(restored.imageBankRows(), 257u);
+    EXPECT_EQ(restored.residualWidth(), 2048);
+    EXPECT_FALSE(restored.hasImmutableRowTable());
+    for (int layer = 0; layer < 4; ++layer)
+        EXPECT_EQ(restored.layerStateKind(layer), PlanningLayerStateKind::SparseAttention);
+
+    const auto restored_state = restored.servingState();
+    ASSERT_TRUE(restored_state.has_value());
+    EXPECT_EQ(restored_state->sections, orig_state->sections);
+    EXPECT_EQ(restored_state->predictor, orig_state->predictor);
+    EXPECT_EQ(restored_state->regions, orig_state->regions);
+
+    // Mismatched compress_ratios length fails validation on serialize.
+    auto invalid = original;
+    deepseek4::updatePlanningGeometry(invalid, [](auto &pg) {
+        pg.geometry.compress_ratios.pop_back();
+    });
+    EXPECT_THROW((void)invalid.serialize(), std::runtime_error);
+}
+
+/** @test NemoChonk tagged v9 wire round-trip preserves servingState, layerStateKind, and residualWidth. */
+TEST(Test__ModelMemoryProfile, NemoChonkTaggedWireRoundTrip)
+{
+    const auto original = createNemoChonkProfile();
+    const auto *orig_geom = nemochonk::memoryGeometry(original);
+    ASSERT_NE(orig_geom, nullptr);
+    EXPECT_EQ(original.residualWidth(), 512);
+    EXPECT_EQ(original.mainLayerCount(), 10);
+    EXPECT_EQ(original.totalLayerCount(), 11);
+    EXPECT_EQ(original.imageBankRows(), 0u);
+    EXPECT_FALSE(original.hasImmutableRowTable());
+    const auto orig_state = original.servingState();
+    ASSERT_TRUE(orig_state.has_value());
+    EXPECT_EQ(orig_state->sections.size(), 4u);
+    EXPECT_EQ(orig_state->predictor.size(), 2u);
+    EXPECT_EQ(orig_state->regions.size(), 16u);
+
+    const auto wire = original.serialize();
+    EXPECT_EQ(readWireU32(wire, sizeof(uint32_t)), 9U);
+    const size_t flag_off = geometryFlagOffset(original.architecture);
+    ASSERT_LT(flag_off + 1u + sizeof(uint32_t), wire.size());
+    EXPECT_EQ(wire[flag_off], 1u);
+    const uint32_t tag_len = readWireU32(wire, flag_off + 1u);
+    ASSERT_EQ(tag_len, 9u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(wire.data() + flag_off + 5u), tag_len), "nemochonk");
+
+    const auto restored = ModelMemoryProfile::deserialize(wire.data(), wire.size());
+    const auto *restored_geom = nemochonk::memoryGeometry(restored);
+    ASSERT_NE(restored_geom, nullptr);
+    EXPECT_EQ(qwen4exp::memoryGeometry(restored), nullptr);
+    EXPECT_EQ(deepseek4::memoryGeometry(restored), nullptr);
+
+    EXPECT_EQ(restored_geom->hidden, orig_geom->hidden);
+    EXPECT_EQ(restored_geom->latent, orig_geom->latent);
+    EXPECT_EQ(restored_geom->gdp_heads, orig_geom->gdp_heads);
+    EXPECT_EQ(restored_geom->gdp_key_dim, orig_geom->gdp_key_dim);
+    EXPECT_EQ(restored_geom->gdp_value_dim, orig_geom->gdp_value_dim);
+    EXPECT_EQ(restored_geom->query_heads, orig_geom->query_heads);
+    EXPECT_EQ(restored_geom->head_dim, orig_geom->head_dim);
+    EXPECT_EQ(restored_geom->index_heads, orig_geom->index_heads);
+    EXPECT_EQ(restored_geom->index_dim, orig_geom->index_dim);
+    EXPECT_EQ(restored_geom->index_top_k, orig_geom->index_top_k);
+    EXPECT_EQ(restored_geom->experts, orig_geom->experts);
+    EXPECT_EQ(restored_geom->experts_used, orig_geom->experts_used);
+    EXPECT_EQ(restored_geom->expert_width, orig_geom->expert_width);
+    EXPECT_EQ(restored_geom->dense_width, orig_geom->dense_width);
+    EXPECT_EQ(restored_geom->gdp_layers, orig_geom->gdp_layers);
+    EXPECT_EQ(restored_geom->mqa_layers, orig_geom->mqa_layers);
+
+    EXPECT_EQ(restored.residualWidth(), 512);
+    EXPECT_EQ(restored.mainLayerCount(), 10);
+    EXPECT_EQ(restored.totalLayerCount(), 11);
+    for (int layer = 0; layer < 10; ++layer)
+    {
+        const auto expected = ((layer + 1) % 5 == 0)
+                                  ? PlanningLayerStateKind::SparseAttention
+                                  : PlanningLayerStateKind::Recurrent;
+        EXPECT_EQ(restored.layerStateKind(layer), expected) << "layer=" << layer;
+    }
+    EXPECT_EQ(restored.layerStateKind(10), PlanningLayerStateKind::SparseAttention);
+    EXPECT_THROW((void)restored.layerStateKind(-1), std::invalid_argument);
+    EXPECT_THROW((void)restored.layerStateKind(11), std::invalid_argument);
+
+    const auto restored_state = restored.servingState();
+    ASSERT_TRUE(restored_state.has_value());
+    EXPECT_EQ(restored_state->sections, orig_state->sections);
+    EXPECT_EQ(restored_state->predictor, orig_state->predictor);
+    EXPECT_EQ(restored_state->regions, orig_state->regions);
+}
+
+/** @test Architecture/tag mismatches, unknown codec tags, payload truncation/trailers, and missing qwen4exp geometry fail closed. */
+TEST(Test__ModelMemoryProfile, TaggedGeometryRejectsMismatchesUnknownTagsTruncationTrailersAndMissingRequired)
+{
+    // 1. Architecture vs geometry-tag mismatch on serialize().
+    {
+        auto ds_wrong_arch = createDeepSeekV4Profile();
+        ds_wrong_arch.architecture = "nemochonk";
+        EXPECT_THROW((void)ds_wrong_arch.serialize(), std::runtime_error);
+        ds_wrong_arch.architecture = "qwen2";
+        EXPECT_THROW((void)ds_wrong_arch.serialize(), std::runtime_error);
+
+        auto nc_wrong_arch = createNemoChonkProfile();
+        nc_wrong_arch.architecture = "deepseek4";
+        EXPECT_THROW((void)nc_wrong_arch.serialize(), std::runtime_error);
+        nc_wrong_arch.architecture = "qwen2";
+        EXPECT_THROW((void)nc_wrong_arch.serialize(), std::runtime_error);
+
+        auto qfn_wrong_arch = ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture());
+        qfn_wrong_arch.architecture = "deepseek4";
+        EXPECT_THROW((void)qfn_wrong_arch.serialize(), std::runtime_error);
+
+        // Mutating with a conflicting geometry family throws std::invalid_argument.
+        auto conflict = createDeepSeekV4Profile();
+        EXPECT_THROW(nemochonk::setMemoryGeometry(conflict, NemoChonkMemoryGeometry{}), std::invalid_argument);
+    }
+
+    // 2. Architecture vs geometry-tag mismatch on deserialize().
+    {
+        auto ds_wire = createDeepSeekV4Profile().serialize();
+        constexpr size_t kArchBytesOffset = 3u * sizeof(uint32_t);
+        ASSERT_EQ(readWireU32(ds_wire, 2u * sizeof(uint32_t)), 9u);
+        ASSERT_EQ(std::string(reinterpret_cast<const char *>(ds_wire.data() + kArchBytesOffset), 9u), "deepseek4");
+        // Overwrite profile architecture with same-length "nemochonk" while keeping geometry tag "deepseek4".
+        std::memcpy(ds_wire.data() + kArchBytesOffset, "nemochonk", 9u);
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(ds_wire.data(), ds_wire.size()), std::runtime_error);
+
+        auto nc_wire = createNemoChonkProfile().serialize();
+        ASSERT_EQ(readWireU32(nc_wire, 2u * sizeof(uint32_t)), 9u);
+        ASSERT_EQ(std::string(reinterpret_cast<const char *>(nc_wire.data() + kArchBytesOffset), 9u), "nemochonk");
+        // Overwrite profile architecture with same-length "deepseek4" while keeping geometry tag "nemochonk".
+        std::memcpy(nc_wire.data() + kArchBytesOffset, "deepseek4", 9u);
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(nc_wire.data(), nc_wire.size()), std::runtime_error);
+    }
+
+    // 3. Unknown codec tag and invalid presence tag on deserialize().
+    {
+        auto wire = createDeepSeekV4Profile().serialize();
+        const size_t flag_off = geometryFlagOffset("deepseek4");
+        ASSERT_EQ(wire[flag_off], 1u);
+        const size_t tag_bytes_off = flag_off + 1u + sizeof(uint32_t);
+        ASSERT_EQ(readWireU32(wire, flag_off + 1u), 9u);
+        ASSERT_EQ(std::string(reinterpret_cast<const char *>(wire.data() + tag_bytes_off), 9u), "deepseek4");
+
+        auto unknown_tag = wire;
+        std::memcpy(unknown_tag.data() + tag_bytes_off, "unknown99", 9u);
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(unknown_tag.data(), unknown_tag.size()), std::runtime_error);
+
+        auto bad_presence = wire;
+        bad_presence[flag_off] = 2u;
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(bad_presence.data(), bad_presence.size()), std::runtime_error);
+    }
+
+    // 4. Truncated geometry payload (outer framing overrun AND codec-level short payload) on deserialize().
+    for (const auto &profile : {createDeepSeekV4Profile(), createNemoChonkProfile()})
+    {
+        const auto wire = profile.serialize();
+        const size_t flag_off = geometryFlagOffset(profile.architecture);
+        ASSERT_EQ(wire[flag_off], 1u);
+        const uint32_t tag_len = readWireU32(wire, flag_off + 1u);
+        const size_t payload_len_off = flag_off + 1u + sizeof(uint32_t) + tag_len;
+        const size_t payload_start = payload_len_off + sizeof(uint32_t);
+        const uint32_t payload_len = readWireU32(wire, payload_len_off);
+        ASSERT_GT(payload_len, sizeof(uint32_t));
+        ASSERT_LE(payload_start + payload_len, wire.size());
+
+        // Outer framing: declared payload_bytes exceeds available wire buffer.
+        auto declared_overrun = wire;
+        writeWireU32(declared_overrun, payload_len_off, payload_len + 64u);
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(declared_overrun.data(), declared_overrun.size()),
+                     std::runtime_error);
+
+        // Outer framing: buffer cut mid-payload.
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(wire.data(), payload_start + payload_len - 4u),
+                     std::runtime_error);
+
+        // Codec-level: payload_bytes shortened by 4 bytes (with trailing tensor count kept intact).
+        auto short_payload = wire;
+        writeWireU32(short_payload, payload_len_off, payload_len - static_cast<uint32_t>(sizeof(uint32_t)));
+        short_payload.erase(
+            short_payload.begin() + static_cast<std::ptrdiff_t>(payload_start + payload_len - sizeof(uint32_t)),
+            short_payload.begin() + static_cast<std::ptrdiff_t>(payload_start + payload_len));
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(short_payload.data(), short_payload.size()),
+                     std::runtime_error);
+    }
+
+    // 5. Trailing geometry payload bytes inside the framed payload on deserialize() (all three codecs).
+    for (const auto &profile : {createDeepSeekV4Profile(), createNemoChonkProfile(),
+                                ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture())})
+    {
+        auto wire = profile.serialize();
+        const size_t flag_off = geometryFlagOffset(profile.architecture);
+        ASSERT_EQ(wire[flag_off], 1u);
+        const uint32_t tag_len = readWireU32(wire, flag_off + 1u);
+        const size_t payload_len_off = flag_off + 1u + sizeof(uint32_t) + tag_len;
+        const size_t payload_start = payload_len_off + sizeof(uint32_t);
+        const uint32_t payload_len = readWireU32(wire, payload_len_off);
+
+        writeWireU32(wire, payload_len_off, payload_len + 1u);
+        wire.insert(wire.begin() + static_cast<std::ptrdiff_t>(payload_start + payload_len), 0xABu);
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(wire.data(), wire.size()), std::runtime_error);
+    }
+
+    // 6. Missing required qwen4exp geometry on both serialize() and deserialize().
+    {
+        auto missing = ModelMemoryProfile::fromGGUF(llaminar2::test::qwen4MetadataFixture());
+        missing.model_geometry.reset();
+        EXPECT_THROW((void)missing.serialize(), std::runtime_error);
+
+        // Build a valid no-geometry wire buffer with an 8-byte generic architecture, then patch to "qwen4exp".
+        ModelMemoryProfile generic_no_geom;
+        generic_no_geom.architecture = "qwen35mo";
+        auto wire = generic_no_geom.serialize();
+        constexpr size_t kArchBytesOffset = 3u * sizeof(uint32_t);
+        ASSERT_EQ(readWireU32(wire, 2u * sizeof(uint32_t)), 8u);
+        ASSERT_EQ(wire[geometryFlagOffset("qwen35mo")], 0u);
+        std::memcpy(wire.data() + kArchBytesOffset, "qwen4exp", 8u);
+        EXPECT_THROW((void)ModelMemoryProfile::deserialize(wire.data(), wire.size()), std::runtime_error);
+    }
 }

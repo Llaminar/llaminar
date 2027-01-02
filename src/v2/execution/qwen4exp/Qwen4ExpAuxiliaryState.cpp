@@ -8,6 +8,7 @@
  * infrastructure boundary; TransferEngine remains the tensor event authority.
  */
 #include "Qwen4ExpAuxiliaryState.h"
+#include "../../models/qwen4exp/Qwen4ExpBufferId.h"
 #include "../../kernels/qwen4exp/Qwen4ExpStateIO.h"
 #include "../../kernels/qwen4exp/Qwen4ExpCheckpointGeometry.h"
 #include "../../backends/BackendManager.h"
@@ -33,10 +34,10 @@ void require(bool condition,const char *message) { if(!condition)throw std::inva
 /** @brief Validate an admitted native view without materialization or a second memory ledger. */
 template<TensorType Type>void validate(Qwen4ExpArenaBinding<Type> b,std::size_t bytes)
 {
-    if(!b.tensor || b.tensor->native_type()!=Type || b.buffer>=BufferId::_COUNT || b.byteOffset%4!=0 ||
+    if(!b.tensor || b.tensor->native_type()!=Type || !isValidBufferId(b.buffer) || b.byteOffset%4!=0 ||
        b.byteOffset>b.tensor->size_bytes() || bytes>b.tensor->size_bytes()-b.byteOffset)
         throw std::invalid_argument("QFN auxiliary state view violates native arena contract: role="+
-            std::string(bufferIdName(b.buffer))+" offset="+std::to_string(b.byteOffset)+
+            std::string(qwen4exp::bufferIdName(b.buffer))+" offset="+std::to_string(b.byteOffset)+
             " bytes="+std::to_string(bytes)+" capacity="+std::to_string(b.tensor?b.tensor->size_bytes():0)+
             " expected_type="+std::to_string(static_cast<int>(Type))+
             " actual_type="+std::to_string(b.tensor?static_cast<int>(b.tensor->native_type()):-1));
@@ -152,7 +153,7 @@ Qwen4ExpAuxiliaryState::Qwen4ExpAuxiliaryState(Params params):params_(std::move(
         validate(entry.partialKeys,4*128*4);
         if(entry.pooledKeysQ8) {
             require(qwen4exp::supportsQwenSparseQ8Screening(params_.device.type) &&
-                entry.pooledKeysQ8->buffer==BufferId::QFN_QSA_POOLED_KEYS_Q8 &&
+                entry.pooledKeysQ8->buffer==qwen4exp::QFN_QSA_POOLED_KEYS_Q8 &&
                 entry.pooledKeysQ8->byteOffset%alignof(qwen4exp::QwenSparsePoolQ8Record)==0,
                 "QFN auxiliary Q8 pooled-key bank requires a Phase 2A Q8-capable backend and aligned QFN_QSA_POOLED_KEYS_Q8 role");
             validate(*entry.pooledKeysQ8,
@@ -160,10 +161,10 @@ Qwen4ExpAuxiliaryState::Qwen4ExpAuxiliaryState(Params params):params_(std::move(
         }
         if(entry.verifier) {
             const auto& v=*entry.verifier;
-            require(v.rowCapacity>0 && v.prior.storage.buffer==BufferId::QFN_QSA_TRANSACTION_PRIOR &&
-                v.priorTraffic.buffer==BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC &&
-                v.rawKeys.buffer==BufferId::QFN_QSA_CANDIDATE_RAW_KEYS &&
-                v.candidateCopyBytes.buffer==BufferId::QFN_QSA_CANDIDATE_COPY_BYTES &&
+            require(v.rowCapacity>0 && v.prior.storage.buffer==qwen4exp::QFN_QSA_TRANSACTION_PRIOR &&
+                v.priorTraffic.buffer==qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC &&
+                v.rawKeys.buffer==qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS &&
+                v.candidateCopyBytes.buffer==qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES &&
                 v.prior.storage.byteOffset%alignof(qwen4exp::QwenSparseTransactionPrior)==0 &&
                 v.candidateCopyBytes.byteOffset%alignof(std::uint64_t)==0,
                 "QFN sparse verifier storage requires exact dedicated typed roles/geometry");
@@ -216,12 +217,12 @@ Qwen4ExpAuxiliaryState::Qwen4ExpAuxiliaryState(Params params):params_(std::move(
             const auto&v=*e.verifier;
             require(v.rowCapacity>0&&std::size_t(v.rowCapacity)<=std::numeric_limits<std::size_t>::max()/4/std::size_t(e.channels),
                 "QFN PLE verifier candidate geometry overflows");
-            require(v.priorTokens.buffer==BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY&&
-                v.priorConvolution.buffer==BufferId::QFN_PLE_PRIOR_CONV_HISTORY&&
-                v.transactionLive.buffer==BufferId::QFN_PLE_TRANSACTION_LIVE&&
-                v.retainedTokens.buffer==BufferId::QFN_PLE_RETAINED_TOKENS&&
-                v.retainedNormalized.buffer==BufferId::QFN_PLE_RETAINED_NORMALIZED&&
-                v.copiedBytes.buffer==BufferId::QFN_PLE_TRANSACTION_COPY_BYTES,
+            require(v.priorTokens.buffer==qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY&&
+                v.priorConvolution.buffer==qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY&&
+                v.transactionLive.buffer==qwen4exp::QFN_PLE_TRANSACTION_LIVE&&
+                v.retainedTokens.buffer==qwen4exp::QFN_PLE_RETAINED_TOKENS&&
+                v.retainedNormalized.buffer==qwen4exp::QFN_PLE_RETAINED_NORMALIZED&&
+                v.copiedBytes.buffer==qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES,
                 "QFN verifier prior must use dedicated admitted PLEMTP roles");
             validate(v.priorTokens,8);validate(v.priorConvolution,std::size_t(9)*e.channels*4);
             validate(v.transactionLive,4);validate(v.retainedTokens,std::size_t(v.rowCapacity)*4);
@@ -489,7 +490,7 @@ std::string Qwen4ExpAuxiliaryState::appendAcceptedSparseCommit(ComputeGraph &gra
     require(!prefix.empty() && !candidates.empty() && !dependencies.empty(),"QFN accepted sparse publication requires candidates and exact producer edges");
     std::vector<std::pair<std::string,std::unique_ptr<QwenSparseAttentionStage>>> pending;
     for(const auto &candidate : candidates) {
-        require(candidate.sequence==sequence && candidate.rowCapacity>0 && candidate.rawKeys.buffer==BufferId::QFN_QSA_CANDIDATE_RAW_KEYS,
+        require(candidate.sequence==sequence && candidate.rowCapacity>0 && candidate.rawKeys.buffer==qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS,
             "QFN accepted sparse publication requires exact retained verifier candidates");
         const auto &state=sparse(candidate.layer,sequence);
         const auto name=prefix+"qsa_commit_"+std::to_string(candidate.layer);

@@ -31,8 +31,11 @@
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/nemochonk/NemoChonkGraphExtension.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -43,6 +46,7 @@
 #include "backends/GPUDeviceContextPool.h"
 #include "loaders/ResidentImmutableRowTable.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/qwen4exp/Qwen4ExpReplicatedPLECohort.h"
 #include "transfer/TransferEngine.h"
 #include "loaders/GPUHostLoadPreflight.h"
@@ -134,8 +138,9 @@ namespace llaminar2
         const auto &stage = config.pp_stage_config;
         if (stage && !(config.packed_cpu_serving_kv && stage->has_embedding && stage->has_lm_head))
             return true;
-        if (graph_config.ngram_replicated_ple_cohort && graph_config.tp_ctx &&
-            graph_config.ngram_replicated_ple_cohort->requiresParentOwnedNativeMaterialization(
+        const auto &ple_cohort = qwen4exp::graphExtensionOrDefault(graph_config).replicated_ple_cohort;
+        if (ple_cohort && graph_config.tp_ctx &&
+            ple_cohort->requiresParentOwnedNativeMaterialization(
                 *graph_config.tp_ctx, graph_config.default_device, graph_config.tp_device_idx))
         {
             // The original Rank must own ALL child arenas before a native
@@ -149,7 +154,7 @@ namespace llaminar2
             architecture != kNemoChonkArchitecture && graph_config.moe.num_experts > 0;
         if (orchestrator.hasPreparedDSparkCPUProgram()) return true;
         // Its state lies in the serving seats, so opening the first session declares its graphs.
-        if (graph_config.flash_next && graph_config.paged_serving_state && !config.gpu_serving) return true;
+        if (qwen4exp::config(graph_config) && graph_config.paged_serving_state && !config.gpu_serving) return true;
         // The bodies of several cards read the expert services, which their rank installs later. It declares them with the window.
         if (config.gpu_serving && config.gpu_serving->cards > 1) return true;
         if (!cpu_expert_family && !graph_config.requiresEagerWorkspaceFamilyManifest() && !config.gpu_serving)
@@ -268,11 +273,13 @@ namespace llaminar2
         /** @brief Give the graph of a GPU serving session the same row memory that the planner has priced. */
         void bindServingRows(GraphConfig &graph, const InferenceRunnerConfig &config, DeviceId device)
         {
-            if (!config.gpu_serving || !graph.deepseek_v4) return;
+            if (!config.gpu_serving || !deepseek4::config(graph)) return;
             const auto &session = *config.gpu_serving;
-            graph.deepseek_v4_serving_rows = deepseek4::DeepSeekV4ServingRows::declare(DeepSeekV4MemoryGeometry::fromConfig(*graph.deepseek_v4),
-                {.device = device, .rows = static_cast<int>(session.mostRows()), .context = graph.max_seq_len, .cards = static_cast<int>(session.cards),
-                    .vocabulary = graph.vocab_size, .arithmetic = graph.deepseek_v4_routed_prefill_arithmetic});
+            deepseek4::updateGraphExtension(graph, [&](deepseek4::DeepSeekV4GraphExtension &ext) {
+                ext.serving_rows = deepseek4::DeepSeekV4ServingRows::declare(DeepSeekV4MemoryGeometry::fromConfig(*ext.config),
+                    {.device = device, .rows = static_cast<int>(session.mostRows()), .context = graph.max_seq_len, .cards = static_cast<int>(session.cards),
+                        .vocabulary = graph.vocab_size, .arithmetic = ext.routed_prefill_arithmetic});
+            });
         }
 
         /**
@@ -312,8 +319,9 @@ namespace llaminar2
         void prepareParticipantImmutableRowTableOriginal(
             const std::shared_ptr<IModelContext> &context, const GraphConfig &graph)
         {
-            if (!graph.flash_next) return;
-            const int ple = static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            const auto &qfn_cfg = qwen4exp::config(graph);
+            if (!qfn_cfg) return;
+            const int ple = static_cast<int>(qfn_cfg->ngrams().decoder_layer);
             const auto& placement = graph.ngram_table_placement;
             const auto role = immutableRowTableParticipantRole(ple, graph.pp_layer_offset, graph.n_layers,
                 graph.default_device, placement ? placement->fixedHeadPipeline() : nullptr);
@@ -397,8 +405,9 @@ namespace llaminar2
         {
             // Predictor/no-PLE graphs own no reader role and must not enter
             // a main-model cohort generation merely because policy is retained.
-            if (!graph.flash_next) return;
-            const int ple = static_cast<int>(graph.flash_next->ngrams().decoder_layer);
+            const auto &qfn_cfg = qwen4exp::config(graph);
+            if (!qfn_cfg) return;
+            const int ple = static_cast<int>(qfn_cfg->ngrams().decoder_layer);
             const auto& placement = graph.ngram_table_placement;
             // Storage-only PP owners must finish the same drained-loader
             // materialization as PLE readers before serving ports are bound.
@@ -412,7 +421,7 @@ namespace llaminar2
                 prepareParticipantImmutableRowTableOriginal(context, graph);
                 return;
             }
-            const auto& cohort = graph.ngram_replicated_ple_cohort;
+            const auto& cohort = qwen4exp::graphExtensionOrDefault(graph).replicated_ple_cohort;
             if (!cohort)
                 throw std::logic_error("Shared source materialization requires its original replicated LocalTP cohort");
             cohort->prepareSharedSource(graph.default_device, [&] {
@@ -1466,7 +1475,7 @@ namespace llaminar2
         }
         if (rebalance_config.mode == MoERebalanceRuntimeMode::Off ||
             !graph_config.moe.enabled() ||
-            graph_config.nemochonk != nullptr)
+            nemochonk::config(graph_config) != nullptr)
         {
             return;
         }
@@ -1804,7 +1813,8 @@ namespace llaminar2
         if (include_tp_config)
         {
             wm_config.tp_config = graph_config.tp_config;
-            wm_config.deepseek_v4_family = graph_config.deepseek_v4_routed_prefill_arithmetic;
+            wm_config.deepseek_v4_family =
+                deepseek4::graphExtensionOrDefault(graph_config).routed_prefill_arithmetic;
         }
         wm_config.routed_expert_assignment = {
             .owner_order = graph_config.moe.owner_order,
@@ -2733,8 +2743,9 @@ namespace llaminar2
         // except for DeepSeek-V4 CPU Global TP whose retained assignment is
         // already bound by DeepSeekV4TensorParallelGeometry::bindParticipants
         // over CPU endpoints (replicated single MQA latent + whole-group Q).
+        const auto &ds_cfg = deepseek4::config(graph_config);
         const bool deepseek_v4_cpu_global_tp =
-            graph_config.deepseek_v4 && graph_config.default_device.is_cpu() &&
+            ds_cfg && graph_config.default_device.is_cpu() &&
             retained_assignment && retained_assignment->worldSize() == degree &&
             retained_assignment->validate() &&
             retained_assignment->forRank(device_idx).device.is_cpu();
@@ -2746,11 +2757,11 @@ namespace llaminar2
         // Equal split: build a TensorParallelConfig based on domain degree
         std::vector<DeviceId> dummy_devices(degree, DeviceId::cpu());
         auto tp_config = [&]() {
-            if (graph_config.deepseek_v4)
+            if (ds_cfg)
             {
                 if (retained_assignment && retained_assignment->worldSize() == degree && retained_assignment->validate())
                     return *retained_assignment;
-                const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_config.deepseek_v4);
+                const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*ds_cfg);
                 return DeepSeekV4TensorParallelGeometry::partition(geom, degree)
                     .bindParticipants(dummy_devices, graph_config.d_ff, graph_config.vocab_size);
             }
@@ -2808,7 +2819,7 @@ namespace llaminar2
         const GraphConfig &graph, const MoERoutedExpertPlacementPlan *plan)
     {
         if (!plan || plan->domains.size() == 1) return TensorParallelMainPlacement::FullMainRankLocal;
-        if (graph.deepseek_v4 && graph.pp_layer_offset == 0 && graph.n_layers == graph.deepseek_v4->layers() &&
+        if (const auto &ds_cfg = deepseek4::config(graph); ds_cfg && graph.pp_layer_offset == 0 && graph.n_layers == ds_cfg->layers() &&
             deepseek4::MappedShardDomain::bind(*plan))
             return TensorParallelMainPlacement::FullMainRankLocal;
         return TensorParallelMainPlacement::OtherDeclared;
@@ -2880,7 +2891,7 @@ namespace llaminar2
         };
         auto tp_config = [&]
         {
-            if (graph_config.deepseek_v4)
+            if (deepseek4::config(graph_config))
             {
                 // The prepared store already owns the source-coordinate windows.
                 // Do not infer the graph's query or shared-expert intervals from
@@ -2897,14 +2908,15 @@ namespace llaminar2
                     throw std::invalid_argument("DeepSeek-V4 graph requires its prepared continuation TP assignment");
                 return *retained_assignment;
             }
-            if(!graph_config.flash_next)
+            const auto &qfn_cfg = qwen4exp::config(graph_config);
+            if(!qfn_cfg)
                 return bindShared(TensorParallelConfig::fromLocalTPContext(
                     *local_tp_ctx, graph_config.n_heads, graph_config.n_kv_heads, graph_config.d_ff, graph_config.vocab_size));
             std::vector<DeviceId> members;
             for(const auto &address:local_tp_ctx->devices())members.push_back(address.toLocalDeviceId());
             const bool complete_main=declared_placement==TensorParallelMainPlacement::FullMainRankLocal &&
                 graph_config.pp_layer_offset==0 &&
-                graph_config.n_layers==int(graph_config.flash_next->mainLayers());
+                graph_config.n_layers==int(qfn_cfg->mainLayers());
             const auto dense=graph_config.dense_tp_decode_replicated?DenseParallelPolicy::PrefillTensorParallelDecodeReplicated:
                 graph_config.dense_tp_decode_mirrored_embedding?DenseParallelPolicy::TensorParallelDecodeMirroredEmbedding:
                 graph_config.dense_tp_enabled?DenseParallelPolicy::TensorParallel:DenseParallelPolicy::Replicated;
@@ -3025,7 +3037,7 @@ namespace llaminar2
         int current_rank)
     {
         const bool deepseek_v4_cpu_global_tp =
-            graph_config.deepseek_v4 && graph_config.default_device.is_cpu() &&
+            deepseek4::config(graph_config) && graph_config.default_device.is_cpu() &&
             tp_config->validate() &&
             current_rank >= 0 && current_rank < tp_config->worldSize() &&
             tp_config->forRank(current_rank).device.is_cpu();
@@ -3084,11 +3096,12 @@ namespace llaminar2
         const int current_rank = mpi_ctx->rank();
         const int world_size = mpi_ctx->world_size();
 
+        const auto &ds_cfg = deepseek4::config(graph_config);
         std::vector<DeviceId> devices(world_size, graph_config.default_device);
         auto tp_config = [&]() {
-            if (graph_config.deepseek_v4)
+            if (ds_cfg)
             {
-                const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_config.deepseek_v4);
+                const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*ds_cfg);
                 return DeepSeekV4TensorParallelGeometry::partition(geom, world_size)
                     .bindParticipants(devices, graph_config.d_ff, graph_config.vocab_size);
             }
@@ -3116,7 +3129,7 @@ namespace llaminar2
                   << " (rank " << current_rank << "/" << world_size << ")");
 
         // FFN dimension (equal split; DeepSeek-V4 uses whole-group/block-aligned assignments)
-        if (!graph_config.deepseek_v4 && graph_config.d_ff % world_size != 0)
+        if (!ds_cfg && graph_config.d_ff % world_size != 0)
         {
             LOG_ERROR("[InferenceRunner] d_ff (" << graph_config.d_ff
                                                  << ") not divisible by world_size (" << world_size << ")");
@@ -3130,7 +3143,7 @@ namespace llaminar2
                   << " (rank " << current_rank << "/" << world_size << ")");
 
         // Vocab/LM head (equal split; DeepSeek-V4 allows remainder vocab shards)
-        if (!graph_config.deepseek_v4 && graph_config.vocab_size % world_size != 0)
+        if (!ds_cfg && graph_config.vocab_size % world_size != 0)
         {
             LOG_ERROR("[InferenceRunner] vocab_size (" << graph_config.vocab_size
                                                        << ") not divisible by world_size (" << world_size << ")");
@@ -3553,7 +3566,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
-        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (deepseek4::config(graph_config) || qwen4exp::config(graph_config)));
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
             config,
@@ -3582,7 +3595,10 @@ namespace llaminar2
         // Propagate activation precision from runtime config
         // This determines buffer types (FP32/Q8_1) and kernel selection
         graph_config.activation_precision = config.activation_precision;
-        graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+        if (deepseek4::config(graph_config))
+            deepseek4::updateGraphExtension(graph_config, [&](deepseek4::DeepSeekV4GraphExtension &ext) {
+                ext.routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+            });
         bindServingRows(graph_config, config, device);
         LOG_DEBUG("[InferenceRunner] Activation precision: " << activationPrecisionToString(config.activation_precision));
 
@@ -3604,7 +3620,10 @@ namespace llaminar2
         graph_config.ngram_lookup_schedule = config.ngram_lookup_schedule;
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
-        graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        if (qwen4exp::config(graph_config))
+            qwen4exp::updateGraphExtension(graph_config, [&](qwen4exp::Qwen4ExpGraphExtension &ext) {
+                ext.replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+            });
         graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
         graph_config.mtp_draft_diet = config.mtp_draft_diet;
@@ -3833,8 +3852,8 @@ namespace llaminar2
             ScopedWeightLoadDetailTimer timer("graph.build.create_orchestrator");
             DeviceGraphOrchestrator::Dependencies deps;
             deps.model_ctx = model_ctx;
-            if (graph_config.flash_next)
-                graph_config.bindAdmittedQwenSparseAttentionProgram(config.attention_participants);
+            if (qwen4exp::config(graph_config))
+                qwen4exp::bindAdmittedQwenSparseAttentionProgram(graph_config, config.attention_participants);
             if(config.retained_host_services){
                 const auto selected=config.retained_host_services->selectedForLookup(config.ngram_table_placement.get());
                 if(!selected.empty())model_ctx->bindRetainedHostServices(config.retained_host_services,physicalMemoryAuthorityForModel(model_ctx),selected);
@@ -4339,7 +4358,7 @@ namespace llaminar2
             ScopedWeightLoadDetailTimer materialize_timer("weights.binding_materialization");
             return projectGraphExpertSourceBindings(weight_mgr->materialize(weight_plan));
         }();
-        auto weight_bindings = makeModelWeightBindings(frozen_weights, device);
+        auto weight_bindings = makeModelWeightBindings(frozen_weights, device, arch);
         auto legacy_weights = toLegacyModelWeights(weight_bindings);
 
         if (((!pp_scope || pp_scope->has_embedding) && !legacy_weights.embedding_table) ||
@@ -4631,7 +4650,7 @@ namespace llaminar2
 
         // Execution-specific settings
         graph_config.max_seq_len = config.max_seq_len;
-        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (graph_config.deepseek_v4 || graph_config.flash_next));
+        graph_config.paged_serving_state = config.packed_cpu_serving_kv != nullptr || (config.gpu_serving && (deepseek4::config(graph_config) || qwen4exp::config(graph_config)));
         graph_config.default_device = device;
         std::string graph_row_capacity_error;
         const auto graph_row_capacity = resolveMaximumGraphActivationRows(
@@ -4651,7 +4670,10 @@ namespace llaminar2
             config.batch_size, *graph_row_capacity);
         graph_config.max_request_count = std::max(1, config.batch_size);
         graph_config.activation_precision = config.activation_precision;
-        graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+        if (deepseek4::config(graph_config))
+            deepseek4::updateGraphExtension(graph_config, [&](deepseek4::DeepSeekV4GraphExtension &ext) {
+                ext.routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
+            });
         bindServingRows(graph_config, config, device);
         graph_config.fused_attention_backend = config.fused_attention_backend;
         // kv_cache_scale_k/v set by config builder — don't overwrite
@@ -4663,7 +4685,10 @@ namespace llaminar2
         graph_config.ngram_lookup_schedule = config.ngram_lookup_schedule;
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
-        graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        if (qwen4exp::config(graph_config))
+            qwen4exp::updateGraphExtension(graph_config, [&](qwen4exp::Qwen4ExpGraphExtension &ext) {
+                ext.replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+            });
         graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
         graph_config.mtp_draft_diet = config.mtp_draft_diet;
@@ -4788,8 +4813,8 @@ namespace llaminar2
         // Create Dependencies struct
         DeviceGraphOrchestrator::Dependencies deps;
         deps.model_ctx = model_ctx;
-        if (graph_config.flash_next)
-            graph_config.bindAdmittedQwenSparseAttentionProgram(config.attention_participants);
+        if (qwen4exp::config(graph_config))
+            qwen4exp::bindAdmittedQwenSparseAttentionProgram(graph_config, config.attention_participants);
         if(config.retained_host_services){
             const auto selected=config.retained_host_services->selectedForLookup(config.ngram_table_placement.get());
             if(!selected.empty())model_ctx->bindRetainedHostServices(config.retained_host_services,physicalMemoryAuthorityForModel(model_ctx),selected);
@@ -4941,7 +4966,7 @@ namespace llaminar2
             if (!installPreparedWeightStoreForPlan(*concrete_weight_mgr, config, weight_plan, "[InferenceRunner] PP stage"))
                 return nullptr;
             auto frozen_weights = projectGraphExpertSourceBindings(concrete_weight_mgr->materialize(weight_plan));
-            auto weight_bindings = makeModelWeightBindings(frozen_weights, device);
+            auto weight_bindings = makeModelWeightBindings(frozen_weights, device, architecture);
             auto legacy_weights = toLegacyModelWeights(weight_bindings);
 
             if (pp_cfg.has_embedding && !legacy_weights.embedding_table)
@@ -5169,7 +5194,7 @@ namespace llaminar2
                 if (!installPreparedWeightStoreForPlan(*concrete_weight_mgr, config, weight_plan, "[InferenceRunner] LocalTP"))
                     return nullptr;
                 auto frozen_weights = projectGraphExpertSourceBindings(concrete_weight_mgr->materialize(weight_plan));
-                auto weight_bindings = makeModelWeightBindings(frozen_weights, device);
+                auto weight_bindings = makeModelWeightBindings(frozen_weights, device, architecture);
                 auto legacy_weights = toLegacyModelWeights(weight_bindings);
 
                 if (!legacy_weights.embedding_table ||

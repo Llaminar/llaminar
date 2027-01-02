@@ -4,6 +4,7 @@
  */
 #include "NemoChonkGraphConfigBuilder.h"
 #include "NemoChonkConfig.h"
+#include "NemoChonkGraphExtension.h"
 #include "../GraphTypes.h"
 #include "../common/RankPlanGraphConfigProjector.h"
 #include "../../interfaces/IModelContext.h"
@@ -82,7 +83,9 @@ namespace llaminar2
         config.mtp_request_terminal_hidden_publication = MTPRequestTerminalHiddenPublicationPolicy::GraphCapturedDeviceGeometry;
         config.mtp_shifted_prefill_hidden_publication = MTPShiftedPrefillHiddenPublicationPolicy::GraphIntegratedKVTransaction;
 
-        config.nemochonk = std::move(exact);
+        nemochonk::updateGraphExtension(config, [&](nemochonk::NemoChonkGraphExtension &ext) {
+            ext.config = std::move(exact);
+        });
     }
 
     ModelWeights NemoChonkGraphConfigBuilder::buildWeights(WeightAccessor get_weight)
@@ -91,7 +94,7 @@ namespace llaminar2
         weights.embedding_table = get_weight("token_embd.weight").get();
         weights.final_norm = get_weight("output_norm.weight").get();
         weights.lm_head = get_weight("output.weight").get();
-        weights.nemochonk_hc_head_read = get_weight("hc_head_read.weight").get();
+        nemochonk::setHcHeadRead(weights, get_weight("hc_head_read.weight").get());
 
         weights.get_layer_weights = [get_weight](int layer_idx) -> LayerWeights {
             auto gw = [&get_weight](const std::string &name) -> TensorBase * {
@@ -99,7 +102,7 @@ namespace llaminar2
             };
             LayerWeights lw;
             const std::string p = "blk." + std::to_string(layer_idx) + ".";
-            auto &nc = lw.nemochonk;
+            NemoChonkLayerWeights nc;
 
             nc.attn_norm = gw(p + "attn_norm.weight");
             nc.hc_attn.read = gw(p + "hc_attn_read.weight");
@@ -172,6 +175,7 @@ namespace llaminar2
             lw.wo = nc.mqa.wo;
             lw.up_proj = nc.ffn.dense_up;
             lw.down_proj = nc.ffn.dense_down;
+            nemochonk::setLayerWeights(lw, std::move(nc));
             return lw;
         };
 

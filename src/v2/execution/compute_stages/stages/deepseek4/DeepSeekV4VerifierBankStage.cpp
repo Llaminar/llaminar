@@ -5,6 +5,7 @@
 #include "DeepSeekV4VerifierBankStage.h"
 
 #include "memory/BufferArena.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierScratchGeometry.h"
 #include "tensors/Tensors.h"
@@ -50,18 +51,18 @@ template<TensorType Type>
 void DeepSeekV4VerifierBankStage::add(const BufferArena &arena, ArenaBinding<Type> view, std::size_t bytes, Access access)
 {
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
-    if (!(view.buffer < BufferId::_COUNT && view.tensor &&
+    if (!(isValidBufferId(view.buffer) && view.tensor &&
           (view.tensor->home_device() == device() ||
             (device().is_cuda() && (access == Access::Read || std::holds_alternative<DecodeRows>(operation_)) && view.tensor->current_device() == device() &&
-             (view.buffer == BufferId::DSV4_RAW_RING || view.buffer == BufferId::DSV4_COMP_POOL ||
-              view.buffer == BufferId::DSV4_IDX_POOL || view.buffer == BufferId::DSV4_COMP_RING_KV ||
-              view.buffer == BufferId::DSV4_COMP_RING_SCORE || view.buffer == BufferId::DSV4_IDX_RING_KV ||
-              view.buffer == BufferId::DSV4_IDX_RING_SCORE))) &&
+             (view.buffer == deepseek4::DSV4_RAW_RING || view.buffer == deepseek4::DSV4_COMP_POOL ||
+              view.buffer == deepseek4::DSV4_IDX_POOL || view.buffer == deepseek4::DSV4_COMP_RING_KV ||
+              view.buffer == deepseek4::DSV4_COMP_RING_SCORE || view.buffer == deepseek4::DSV4_IDX_RING_KV ||
+              view.buffer == deepseek4::DSV4_IDX_RING_SCORE))) &&
           arena.getTensor(view.buffer) == view.tensor && view.tensor->native_type() == Type &&
           bytes && bytes % sizeof(std::uint32_t) == 0 && view.byteOffset % alignof(std::uint32_t) == 0 &&
           view.byteOffset <= view.tensor->size_bytes() && bytes <= view.tensor->size_bytes() - view.byteOffset))
         throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank interval has foreign geometry: ") +
-            bufferIdName(view.buffer) + " offset=" + std::to_string(view.byteOffset) + " bytes=" + std::to_string(bytes));
+            deepseek4::bufferIdName(view.buffer) + " offset=" + std::to_string(view.byteOffset) + " bytes=" + std::to_string(bytes));
     // Native activation addresses are authenticated by the cold storage seal,
     // not by graph declaration: the ordinary arena may still be unmaterialized.
     for (const auto &other : ports_)
@@ -87,7 +88,7 @@ void DeepSeekV4VerifierBankStage::add(ImmutableWeightBinding weight, std::size_t
 
 void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const PackRaw &op)
 {
-    require(op.format.valid() && op.format.headDim <= kMaxHeadDim && op.pending.buffer == BufferId::DSPARK_VERIFY_PENDING_RAW,
+    require(op.format.valid() && op.format.headDim <= kMaxHeadDim && op.pending.buffer == deepseek4::DSPARK_VERIFY_PENDING_RAW,
             "invalid raw record format or non-tentative destination");
     const auto rows = static_cast<std::size_t>(frame_.rows);
     add(arena, op.current, rows * op.format.headDim * sizeof(float), Access::Read);
@@ -107,12 +108,11 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Compre
     const auto width = static_cast<std::size_t>(g.projectionWidth());
     const auto projection = frame_.rows * width * sizeof(float);
     const auto state = g.stateRows() * width * sizeof(float);
-    using B = BufferId;
     const bool indexer = g.stream == CompressedStream::Indexer;
-    require(op.pendingKV.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_KV : B::DSPARK_VERIFY_PENDING_ATTN_KV) &&
-            op.pendingGate.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_SCORE : B::DSPARK_VERIFY_PENDING_ATTN_SCORE) &&
-            op.committedKV.buffer == (indexer ? B::DSV4_IDX_RING_KV : B::DSV4_COMP_RING_KV) &&
-            op.committedScore.buffer == (indexer ? B::DSV4_IDX_RING_SCORE : B::DSV4_COMP_RING_SCORE),
+    require(op.pendingKV.buffer == (indexer ? deepseek4::DSPARK_VERIFY_PENDING_IDX_KV : deepseek4::DSPARK_VERIFY_PENDING_ATTN_KV) &&
+            op.pendingGate.buffer == (indexer ? deepseek4::DSPARK_VERIFY_PENDING_IDX_SCORE : deepseek4::DSPARK_VERIFY_PENDING_ATTN_SCORE) &&
+            op.committedKV.buffer == (indexer ? deepseek4::DSV4_IDX_RING_KV : deepseek4::DSV4_COMP_RING_KV) &&
+            op.committedScore.buffer == (indexer ? deepseek4::DSV4_IDX_RING_SCORE : deepseek4::DSV4_COMP_RING_SCORE),
             "compressor cannot change the original carry bank");
     add(arena, op.pendingKV, projection, Access::Read);
     add(arena, op.pendingGate, projection, Access::InOut);
@@ -120,7 +120,7 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Compre
     add(arena, op.committedScore, state, Access::Read);
     const int completed = std::min(frame_.contextLimit / g.ratio, 1 + (frame_.rows - 1) / g.ratio);
     require(op.pendingPool.has_value() == (completed != 0) && (!op.pendingPool ||
-            op.pendingPool->buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_POOL : B::DSPARK_VERIFY_PENDING_ATTN_POOL)),
+            op.pendingPool->buffer == (indexer ? deepseek4::DSPARK_VERIFY_PENDING_IDX_POOL : deepseek4::DSPARK_VERIFY_PENDING_ATTN_POOL)),
             "compressor destination must be the admitted tentative pool");
     if (op.pendingPool) add(arena, *op.pendingPool, static_cast<std::size_t>(completed) * g.entryBytes(), Access::Write);
     add(op.ape, g.ratio * width);
@@ -134,10 +134,9 @@ void DeepSeekV4VerifierBankStage::declarePool(const BufferArena &arena, const st
     require(pool.has_value() == (committed > 0), "compressed read views must follow original completion geometry");
     if (!pool) return;
     const int pending = std::min(committed, 1 + (frame_.rows - 1) / ratio);
-    using B = BufferId;
     const bool indexer = stream == CompressedStream::Indexer;
-    require(pool->committed.buffer == (indexer ? B::DSV4_IDX_POOL : B::DSV4_COMP_POOL) &&
-            pool->pending.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_POOL : B::DSPARK_VERIFY_PENDING_ATTN_POOL) &&
+    require(pool->committed.buffer == (indexer ? deepseek4::DSV4_IDX_POOL : deepseek4::DSV4_COMP_POOL) &&
+            pool->pending.buffer == (indexer ? deepseek4::DSPARK_VERIFY_PENDING_IDX_POOL : deepseek4::DSPARK_VERIFY_PENDING_ATTN_POOL) &&
             pool->committed.tensor != pool->pending.tensor, "pool roots do not have disjoint original ownership");
     add(arena, pool->committed, static_cast<std::size_t>(committed) * entryBytes, Access::Read);
     add(arena, pool->pending, static_cast<std::size_t>(pending) * entryBytes, Access::Read);
@@ -152,7 +151,7 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Select
     add(arena, op.query, rows * op.heads * op.format.headDim * sizeof(float), Access::Read);
     add(arena, op.weights, rows * op.heads * sizeof(float), Access::Read);
     declarePool(arena, op.pool, CompressedStream::Indexer, 4, op.format.entryBytes());
-    require(op.selected.buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED && op.scores.buffer == BufferId::DSPARK_VERIFY_IDX_SCORES,
+    require(op.selected.buffer == deepseek4::DSPARK_VERIFY_IDX_SELECTED && op.scores.buffer == deepseek4::DSPARK_VERIFY_IDX_SCORES,
             "selector cannot publish into another stage's workspace");
     add(arena, op.selected, rows * op.topK * sizeof(std::int32_t), Access::Write);
     const auto slots = quoteDeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit);
@@ -171,25 +170,25 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Attend
     const auto entry = static_cast<std::size_t>(op.format.entryBytes());
     add(arena, op.query, queryBytes, Access::Read);
     add(arena, op.currentKeys, rows * op.format.headDim * sizeof(float), Access::Read);
-    require(op.committedRaw.buffer == BufferId::DSV4_RAW_RING, "sparse reader needs the original committed raw ring");
+    require(op.committedRaw.buffer == deepseek4::DSV4_RAW_RING, "sparse reader needs the original committed raw ring");
     add(arena, op.committedRaw, frame_.window * entry, Access::Read);
     require(op.pendingRaw.has_value() == (rows > 1 || device().is_cuda()), "only grouped readers borrow earlier raw rows");
     if (op.pendingRaw)
     {
-        require(op.pendingRaw->buffer == BufferId::DSPARK_VERIFY_PENDING_RAW && op.committedRaw.tensor != op.pendingRaw->tensor,
+        require(op.pendingRaw->buffer == deepseek4::DSPARK_VERIFY_PENDING_RAW && op.committedRaw.tensor != op.pendingRaw->tensor,
                 "tentative raw records do not have disjoint original ownership");
         add(arena, *op.pendingRaw, (device().is_cuda() ? rows : rows - 1) * entry, Access::Read);
     }
     declarePool(arena, op.pool, CompressedStream::Attention, op.ratio, op.format.entryBytes());
     if (op.selected)
     {
-        require(op.selected->buffer == BufferId::DSPARK_VERIFY_IDX_SELECTED, "sparse reader needs the original tentative shortlist");
+        require(op.selected->buffer == deepseek4::DSPARK_VERIFY_IDX_SELECTED, "sparse reader needs the original tentative shortlist");
         add(arena, *op.selected, rows * op.topK * sizeof(std::int32_t), Access::Read);
     }
     require(op.partial.has_value() == device().is_cuda(), "split summaries belong only to CUDA");
     if (op.partial)
     {
-        require(op.partial->buffer == BufferId::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
+        require(op.partial->buffer == deepseek4::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
         add(arena, *op.partial, quoteCUDADeepSeekV4VerifierSparsePartialFloats(frame_.rows, op.heads, op.format.headDim) * sizeof(float), Access::Write);
     }
     add(arena, op.output, queryBytes, Access::Write);
@@ -198,7 +197,6 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Attend
 
 void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const DecodeRows &op)
 {
-    using B = BufferId;
     require(device().is_cuda() && op.heads > 0 && frame_.rows <= std::numeric_limits<int>::max() / op.heads && op.format.valid() &&
         op.format.headDim <= kMaxHeadDim && op.format.ropeDim == op.rope.ropeDim && std::isfinite(op.scale) && op.scale > 0 &&
         (op.ratio == 0 || op.ratio == 4 || op.ratio == 128) && op.attention.has_value() == (op.ratio != 0) &&
@@ -208,18 +206,18 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Decode
     const auto values = rows * op.heads * op.format.headDim * sizeof(float);
     add(arena, op.query, values, Access::Read);
     add(arena, op.currentKeys, rows * op.format.headDim * sizeof(float), Access::Read);
-    require(!op.ring || op.ring->buffer == B::DSV4_RAW_RING, "decode rows write the committed raw ring");
+    require(!op.ring || op.ring->buffer == deepseek4::DSV4_RAW_RING, "decode rows write the committed raw ring");
     if (op.ring) add(arena, *op.ring, static_cast<std::size_t>(frame_.window) * op.format.entryBytes(), Access::InOut);
     const auto carry = [&](const DecodeRows::Carry &c, bool indexer) {
         const auto &g = c.geometry;
         require(g.ratio == op.ratio && g.headDim > 0 && g.headDim <= kMaxHeadDim && g.poolRows >= frame_.contextLimit / g.ratio &&
             std::isfinite(c.epsilon) && c.epsilon > 0.0f && g.stream == (indexer ? CompressedStream::Indexer : CompressedStream::Attention) &&
-            c.projectedKV.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_KV : B::DSPARK_VERIFY_PENDING_ATTN_KV) &&
-            c.projectedScore.buffer == (indexer ? B::DSPARK_VERIFY_PENDING_IDX_SCORE : B::DSPARK_VERIFY_PENDING_ATTN_SCORE) &&
+            c.projectedKV.buffer == (indexer ? deepseek4::DSPARK_VERIFY_PENDING_IDX_KV : deepseek4::DSPARK_VERIFY_PENDING_ATTN_KV) &&
+            c.projectedScore.buffer == (indexer ? deepseek4::DSPARK_VERIFY_PENDING_IDX_SCORE : deepseek4::DSPARK_VERIFY_PENDING_ATTN_SCORE) &&
             c.committedKV.has_value() == op.ring.has_value() && c.committedScore.has_value() == op.ring.has_value() && c.committedPool.has_value() == op.ring.has_value() &&
-            (!op.ring || (c.committedKV->buffer == (indexer ? B::DSV4_IDX_RING_KV : B::DSV4_COMP_RING_KV) &&
-            c.committedScore->buffer == (indexer ? B::DSV4_IDX_RING_SCORE : B::DSV4_COMP_RING_SCORE) &&
-            c.committedPool->buffer == (indexer ? B::DSV4_IDX_POOL : B::DSV4_COMP_POOL))), "decode rows name a foreign compressor bank");
+            (!op.ring || (c.committedKV->buffer == (indexer ? deepseek4::DSV4_IDX_RING_KV : deepseek4::DSV4_COMP_RING_KV) &&
+            c.committedScore->buffer == (indexer ? deepseek4::DSV4_IDX_RING_SCORE : deepseek4::DSV4_COMP_RING_SCORE) &&
+            c.committedPool->buffer == (indexer ? deepseek4::DSV4_IDX_POOL : deepseek4::DSV4_COMP_POOL))), "decode rows name a foreign compressor bank");
         const auto width = static_cast<std::size_t>(g.projectionWidth());
         add(arena, c.projectedKV, rows * width * sizeof(float), Access::Read);
         add(arena, c.projectedScore, rows * width * sizeof(float), Access::InOut);
@@ -237,7 +235,7 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Decode
     if (const auto &i = op.index)
     {
         require(i->heads > 0 && i->topK > 0 && i->format.valid() && i->format.headDim <= kMaxHeadDim && std::isfinite(i->weightScale) &&
-            i->weightScale > 0 && i->selected.buffer == B::DSPARK_VERIFY_IDX_SELECTED && i->scores.buffer == B::DSPARK_VERIFY_IDX_SCORES &&
+            i->weightScale > 0 && i->selected.buffer == deepseek4::DSPARK_VERIFY_IDX_SELECTED && i->scores.buffer == deepseek4::DSPARK_VERIFY_IDX_SCORES &&
             op.indexer->geometry.entryBytes() == i->format.entryBytes(), "decode rows name a foreign shortlist");
         add(arena, i->query, rows * i->heads * i->format.headDim * sizeof(float), Access::Read);
         add(arena, i->weights, rows * i->heads * sizeof(float), Access::Read);
@@ -245,7 +243,7 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Decode
         if (const auto slots = quoteDeepSeekV4VerifierIndexerScoreFloats(frame_.rows, frame_.contextLimit))
             add(arena, i->scores, slots * sizeof(float), Access::Write);
     }
-    require(op.partial.buffer == B::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
+    require(op.partial.buffer == deepseek4::DSPARK_VERIFY_ATTN_PARTIALS, "foreign split scratch");
     add(arena, op.partial, rows * deepSeekV4SparseAttentionPartialElements(op.heads, op.format.headDim) * sizeof(float), Access::Write);
     add(arena, op.output, values, Access::Write);
     add(op.sinks, op.heads);
@@ -281,7 +279,7 @@ void DeepSeekV4VerifierBankStage::sealStorage()
         const auto *base = device().is_cpu() ? p.root->raw_data() : p.root->gpu_data_ptr();
         const auto start = reinterpret_cast<std::uintptr_t>(base) + p.offset;
         if (!base || (frontier < start ? start - frontier < sizeof(std::int32_t) : frontier - start < p.bytes))
-            throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank has missing or aliased storage: ") + bufferIdName(p.id));
+            throw std::invalid_argument(std::string("DeepSeek-V4 verifier bank has missing or aliased storage: ") + deepseek4::bufferIdName(p.id));
     }
     storage_->seal();
 }
@@ -536,10 +534,18 @@ StageBufferContract DeepSeekV4VerifierBankStage::bufferContract() const
 
 ComputeStageType DeepSeekV4VerifierBankStage::type() const
 {
-    if (std::holds_alternative<PackRaw>(operation_)) return ComputeStageType::DEEPSEEK_V4_RAW_STORE;
-    if (std::holds_alternative<Compress>(operation_)) return ComputeStageType::DEEPSEEK_V4_COMPRESSOR_POOL;
-    if (std::holds_alternative<Select>(operation_)) return ComputeStageType::DEEPSEEK_V4_INDEXER_TOPK;
-    return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION;
+    if (std::holds_alternative<PackRaw>(operation_)) return ComputeStageType::MODEL_STATE_UPDATE;
+    if (std::holds_alternative<Compress>(operation_)) return ComputeStageType::MODEL_STATE_UPDATE;
+    if (std::holds_alternative<Select>(operation_)) return ComputeStageType::MODEL_ATTENTION;
+    return ComputeStageType::MODEL_ATTENTION;
+}
+
+const char *DeepSeekV4VerifierBankStage::stageTypeName() const
+{
+    if (std::holds_alternative<PackRaw>(operation_)) return "DEEPSEEK_V4_RAW_STORE";
+    if (std::holds_alternative<Compress>(operation_)) return "DEEPSEEK_V4_COMPRESSOR_POOL";
+    if (std::holds_alternative<Select>(operation_)) return "DEEPSEEK_V4_INDEXER_TOPK";
+    return "DEEPSEEK_V4_SPARSE_ATTENTION";
 }
 
 std::string DeepSeekV4VerifierBankStage::name() const

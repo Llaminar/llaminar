@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstring>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 namespace
@@ -144,12 +145,12 @@ struct Fixture
     /** @brief Semantic role mapping without imperative device-specific graph logic. */
     Qwen4ExpPLEBuffers buffers()
     {
-        return {Int(tokens,BufferId::REQUEST_TOKEN_IDS),Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY),
-            Int(ids,BufferId::QFN_NGRAM_ROW_IDS),
-            Float(embedding,BufferId::QFN_PLE_EMBEDDING),Float(key,BufferId::QFN_PLE_KEY),
-            Float(value,BufferId::QFN_PLE_VALUE),Float(query,BufferId::QFN_PLE_QUERY),
-            Float(gated,BufferId::QFN_PLE_GATED),Float(normalized,BufferId::QFN_PLE_NORMALIZED),
-            Float(history,BufferId::QFN_PLE_CONV_HISTORY),Float(trunk,BufferId::HIDDEN_STATE)};
+        return {Int(tokens,BufferId::REQUEST_TOKEN_IDS),Int(prior,qwen4exp::QFN_PLE_TOKEN_HISTORY),
+            Int(ids,qwen4exp::QFN_NGRAM_ROW_IDS),
+            Float(embedding,qwen4exp::QFN_PLE_EMBEDDING),Float(key,qwen4exp::QFN_PLE_KEY),
+            Float(value,qwen4exp::QFN_PLE_VALUE),Float(query,qwen4exp::QFN_PLE_QUERY),
+            Float(gated,qwen4exp::QFN_PLE_GATED),Float(normalized,qwen4exp::QFN_PLE_NORMALIZED),
+            Float(history,qwen4exp::QFN_PLE_CONV_HISTORY),Float(trunk,BufferId::HIDDEN_STATE)};
     }
 };
 /** @brief Independent double-precision actual-gain normalization for four branches. */
@@ -173,7 +174,7 @@ TEST(Qwen4ExpPLEBuilder, RAMAndMmapPreparedGraphsMatchIndependentEquations)
     {
         Fixture f;auto table=source.open(storage);ComputeGraph graph;
         auto terminal=Qwen4ExpPLEBuilder::append(graph,f.context(),f.weights(),f.buffers(),
-            ImmutableLookupStage::CPUStorage{table,Qwen4ExpIntBinding(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)},{});
+            ImmutableLookupStage::CPUStorage{table,Qwen4ExpIntBinding(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)},{});
         EXPECT_EQ(terminal,"L1_ple_convolution");EXPECT_EQ(graph.size(),9u);
         for(auto *stage:graph.getExecutionStages())ASSERT_TRUE(stage->execute(&cpu));
         std::vector<std::vector<double>> normRows;
@@ -257,8 +258,8 @@ TEST(Qwen4ExpPLEBuilder, RequestsOfAServingStepKeepTheirOwnHistories)
             for(std::size_t i=0;i<past;++i)
                 history.mutable_data()[at*past+i]=static_cast<float>(static_cast<int>((i*5+member*13)%31)-15)/17;
             std::copy_n(f.original.begin()+from*channels,each*channels,f.trunk.mutable_data()+at*each*channels);
-            requests.push_back({Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY,2*at*sizeof(std::int32_t)),
-                Float(history,BufferId::QFN_PLE_CONV_HISTORY,at*past*sizeof(float))});
+            requests.push_back({Int(prior,qwen4exp::QFN_PLE_TOKEN_HISTORY,2*at*sizeof(std::int32_t)),
+                Float(history,qwen4exp::QFN_PLE_CONV_HISTORY,at*past*sizeof(float))});
         }
         auto context=f.context();context.rows={static_cast<int>(rows.size()),std::nullopt};
         auto buffers=f.buffers();
@@ -266,7 +267,7 @@ TEST(Qwen4ExpPLEBuilder, RequestsOfAServingStepKeepTheirOwnHistories)
         buffers.priorTokens=requests.front().tokens;buffers.priorConvolution=requests.front().convolution;
         if(members.size()>1)buffers.requests=requests;
         const auto terminal=Qwen4ExpPLEBuilder::append(graph,context,f.weights(),buffers,
-            ImmutableLookupStage::CPUStorage{table,Qwen4ExpIntBinding(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)},{});
+            ImmutableLookupStage::CPUStorage{table,Qwen4ExpIntBinding(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)},{});
         EXPECT_EQ(graph.getExecutionOrder().back(),terminal);
         for(auto *stage:graph.getExecutionStages())EXPECT_TRUE(stage->execute(&cpu));
         return std::vector<float>(f.trunk.data(),f.trunk.data()+rows.size()*channels);
@@ -282,7 +283,7 @@ TEST(Qwen4ExpPLEBuilder, RequestsOfAServingStepKeepTheirOwnHistories)
 TEST(Qwen4ExpPLEBuilder, RejectsAliasesAndMissingDependenciesBeforeGraphMutation)
 {
     llaminar::v2::ThreadCountGuard threads(1);Source source;Fixture f;
-    auto storage=ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Qwen4ExpIntBinding(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)};
+    auto storage=ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Qwen4ExpIntBinding(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)};
     ComputeGraph graph;auto buffers=f.buffers();buffers.normalized=buffers.trunk;
     EXPECT_THROW(Qwen4ExpPLEBuilder::append(graph,f.context(),f.weights(),buffers,storage,{}),std::invalid_argument);
     EXPECT_EQ(graph.size(),0u);
@@ -302,7 +303,7 @@ TEST(Qwen4ExpPLEBuilder, GroupedPreparedProjectionsUseOriginalQueryAndPreserveIn
         context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
         context.projectionRows=DeviceRowRange::deviceCounted(capacity,static_cast<const std::int32_t *>(f.live.raw_data()));
         Qwen4ExpPLEBuilder::append(graph,context,f.weights(),f.buffers(),
-            ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Int(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)},{});
+            ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Int(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)},{});
         std::array<GEMMStage *,2> projections{};
         for(std::size_t i=0;i<projections.size();++i)
         {
@@ -362,7 +363,7 @@ TEST(Qwen4ExpPLEBuilder, RejectsForeignSlicedRepeatedAndOmittedVerifierRowsBefor
         DeviceRowRange::deviceCounted(Fixture::rows+1,count).slice(1,Fixture::rows),
         DeviceRowRange::deviceCounted(Fixture::rows/2,count).repeatEachRow(2),
         DeviceRowRange::fullyActive(Fixture::rows)};
-    const auto storage=ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Int(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)};
+    const auto storage=ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Int(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)};
     for(const auto rows:invalid)
     {
         ComputeGraph graph;context.projectionRows=rows;
@@ -399,7 +400,7 @@ TEST(Qwen4ExpPLEBuilder, BothProjectionCaptureIdentitiesRetainCountOwnerWithoutL
         context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
         context.projectionRows=DeviceRowRange::deviceCounted(Fixture::rows,count);ComputeGraph graph;
         Qwen4ExpPLEBuilder::append(graph,context,f.weights(),f.buffers(),
-            ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Int(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)},{});
+            ImmutableLookupStage::CPUStorage{source.open(ImmutableRowStorage::RAM),Int(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)},{});
         auto *key=dynamic_cast<GEMMStage *>(graph.getNode("L1_ple_key")->stage.get());
         auto *value=dynamic_cast<GEMMStage *>(graph.getNode("L1_ple_value")->stage.get());
         if(!key||!value)throw std::logic_error("Missing actual prepared PLE projection");
@@ -415,7 +416,7 @@ TEST(Qwen4ExpPLEBuilder, OrdinaryProjectionsKeepTheirOriginalPolicy)
 {
     llaminar::v2::ThreadCountGuard threads(1);Source source;Fixture f;ComputeGraph graph;
     auto context=f.context();const auto storage=ImmutableLookupStage::CPUStorage{
-        source.open(ImmutableRowStorage::RAM),Int(f.native,BufferId::QFN_NGRAM_NATIVE_ROWS)};
+        source.open(ImmutableRowStorage::RAM),Int(f.native,qwen4exp::QFN_NGRAM_NATIVE_ROWS)};
     Qwen4ExpPLEBuilder::append(graph,context,f.weights(),f.buffers(),storage,{});
     for(const char *name:{"L1_ple_key","L1_ple_value"})
     {

@@ -26,6 +26,7 @@
 #pragma once
 
 #include "../../execution/serving/ModelServingState.h"
+#include "DeepSeekV4BufferId.h"
 #include "../../memory/BufferId.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "../../execution/local_execution/graph/GraphSchema.h"
@@ -50,7 +51,7 @@ struct GraphResolverConfig;
  */
 struct DeepSeekV4TerminalTrunkBorrow
 {
-    static constexpr BufferId owner = BufferId::DSV4_Q;
+    static constexpr BufferId owner = deepseek4::DSV4_Q;
     [[nodiscard]] static constexpr size_t words(size_t hc, size_t hidden) noexcept { return hc * hidden; }
     [[nodiscard]] static constexpr bool fits(size_t trunk_words, size_t q_rows, size_t q_columns) noexcept
     {

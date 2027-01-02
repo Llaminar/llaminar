@@ -11,6 +11,7 @@
 #include "Qwen4ExpMetadataFixture.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/LMHeadStage.h"
 #include "execution/compute_stages/stages/RMSNormStage.h"
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 #include <deque>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 namespace
@@ -55,10 +57,11 @@ struct TerminalFixture
     {
         for (auto *weights : {&primary, &replica})
         {
-            auto &hc=weights->hyper_connection_head;
+            HyperConnectionWeights<const WeightBinding *> hc;
             hc.norm=make("output_hc_norm.weight",4,hidden,false);
             hc.down=make("output_hc_down.weight",rank,channels,true);
             hc.up=make("output_hc_up.weight",channels,rank,true);
+            qwen4exp::setHeadWeightBindings(*weights,hc);
             weights->lm_head=make("output.weight",vocabulary,hidden,false,true);
             weights->get_layer_weights=[](int) { return LayerWeightBindings{}; };
         }
@@ -69,9 +72,11 @@ struct TerminalFixture
         pendingPreparation.clear();
         // Replicas preserve original logical source identity but have distinct
         // frozen instances, backing tensors and actual prepared store entries.
-        for (const auto pair : {std::pair{primary.hyper_connection_head.norm, replica.hyper_connection_head.norm},
-                               std::pair{primary.hyper_connection_head.down, replica.hyper_connection_head.down},
-                               std::pair{primary.hyper_connection_head.up, replica.hyper_connection_head.up},
+        const auto &primary_hc=qwen4exp::headWeightBindings(primary);
+        const auto &replica_hc=qwen4exp::headWeightBindings(replica);
+        for (const auto pair : {std::pair{primary_hc.norm, replica_hc.norm},
+                               std::pair{primary_hc.down, replica_hc.down},
+                               std::pair{primary_hc.up, replica_hc.up},
                                std::pair{primary.lm_head, replica.lm_head}})
         {
             EXPECT_NE(pair.first->tensor,pair.second->tensor);
@@ -109,7 +114,9 @@ struct TerminalFixture
         config.dense_tp_decode_replicated=fullDense;
         config.lm_head_column_parallel=!fullDense;
         config.mtp.terminal_head_policy=MTPTerminalHeadPolicy::MirroredFullVocabulary;
-        config.qfn_hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
+        qwen4exp::updateGraphExtension(config,[](auto &ext) {
+            ext.hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
+        });
         return config;
     }
     /** @brief Inject retained original sources and explicit activation roles into the production builder. */
@@ -121,9 +128,9 @@ struct TerminalFixture
         ModelBuffers buffers;
         buffers.current_hidden=&trunk; buffers.logits=&logits;
         buffers.layer_buffers.normalized=&normalized;
-        buffers.layer_buffers.extensions[BufferId::QFN_HC_NORMALIZED]=&branchNormalized;
-        buffers.layer_buffers.extensions[BufferId::QFN_HC_DOWN]=&downRows;
-        buffers.layer_buffers.extensions[BufferId::QFN_HC_READ_LOGITS]=&readLogits;
+        buffers.layer_buffers.extensions[qwen4exp::QFN_HC_NORMALIZED]=&branchNormalized;
+        buffers.layer_buffers.extensions[qwen4exp::QFN_HC_DOWN]=&downRows;
+        buffers.layer_buffers.extensions[qwen4exp::QFN_HC_READ_LOGITS]=&readLogits;
         graph.setBuffers(buffers);
     }
     /** @return Actual common graph entrypoint, including policy resolution and prepared stage construction. */
@@ -153,9 +160,10 @@ void expectTerminalOwner(const ComputeGraph &graph,const ModelWeightBindings &se
     ASSERT_NE(norm,nullptr);
     const auto *operation=std::get_if<Qwen4ExpPrimitiveStage::BranchRMSNorm>(&norm->getParams().operation);
     ASSERT_NE(operation,nullptr);
-    EXPECT_EQ(operation->gain.tensor,selected.hyper_connection_head.norm->tensor);
-    for(const auto pair : {std::pair{"hc_head_read_down",selected.hyper_connection_head.down},
-                          std::pair{"hc_head_read_up",selected.hyper_connection_head.up}})
+    const auto &selected_hc=qwen4exp::headWeightBindings(selected);
+    EXPECT_EQ(operation->gain.tensor,selected_hc.norm->tensor);
+    for(const auto pair : {std::pair{"hc_head_read_down",selected_hc.down},
+                          std::pair{"hc_head_read_up",selected_hc.up}})
     {
         const auto *node=graph.getNode(pair.first);
         ASSERT_NE(node,nullptr);
@@ -206,9 +214,11 @@ TEST(Qwen4ExpTerminalSelection, MissingReplicaOperandOrTensorRejectsActualHeadGr
     for(bool nullTensor : {false,true})
     {
         auto selected=f.replica;
-        auto malformed=*(selected.hyper_connection_head.*member);
+        auto selected_hc=qwen4exp::headWeightBindings(selected);
+        auto malformed=*(selected_hc.*member);
         malformed.tensor=nullptr;
-        selected.hyper_connection_head.*member=nullTensor ? &malformed : nullptr;
+        selected_hc.*member=nullTensor ? &malformed : nullptr;
+        qwen4exp::setHeadWeightBindings(selected,selected_hc);
         selected.final_norm=ordinaryNorm;
         Qwen4ExpGraph graph(f.config(fullDense),nullptr);
         f.bind(graph,selected);
@@ -234,7 +244,7 @@ TEST(Qwen4ExpTerminalSelection, SchemaContextRetainsModelTerminalContract)
 TEST(Qwen4ExpTerminalSelection, OrdinaryReplicatedNormRemainsRequired)
 {
     TerminalFixture f;
-    auto config=f.config(); config.flash_next.reset();
+    auto config=f.config(); config.model_extension.reset();
     Qwen35MoEGraph graph(config,nullptr);
     f.bind(graph,f.replica);
     EXPECT_THROW((void)f.build(graph),std::runtime_error);
@@ -260,7 +270,9 @@ TEST(Qwen4ExpTerminalSelection, MissingPrimaryMixerRejectsActualHeadGraph)
                             &HyperConnectionWeights<const WeightBinding *>::up})
     {
         auto primary=f.primary;
-        primary.hyper_connection_head.*member=nullptr;
+        auto primary_hc=qwen4exp::headWeightBindings(primary);
+        primary_hc.*member=nullptr;
+        qwen4exp::setHeadWeightBindings(primary,primary_hc);
         Qwen4ExpGraph graph(config,nullptr);
         f.bind(graph,f.replica);
         graph.setWeightBindings(primary);

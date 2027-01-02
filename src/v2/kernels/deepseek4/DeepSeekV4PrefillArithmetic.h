@@ -54,7 +54,7 @@ namespace llaminar2::deepseek4
     // NOTE: no builder-config field identifies a draft-only config (the draft
     // forward role is the per-launch `!draftMixer` gate of the ingress launch;
     // the DSpark builder fields `cuda_prefill_tape_` and
-    // `config_.deepseek_v4_verifier` both name the verifier family), so there
+    // `deepseek4::graphExtensionOrDefault(config_).verifier` both name the verifier family), so there
     // is NO Draft enumerator: draft lanes are covered by the config-level
     // family contract and are never claimed counted. Draft rows are never
     // archived; a draft family must be added if they ever are.

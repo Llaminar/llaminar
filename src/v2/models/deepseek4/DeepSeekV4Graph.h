@@ -17,6 +17,7 @@
 
 #include "../common/MoERoutedFFNService.h"
 #include "../common/ParticipantGraphCore.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4BufferLayout.h"
 #include "../../execution/compute_stages/StageValueBindings.h"
 #include "../../execution/local_execution/graph/IGraphBuilder.h"
@@ -39,8 +40,9 @@ namespace llaminar2
 {
 class FrozenModelWeightSet;
 class DeviceGraphOrchestrator;
+class DeepSeekV4Config;
 struct PagedBodyBinding;
-namespace deepseek4 { struct PreAttentionSeats; struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DSparkCPUExactTargetFamily; class VerifierUndoRegistry; }
+namespace deepseek4 { struct PreAttentionSeats; struct DSparkPrefillHCTapeBinding; struct DeepSeekV4VerifierAttentionLayerEdges; class DeepSeekV4DrafterManifest; class DeepSeekV4PreparedDrafter; class DeepSeekV4VerifierWorkspace; class DSparkCPUExactTargetFamily; class VerifierUndoRegistry; }
 struct DeepSeekV4AttentionShard;
 
 /** @brief DeepSeek-V4 (deepseek4 GGUF) standalone graph builder. */
@@ -75,6 +77,8 @@ public:
     // =========================================================================
 
     std::string architectureName() const override { return "deepseek4"; }
+    uint32_t modelPrivateBufferCount() const noexcept override { return deepseek4::kModelBufferCount; }
+    std::span<const char *const> modelPrivateBufferNames() const noexcept override { return deepseek4::kModelBufferNames; }
     GraphSchema getSchema() const override;
     bool validateCoreActivationRoots(const std::function<bool(BufferId)> &has_root) const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;
@@ -124,7 +128,7 @@ public:
      * A piece of one prompt is an ordinary prefill chunk that uses the state of its seat.
      * For one token of each request, a second builder of makeCUDAExactVerifier() takes over. The rows are those of the grouped verifier, but each
      * belongs to another request: they use the state of their seats, and none is ever rejected.
-     * @throws std::invalid_argument for another body, or without the memory for it (deepseek_v4_serving_rows).
+     * @throws std::invalid_argument for another body, or without the memory for it (DeepSeekV4GraphExtension::serving_rows).
      */
     ComputeGraph buildCUDAServingBody(const ForwardInput &input, ForwardOutput &output);
     ComputeGraph buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output) override;

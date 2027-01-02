@@ -8,6 +8,7 @@
  */
 #include "Qwen4ExpMetadataFixture.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "execution/qwen4exp/Qwen4ExpPLEGatherSnapshot.h"
 #include "snapshots/SnapshotCapture.h"
 #include "execution/local_execution/graph/GraphResolver.h"

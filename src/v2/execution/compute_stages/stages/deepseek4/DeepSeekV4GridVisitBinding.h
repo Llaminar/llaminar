@@ -10,6 +10,7 @@
 #include "execution/mtp/DeviceGenerationControlBinding.h"
 #include "kernels/deepseek4/DeepSeekV4GridVisits.h"
 #include "models/GraphTypes.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "utils/DebugEnv.h"
 #include <optional>
 
@@ -18,7 +19,8 @@ namespace llaminar2::deepseek4
     /** @brief One immutable owner decision for reset, capture and terminal interpretation. */
     inline bool observesDenseGrids(const GraphConfig &cfg)
     {
-        return cfg.deepseek_v4 && !cfg.deepseek_v4_verifier && cfg.default_device.is_cuda() &&
+        const auto &ext = graphExtensionOrDefault(cfg);
+        return ext.config && !ext.verifier && cfg.default_device.is_cuda() &&
             cfg.tp_config && cfg.tp_config->worldSize() > 1 && debugEnv().runtime_debug.gpu_graph_kernel_inventory;
     }
 

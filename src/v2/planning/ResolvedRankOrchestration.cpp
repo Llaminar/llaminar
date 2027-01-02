@@ -21,7 +21,9 @@
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "planning/DeepSeekV4DenseTPAdmission.h"
 #include "planning/WeightShardGeometry.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4SpeculativePlan.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
 #include "models/ModelCapabilities.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
@@ -79,7 +81,7 @@ namespace llaminar2
         const bool maySelectTensorSharded = requested_compute == RoutedExpertComputePolicy::TensorSharded ||
             requested_compute == RoutedExpertComputePolicy::Automatic;
         const bool isQFNMI50TP4 = whole_model &&
-            model.flash_next && model.d_model == 2560 && model.expert_count == 512 &&
+            qwen4exp::memoryGeometry(model) && model.d_model == 2560 && model.expert_count == 512 &&
             model.expert_used_count == 10 && model.expert_feed_forward_length == 640 &&
             model.expert_shared_feed_forward_length == 640 &&
             plan.domains.size() == 1 && plan.routed_tiers.size() == 1 &&
@@ -142,7 +144,10 @@ namespace llaminar2
         const PlanningModelMetadata &model, const OrchestrationConfig &config, int batchSize, const MTPRuntimeConfig &mtp)
     {
         const auto &profile = model.memoryProfile();
-        const auto &original = profile.deepseek_v4.value();
+        const auto *original_ptr = deepseek4::memoryGeometry(profile);
+        if (!original_ptr)
+            throw std::invalid_argument("DeepSeek-V4 dense TP requires DeepSeek-V4 planning geometry");
+        const auto &original = *original_ptr;
         const auto bound = DenseDomain::bind(plan, original);
         if (bound.mappedService() && !hasIdenticalNativeMixedTierCuts(plan, profile))
             throw std::invalid_argument("DeepSeek-V4 mapped CPU and CUDA experts must retain identical source-aligned Down cuts");
@@ -206,7 +211,7 @@ namespace llaminar2
         if (hasIdenticalNativeMixedTierCuts(plan, model))
             return GPUExpertIntermediateTiling::BalancedNativeK32;
         const bool stationary_cuda_qfn =
-            model.flash_next.has_value() &&
+            qwen4exp::memoryGeometry(model) != nullptr &&
             hasStationaryTensorShardTopology(plan) &&
             std::all_of(plan.domains.begin(), plan.domains.end(), [](const auto& domain) {
                 return !domain.participants.empty() &&
@@ -956,7 +961,8 @@ namespace llaminar2
                 .architecture = profile.architecture});
             if (runtime.gpu_serving_group_refusal.empty()) runtime.gpu_serving_group_seats = std::exchange(runtime.batch_size, 1);
         }
-        if (profile.deepseek_v4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
+        const auto *dsv4 = deepseek4::memoryGeometry(profile);
+        if (dsv4 && rank_plan.usesLocalTP() && overlay && usesNativeSharedExpertTP(overlay))
         {
             // Other declared expert policies do not acquire a dense assignment;
             // topology admission rejects them instead of reinterpreting them.
@@ -972,7 +978,7 @@ namespace llaminar2
                 throw std::invalid_argument("DeepSeek-V4 dense TP image tower must own the first original continuation member");
             rank_plan.runtime.retained_local_tp_assignment = std::make_shared<const TensorParallelConfig>(std::move(assignment));
         }
-        else if (profile.deepseek_v4 && rank_plan.usesGlobalTP() && overlay &&
+        else if (dsv4 && rank_plan.usesGlobalTP() && overlay &&
                  rank_plan.primary_device.isCPU() &&
                  (!overlay_execution || overlay_execution->ownsContinuationGraph()) &&
                  overlay->continuation_domain_spec.effectiveDensePolicy() == DenseParallelPolicy::TensorParallel)

@@ -1,5 +1,6 @@
 /** @file DeepSeekV4DSparkCUDADraftLayer.cpp @brief See DeepSeekV4DSparkCUDADraftLayer.h. */
 #include "DeepSeekV4DSparkCUDADraftLayer.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
 #include "DeepSeekV4DrafterManifest.h"
@@ -68,9 +69,9 @@ enum class LayerPhase { Both, Pre, Post };
 using Root = std::shared_ptr<TensorBase>;
 constexpr RowExtent kOneRow{1, nullptr};
 /** Activations in the order of DraftLayer::a_. The first two are inputs, the trunk is also written. */
-constexpr std::array kRoots{B::DSPARK_TRUNK, B::DSPARK_POSITIONS, B::DSPARK_HC_MIX, B::DSPARK_HC_POST, B::DSPARK_HC_COMB, B::DSPARK_NORMALIZED,
-    B::DSPARK_QUERY_RANK, B::DSPARK_QUERY, B::DSPARK_KV, B::DSPARK_ATTN, B::DSPARK_OUT_RANK, B::DSPARK_OUT, B::DSPARK_ROUTE_IDS,
-    B::DSPARK_ROUTE_WEIGHTS, B::DSPARK_ROUTED, B::DSPARK_SHARED, B::DSPARK_COMBINED};
+constexpr std::array kRoots{deepseek4::DSPARK_TRUNK, deepseek4::DSPARK_POSITIONS, deepseek4::DSPARK_HC_MIX, deepseek4::DSPARK_HC_POST, deepseek4::DSPARK_HC_COMB, deepseek4::DSPARK_NORMALIZED,
+    deepseek4::DSPARK_QUERY_RANK, deepseek4::DSPARK_QUERY, deepseek4::DSPARK_KV, deepseek4::DSPARK_ATTN, deepseek4::DSPARK_OUT_RANK, deepseek4::DSPARK_OUT, deepseek4::DSPARK_ROUTE_IDS,
+    deepseek4::DSPARK_ROUTE_WEIGHTS, deepseek4::DSPARK_ROUTED, deepseek4::DSPARK_SHARED, deepseek4::DSPARK_COMBINED};
 enum Index : std::size_t { Trunk, Positions, Mix, Post, Comb, Normalized, QueryRank, Query, KV, Attention, OutRank, Out, RouteIds, RouteWeights, Routed, Shared, Combined };
 constexpr std::array kRaw{S::HCAttnFn, S::HCAttnScale, S::HCAttnBase, S::AttentionNorm, S::QueryANorm, S::KVNorm, S::AttentionSinks,
     S::HCFFNFn, S::HCFFNScale, S::HCFFNBase, S::FFNNorm, S::Router, S::RouterBias, S::AttentionOutputA};
@@ -166,7 +167,7 @@ public:
     {
         if (phase_ == LayerPhase::Pre)
         {
-            auto out = StageBufferContract::build().addInOut(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32");
+            auto out = StageBufferContract::build().addInOut(deepseek4::DSPARK_TRUNK, "FP32").addInput(deepseek4::DSPARK_POSITIONS, "INT32");
             if (layer_)
                 for (auto i : {Post, Comb, Combined}) out.addInput(kRoots[i], "FP32");
             for (auto i : {Mix, Post, Comb, Normalized, QueryRank, Query, KV, Attention, OutRank, Out}) out.addOutput(kRoots[i], "FP32");
@@ -175,15 +176,15 @@ public:
         }
         if (phase_ == LayerPhase::Post)
         {
-            auto out = StageBufferContract::build().addInOut(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_OUT, "FP32")
-                .addInOut(B::DSPARK_HC_POST, "FP32").addInOut(B::DSPARK_HC_COMB, "FP32");
+            auto out = StageBufferContract::build().addInOut(deepseek4::DSPARK_TRUNK, "FP32").addInput(deepseek4::DSPARK_OUT, "FP32")
+                .addInOut(deepseek4::DSPARK_HC_POST, "FP32").addInOut(deepseek4::DSPARK_HC_COMB, "FP32");
             for (auto i : {Mix, Normalized, RouteIds, RouteWeights, Routed, Shared, Combined}) out.addOutput(kRoots[i], "FP32");
             for (const auto role : kRaw) out.addWeight(raw(role));
             return out;
         }
-        auto out = StageBufferContract::build().addInput(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32");
-        if (recurrent()) out.addInOut(B::NEXTN_PENDING_RAW, "INT32");
-        else if (!seats_) out.addInput(B::DSPARK_RING, "INT32");
+        auto out = StageBufferContract::build().addInput(deepseek4::DSPARK_TRUNK, "FP32").addInput(deepseek4::DSPARK_POSITIONS, "INT32");
+        if (recurrent()) out.addInOut(deepseek4::NEXTN_PENDING_RAW, "INT32");
+        else if (!seats_) out.addInput(deepseek4::DSPARK_RING, "INT32");
         if (layer_) // The FFN partial of the previous layer and the coefficients of its update.
             for (auto i : {Post, Comb, Combined}) out.addInput(kRoots[i], "FP32");
         for (std::size_t i = 0; i < a_.size(); ++i)
@@ -450,8 +451,8 @@ private:
 class DraftExitStage final : public IComputeStage
 {
     using G = DrafterGlobalWeight;
-    static constexpr std::array kIn{B::DSPARK_COMBINED, B::DSPARK_HC_POST, B::DSPARK_HC_COMB};
-    static constexpr std::array kOut{B::DSPARK_TRUNK, B::DSPARK_HEAD_RAW, B::DSPARK_NORMALIZED}; ///< The trunk is also read.
+    static constexpr std::array kIn{deepseek4::DSPARK_COMBINED, deepseek4::DSPARK_HC_POST, deepseek4::DSPARK_HC_COMB};
+    static constexpr std::array kOut{deepseek4::DSPARK_TRUNK, deepseek4::DSPARK_HEAD_RAW, deepseek4::DSPARK_NORMALIZED}; ///< The trunk is also read.
     static constexpr std::array kWeights{G::HCHeadFn, G::HCHeadScale, G::HCHeadBase, G::OutputNorm};
     using Roots = std::array<TensorBase *, kIn.size() + kOut.size() + kWeights.size()>;
 
@@ -633,7 +634,7 @@ std::unique_ptr<IComputeStage> DSparkCUDADraftLayer::makeStage(std::shared_ptr<c
     std::array<Root, kRoots.size()> a;
     std::transform(kRoots.begin(), kRoots.end(), a.begin(), root);
     Root ring;
-    if (!seats) ring = root(nextn ? B::NEXTN_PENDING_RAW : B::DSPARK_RING);
+    if (!seats) ring = root(nextn ? deepseek4::NEXTN_PENDING_RAW : deepseek4::DSPARK_RING);
     for (const auto role : kRaw)
     {
         const auto &w = owner->stage(layer, role);
@@ -693,7 +694,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
         sum.stage_name = prefix + ".attn_sum";
         sum.precision = "fp32";
         sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
-        sum.tensor_buffer_id = B::DSPARK_OUT;
+        sum.tensor_buffer_id = deepseek4::DSPARK_OUT;
         sum.sideband_device_index = split.participant;
         out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
     }
@@ -708,7 +709,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
         sum.stage_name = prefix + ".ffn_sum";
         sum.precision = "fp32";
         sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
-        sum.tensor_buffer_id = B::DSPARK_COMBINED;
+        sum.tensor_buffer_id = deepseek4::DSPARK_COMBINED;
         sum.sideband_device_index = split.participant;
         out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
     }
@@ -728,7 +729,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     const auto device = owner->device();
     const int rows = m.blockSize() * requests, hc = g.hc, hidden = m.hidden();
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
-    const auto combined = f(B::DSPARK_COMBINED), trunk = f(B::DSPARK_TRUNK);
+    const auto combined = f(deepseek4::DSPARK_COMBINED), trunk = f(deepseek4::DSPARK_TRUNK);
     std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> out;
 #ifdef HAVE_CUDA
     const bool exitAdmitted = CUDADraftExit::admits(hidden, hc) && owner->global(DrafterGlobalWeight::HCHeadFn).tensor->native_type() == TensorType::FP32;
@@ -749,7 +750,7 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     sum.stage_name = prefix + ".ffn_sum";
     sum.precision = "fp32";
     sum.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
-    sum.tensor_buffer_id = B::DSPARK_COMBINED;
+    sum.tensor_buffer_id = deepseek4::DSPARK_COMBINED;
     sum.sideband_device_index = split.participant;
     out.emplace_back(sum.stage_name, std::make_unique<TPAllreduceStage>(sum));
 #ifdef HAVE_CUDA
@@ -765,11 +766,11 @@ std::vector<std::pair<std::string, std::unique_ptr<IComputeStage>>> DSparkCUDADr
     const auto primitive = [&](const char *name, Ops::Operation op) {
         out.emplace_back(prefix + name, std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt}, .operation = std::move(op)}));
     };
-    primitive(".streams", Ops::HCWrite{hc, hidden, combined, f(B::DSPARK_HC_POST), f(B::DSPARK_HC_COMB), trunk, trunk});
-    primitive(".head_mix", Ops::GroupedProjection{1, hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*owner->global(G::HCHeadFn).tensor), trunk, f(B::DSPARK_HEAD_MIX)});
+    primitive(".streams", Ops::HCWrite{hc, hidden, combined, f(deepseek4::DSPARK_HC_POST), f(deepseek4::DSPARK_HC_COMB), trunk, trunk});
+    primitive(".head_mix", Ops::GroupedProjection{1, hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*owner->global(G::HCHeadFn).tensor), trunk, f(deepseek4::DSPARK_HEAD_MIX)});
     primitive(".head_norm", Ops::HCRead{.hc = hc, .hidden = hidden, .head = true, .normEps = m.normEps(), .hcEps = g.hcEps, .outputEps = m.normEps(),
-        .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = f(B::DSPARK_HEAD_MIX), .scale = w(G::HCHeadScale), .base = w(G::HCHeadBase),
-        .gain = w(G::OutputNorm), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED), .post = std::nullopt, .comb = std::nullopt});
+        .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = f(deepseek4::DSPARK_HEAD_MIX), .scale = w(G::HCHeadScale), .base = w(G::HCHeadBase),
+        .gain = w(G::OutputNorm), .mixed = f(deepseek4::DSPARK_HEAD_RAW), .output = f(deepseek4::DSPARK_NORMALIZED), .post = std::nullopt, .comb = std::nullopt});
     return out;
 }
 } // namespace llaminar2::deepseek4

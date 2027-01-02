@@ -6,6 +6,7 @@
 #include "execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1455,7 +1456,8 @@ namespace llaminar2
         {
             const ModelWeightBindings bindings =
                 makeModelWeightBindings(
-                    *mtp_weight_set, state_.device_id);
+                    *mtp_weight_set, state_.device_id,
+                    graph_builder_ ? std::string_view(graph_builder_->architectureName()) : std::string_view{});
             if (!bindings.mtp.empty() && !bindings.mtp.depths.empty())
             {
                 const MTPDepthWeightBindings &depth =
@@ -4647,8 +4649,8 @@ namespace llaminar2
             material.runtime, debugEnv().gemm.gdn_projection_arithmetic,
             resolveMoERouterArithmetic(debugEnv().gemm.moe_router_arithmetic, graph_builder_->architectureName()),
             debugEnv().gemm.cuda_moe_router_prefill);
-        if (config.flash_next)
-            appendQwen4ExpArithmeticFingerprintFields(material.runtime, config.qfn_hc_up_activation, config.qfn_gdn_output_activation, config.qfn_fa_output_activation, config.qfn_gdn_qkv_activation, config.attention_phase_schedule);
+        if (const auto *qfn = qwen4exp::graphExtension(config); qfn && qfn->config)
+            appendQwen4ExpArithmeticFingerprintFields(material.runtime, qfn->hc_up_activation, qfn->gdn_output_activation, qfn->fa_output_activation, qfn->gdn_qkv_activation, qfn->attention_phase_schedule);
         // Model-specific arithmetic identity (for example DeepSeek-V4's
         // prefill families and terminal head mix) is appended by the graph
         // builder hook below, never by an architecture check here.

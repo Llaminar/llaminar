@@ -264,7 +264,7 @@ namespace
         /** @brief No inference work is required for a diagnostic declaration test. */
         bool execute(IDeviceContext *) override { return true; }
         /** @brief Use the ordinary sparse indexer output-validation policy. */
-        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_QSA_INDEXER; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
         /** @brief This fixture submits only through the original validator, not execute(). */
         bool supportsBackend(ComputeBackendType) const override { return false; }
     protected:

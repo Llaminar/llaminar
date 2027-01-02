@@ -6,6 +6,7 @@
  * original prepared sidecar owns every weight byte until graph retirement.
  */
 #include "DeepSeekV4DSparkCUDAMarkovStage.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4PreparedDrafter.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4InlineSum.h"
@@ -41,9 +42,9 @@ void verify(bool ok, const char *why)
     if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 CUDA Markov: ") + why);
 }
 #ifdef HAVE_CUDA
-constexpr std::array ids{B::MTP_CONDITION_TOKEN, B::DSPARK_HEAD_RAW, B::DSPARK_LOGITS,
-    B::DSPARK_MARKOV_W1, B::DSPARK_MARKOV_BIAS, B::DSPARK_CONF_INPUT, B::DSPARK_CONFIDENCE,
-    B::DSPARK_SUPPORT, B::DSPARK_PROPOSALS, B::DSPARK_PROBABILITY};
+constexpr std::array ids{B::MTP_CONDITION_TOKEN, deepseek4::DSPARK_HEAD_RAW, deepseek4::DSPARK_LOGITS,
+    deepseek4::DSPARK_MARKOV_W1, deepseek4::DSPARK_MARKOV_BIAS, deepseek4::DSPARK_CONF_INPUT, deepseek4::DSPARK_CONFIDENCE,
+    deepseek4::DSPARK_SUPPORT, deepseek4::DSPARK_PROPOSALS, deepseek4::DSPARK_PROBABILITY};
 using Roots = std::array<std::shared_ptr<TensorBase>, ids.size()>;
 constexpr auto kCode = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScale = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
@@ -152,7 +153,7 @@ public:
     {
         auto out = StageBufferContract::build();
         if (!serving_) out.addInput(ids[0], "INT32");
-        out.addInput(ids[1], "FP32").addInput(head_ ? B::DSPARK_NORMALIZED : ids[2], "FP32");
+        out.addInput(ids[1], "FP32").addInput(head_ ? deepseek4::DSPARK_NORMALIZED : ids[2], "FP32");
         for (unsigned i = 2; i < ids.size(); ++i) out.addOutput(ids[i], i == 7 || i == 8 ? "INT32" : "FP32");
         out.addWeight(owner_->global(G::Confidence).tensor);
         if (!lookup_) out.addWeight(owner_->global(G::MarkovInput).tensor);
@@ -325,18 +326,18 @@ std::array<GraphArenaStorageEntry, 10> DSparkCUDAMarkovStage::declareActivations
 {
     verify(device.is_valid() && device.is_cuda() && stride > 0 && stride <= m.block().vocab && maxRequests > 0, "invalid root geometry");
     const auto root = [&](B id, int rows, int cols, BufferTensorType type = BufferTensorType::FP32) -> GraphArenaStorageEntry {
-        return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
+        return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = BufferRole::SCRATCH,
             .shape = {static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)}, .tensor_type = type, .device = device}};
     };
     const int rows = m.blockSize() * maxRequests, h = m.hidden(), vocab = m.block().vocab, rank = m.markovRank();
     const int logitsRows = (maxProposals > 0 && maxProposals < m.blockSize() ? maxProposals : m.blockSize()) * maxRequests;
     const int logitsCols = logitsColumns(m, vocabParticipants);
     const auto integer = BufferTensorType::INT32;
-    return {root(B::DSPARK_HEAD_MIX, rows, m.block().hc), root(B::DSPARK_HEAD_RAW, rows, h),
-        root(B::DSPARK_LOGITS, logitsRows, logitsCols), root(B::DSPARK_MARKOV_W1, 1, rank), root(B::DSPARK_MARKOV_BIAS, 1, vocab),
-        root(B::DSPARK_CONF_INPUT, 1, h+rank), root(B::DSPARK_CONFIDENCE, rows, 1),
-        root(B::DSPARK_SUPPORT, rows, stride, integer), root(B::DSPARK_PROPOSALS, rows, 1, integer),
-        root(B::DSPARK_PROBABILITY, rows, stride)};
+    return {root(deepseek4::DSPARK_HEAD_MIX, rows, m.block().hc), root(deepseek4::DSPARK_HEAD_RAW, rows, h),
+        root(deepseek4::DSPARK_LOGITS, logitsRows, logitsCols), root(deepseek4::DSPARK_MARKOV_W1, 1, rank), root(deepseek4::DSPARK_MARKOV_BIAS, 1, vocab),
+        root(deepseek4::DSPARK_CONF_INPUT, 1, h+rank), root(deepseek4::DSPARK_CONFIDENCE, rows, 1),
+        root(deepseek4::DSPARK_SUPPORT, rows, stride, integer), root(deepseek4::DSPARK_PROPOSALS, rows, 1, integer),
+        root(deepseek4::DSPARK_PROBABILITY, rows, stride)};
 }
 
 WorkspaceRequirements DSparkCUDAMarkovStage::quoteWorkspace(const DeepSeekV4DrafterManifest &m, int participants, int maxRequests)
@@ -417,7 +418,7 @@ std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const
     verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");
     const auto &m = owner->manifest();
     verify(proposals > 0 && proposals <= m.blockSize(), "invalid number of proposals");
-    const auto stride = arena.getCols(B::DSPARK_SUPPORT);
+    const auto stride = arena.getCols(deepseek4::DSPARK_SUPPORT);
     verify(stride > 0 && stride <= static_cast<std::size_t>(m.block().vocab), "invalid compact stride");
     const int requests = serving ? serving->requests : 1;
     verify(requests > 0 && requests <= std::max(1, static_cast<int>(serving_step::kMaxBodyRows / static_cast<std::uint32_t>(m.blockSize()))),
@@ -458,7 +459,7 @@ std::unique_ptr<IComputeStage> DSparkCUDAMarkovStage::make(std::shared_ptr<const
     std::optional<SharedHead> head;
     if (shared)
     {
-        auto input = arena.getSharedTensor(B::DSPARK_NORMALIZED);
+        auto input = arena.getSharedTensor(deepseek4::DSPARK_NORMALIZED);
         verify(input && input->native_type() == TensorType::FP32 &&
             input->size_bytes() >= static_cast<std::size_t>(requests) * m.blockSize() * m.hidden() * sizeof(float),
             "missing the normalized head input");

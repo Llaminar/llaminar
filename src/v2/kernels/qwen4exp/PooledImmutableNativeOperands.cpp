@@ -9,6 +9,7 @@
  */
 #include "PooledImmutableNativeOperands.h"
 #include "PooledImmutableNativeRootStorage.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "transfer/TransferEngine.h"
 #include <algorithm>
 #include <limits>
@@ -36,7 +37,7 @@ void requireSpanDeclarations(const PooledNativeOperandSpans& spans,const PooledN
         if(!spans[i])continue;
         const auto& s=*spans[i];const auto& r=schema[i];
         if(!s.root || s.root->is_view() || s.root->transferStorageOwner()!=s.root.get() ||
-            s.buffer>=BufferId::_COUNT || s.bytes!=r.bytes || !r.alignment || s.offset%r.alignment ||
+            !isValidBufferId(s.buffer) || s.bytes!=r.bytes || !r.alignment || s.offset%r.alignment ||
             s.offset>s.root->size_bytes() || s.bytes>s.root->size_bytes()-s.offset ||
             (s.root->native_type()!=TensorType::INT8 && s.root->native_type()!=TensorType::INT32))
             throw std::invalid_argument("Pooled native operand requires its canonical exact type/role/extent");
@@ -248,7 +249,7 @@ PooledImmutableOwnerOperands::PooledImmutableOwnerOperands(n::OwnerAction action
         const auto& slice=spans_[index(PooledNativeOperand::AllocationSlice)];
         const auto coordinate=plan_.owner.coordinate();
         if(!invocation || !commands || !slice || invocation->root!=commands->root || slice->root!=commands->root ||
-            invocation->buffer!=BufferId::QFN_POOLED_COORDINATOR_NATIVE || commands->buffer!=invocation->buffer || slice->buffer!=invocation->buffer ||
+            invocation->buffer!=qwen4exp::QFN_POOLED_COORDINATOR_NATIVE || commands->buffer!=invocation->buffer || slice->buffer!=invocation->buffer ||
             invocation->offset!=c.native.invocation || commands->offset!=c.native.pin_commands ||
             slice->offset!=c.native.pin_slices+size_t{coordinate}*sizeof(n::DirectedSlice) ||
             commands->bytes!=times(c.native.reply_capacity,sizeof(p::OwnerCommand)))
@@ -302,16 +303,16 @@ PooledImmutableCoordinatorOperands::PooledImmutableCoordinatorOperands(n::Coordi
         const auto offset=n::localFrontierImport(action_)?o.native.header:o.native.replies;
         const auto countOffset=o.native.progress+(n::localFrontierImport(action_)?offsetof(n::OwnerProgress,header_bytes):offsetof(n::OwnerProgress,reply_bytes));
         if(!publication || !count || publication->root!=roots.native || count->root!=roots.native ||
-            publication->buffer!=BufferId::QFN_POOLED_OWNER_NATIVE || count->buffer!=publication->buffer ||
+            publication->buffer!=qwen4exp::QFN_POOLED_OWNER_NATIVE || count->buffer!=publication->buffer ||
             publication->offset!=offset || count->offset!=countOffset || (localGrants && !o.native.reply_capacity))
             throw std::invalid_argument("Local import/acquisition replaced its actual original owner publication");
         if(n::localFrontierImport(action_)){
             const auto& control=spans_[index(PooledNativeOperand::OwnerControl)];const auto& allocation=spans_[index(PooledNativeOperand::AllocationControl)];
             const auto& kind=spans_[index(PooledNativeOperand::HeaderKind)];
             if(!control || !allocation || control->root!=roots.frame || allocation->root!=roots.frame ||
-                control->buffer!=BufferId::QFN_POOLED_OWNER_FRAME || allocation->buffer!=control->buffer ||
+                control->buffer!=qwen4exp::QFN_POOLED_OWNER_FRAME || allocation->buffer!=control->buffer ||
                 control->offset!=o.frame.control || allocation->offset!=o.frame.allocation_control || !kind || kind->root!=roots.native ||
-                kind->buffer!=BufferId::QFN_POOLED_OWNER_NATIVE || kind->offset!=o.native.progress+offsetof(n::OwnerProgress,header_kind))
+                kind->buffer!=qwen4exp::QFN_POOLED_OWNER_NATIVE || kind->offset!=o.native.progress+offsetof(n::OwnerProgress,header_kind))
                 throw std::invalid_argument("Local metadata import replaced its actual original producer phase/wave controls");
         }
         if(localGrants)need(schema_,PooledNativeOperand::Records,times(o.native.reply_capacity,sizeof(p::Grant)),8);

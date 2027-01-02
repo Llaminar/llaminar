@@ -69,6 +69,7 @@
 #include <map>
 #include <type_traits>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 namespace {
 namespace q=qwen4exp;namespace n=q::pooled_native;namespace p=n::p;
@@ -147,20 +148,20 @@ void productionPLELookupReplay(DeviceId device, unsigned slots){
     ProviderReplayPrograms programs(specs);programs.prepare(device);
     for(std::size_t i=0;i<specs.size();++i)programs.run(i,[&](ProviderReplay& replay){auto& file=replay.file;
         const auto signature=replay.boundary->captureIdentity();
-        const auto ids=replay.arena->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS),count=replay.arena->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY);
-        const auto output=replay.arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);
+        const auto ids=replay.arena->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS),count=replay.arena->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY);
+        const auto output=replay.arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);
         const auto tokens=DeviceRowRange::deviceCounted(4,static_cast<const std::int32_t*>(count->gpu_data_ptr()));
         ComputeGraph narrowed,missing;
         EXPECT_THROW(appendPooledImmutablePLELookupGraph(narrowed,*replay.arena,replay.boundary,replay.code,tokens,
-            (q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,64*sizeof(std::uint32_t)}),
+            (q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,64*sizeof(std::uint32_t)}),
             (q::PooledNativeTensorSpan{count,BufferId::PREFILL_CHUNK_GEOMETRY,0,4}),*replay.control,
-            (q::PooledNativeTensorSpan{output,BufferId::QFN_PLE_EMBEDDING,0,output->size_bytes()}),"narrowed","narrowed_gather"),std::invalid_argument);
+            (q::PooledNativeTensorSpan{output,qwen4exp::QFN_PLE_EMBEDDING,0,output->size_bytes()}),"narrowed","narrowed_gather"),std::invalid_argument);
         EXPECT_THROW(appendPooledImmutablePLELookupGraph(missing,*replay.arena,replay.boundary,replay.code,tokens,
-            (q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,64*sizeof(std::uint64_t)}),std::nullopt,*replay.control,
-            (q::PooledNativeTensorSpan{output,BufferId::QFN_PLE_EMBEDDING,0,output->size_bytes()}),"missing","missing_gather"),std::invalid_argument);
+            (q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,64*sizeof(std::uint64_t)}),std::nullopt,*replay.control,
+            (q::PooledNativeTensorSpan{output,qwen4exp::QFN_PLE_EMBEDDING,0,output->size_bytes()}),"missing","missing_gather"),std::invalid_argument);
         EXPECT_TRUE(narrowed.getExecutionOrder().empty());EXPECT_TRUE(missing.getExecutionOrder().empty());
         const auto* reader=replay.compute.getNode("ple_gather");ASSERT_TRUE(reader);
-        EXPECT_EQ(reader->stage->type(),ComputeStageType::QWEN4EXP_NGRAM_LOOKUP);
+        EXPECT_EQ(reader->stage->type(),ComputeStageType::IMMUTABLE_LOOKUP);
         const auto dump=reader->stage->getDumpInfo();ASSERT_EQ(dump.outputs.size(),1u);
         EXPECT_EQ(dump.outputs.front().rows,4u);EXPECT_EQ(dump.outputs.front().cols,16*file.columns);
         std::vector<std::uint64_t> large(64,ProviderFile::High),small(16,900);
@@ -231,12 +232,12 @@ void productionColdArenaSealReplay(DeviceId device, unsigned slots, unsigned max
         for(std::uint64_t generation=1;generation<=3;++generation){
             replay.admit(generation);replay.replay(large);replay.replay(small);replay.replay({});replay.close();
         }
-        const auto ids=replay.arena->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS);
-        const auto output=replay.arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);
+        const auto ids=replay.arena->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS);
+        const auto output=replay.arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);
         // Retained shared arena roles reject substitution before a stage could
         // acquire another owner's pointer, including rebinding the same root.
-        EXPECT_FALSE(replay.arena->bindExternalBuffer(BufferId::QFN_NGRAM_ROW_IDS,ids.get()));
-        EXPECT_FALSE(replay.arena->bindExternalBuffer(BufferId::QFN_PLE_EMBEDDING,output.get()));
+        EXPECT_FALSE(replay.arena->bindExternalBuffer(qwen4exp::QFN_NGRAM_ROW_IDS,ids.get()));
+        EXPECT_FALSE(replay.arena->bindExternalBuffer(qwen4exp::QFN_PLE_EMBEDDING,output.get()));
         auto* reader=replay.compute.getNode("ple_gather")->stage.get();
         EXPECT_NO_THROW(reader->graphCaptureVariantSignature());
         replay.join();
@@ -735,7 +736,7 @@ void productionEarlyCurrentCausal(DeviceId device,AdaptiveImmutableRowBacking ba
             for(const std::size_t rows:{4u,1u,0u,4u}){
                 std::vector<std::uint64_t> expected(rows*16);for(std::size_t i=0;i<expected.size();++i)expected[i]=(i%16)*7;
                 replay.prepareTiming(expected);
-                const auto ids=replay.arena->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS);
+                const auto ids=replay.arena->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS);
                 const auto trunk=replay.arena->getSharedTensor(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS);
                 for(const auto& output:{ids,trunk}){
                     requireProvider(replay.backend->memset(output->gpu_data_ptr(),0xff,output->size_bytes(),device.ordinal,replay.stream),"Causal output poison failed");

@@ -93,7 +93,7 @@ void replayFutureSource(DeviceId device,bool sourceAfterAdoption=false)
                 witness.owners()[0].worker()==worker && witness.owners()[0].generation()==original.generation(),
                 "Actual original source preparation identity changed");
             local=q::PooledImmutableLocalHotPreparedStorage::create(localGeometry,boundary->pooledStorage(),memory,stream);localCode->initialize(*local,stream);
-            const std::array roles{BufferId::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,BufferId::QFN_PLE_EMBEDDING};
+            const std::array roles{qwen4exp::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,qwen4exp::QFN_PLE_EMBEDDING};
             for(std::size_t i=0;i<roots.size();++i){
                 roots[i]=std::shared_ptr<TensorBase>(declarations[i].materialize(memory));std::memset(roots[i]->raw_mutable_data(),0,roots[i]->size_bytes());
                 TransferEngine::prepareDeviceInput(roots[i].get(),device,stream);TransferEngine::requireDeviceInput(roots[i].get(),device,stream);
@@ -109,9 +109,9 @@ void replayFutureSource(DeviceId device,bool sourceAfterAdoption=false)
         std::unique_ptr<IDeviceContext> context;
         worker->submitAndWait([&]{context=IDeviceContext::create(device,1);});
         const auto tokenRows=DeviceRowRange::deviceCounted(Maximum/16,static_cast<const int*>(roots[1]->gpu_data_ptr()));
-        const q::PooledNativeTensorSpan hashes{roots[0],BufferId::QFN_NGRAM_ROW_IDS,0,Maximum*8};
+        const q::PooledNativeTensorSpan hashes{roots[0],qwen4exp::QFN_NGRAM_ROW_IDS,0,Maximum*8};
         const q::PooledNativeTensorSpan count{roots[1],BufferId::PREFILL_CHUNK_GEOMETRY,0,4};
-        const q::PooledNativeTensorSpan output{roots[3],BufferId::QFN_PLE_EMBEDDING,0,roots[3]->size_bytes()};
+        const q::PooledNativeTensorSpan output{roots[3],qwen4exp::QFN_PLE_EMBEDDING,0,roots[3]->size_bytes()};
         const auto body=appendPooledImmutableLocalHotFutureSourceBody(producerGraph,arena,transport,
             std::array{local},poolCode,local,localCode,tokenRows,hashes,count,*control,"actual_future_source");
         requirePooledSourceRetirementCompletion(producerGraph,body.pool_retirement);

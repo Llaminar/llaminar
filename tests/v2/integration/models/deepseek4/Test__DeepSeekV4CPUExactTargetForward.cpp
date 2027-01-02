@@ -53,6 +53,7 @@
 #include <map>
 #include <numeric>
 #include <string_view>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::test
 {
@@ -63,9 +64,9 @@ using B = BufferId;
 constexpr auto tokensRole = B::MTP_VERIFIER_INPUT_TOKENS;
 constexpr auto positionsRole = B::MTP_VERIFIER_POSITION_IDS;
 constexpr auto logitsRole = B::ALL_POSITION_LOGITS;
-constexpr auto tapeRole = B::DSPARK_CONTEXT_CAPTURE;
-constexpr std::array durable{B::DSV4_RAW_RING, B::DSV4_COMP_POOL, B::DSV4_IDX_POOL,
-    B::DSV4_COMP_RING_KV, B::DSV4_COMP_RING_SCORE, B::DSV4_IDX_RING_KV, B::DSV4_IDX_RING_SCORE, B::DSPARK_RING};
+constexpr auto tapeRole = deepseek4::DSPARK_CONTEXT_CAPTURE;
+constexpr std::array durable{deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL,
+    deepseek4::DSV4_COMP_RING_KV, deepseek4::DSV4_COMP_RING_SCORE, deepseek4::DSV4_IDX_RING_KV, deepseek4::DSV4_IDX_RING_SCORE, deepseek4::DSPARK_RING};
 
 /** @return Directory of the generated fixture (docs/v2/projects/2026-12/DEEPSEEK_V4_SPECULATIVE.md, "Tiny fixtures"). */
 std::filesystem::path fixtureDirectory()
@@ -232,7 +233,7 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
         if (wasAdded(id)) return;
         auto *root = dynamic_cast<TensorBase *>(original->arena()->getTensor(id));
         if (root && !root->is_view() && root->transferStorageOwner() == root)
-            ASSERT_TRUE(arena.registerExternalBuffer(id, root->shared_from_this())) << bufferIdName(id);
+            ASSERT_TRUE(arena.registerExternalBuffer(id, root->shared_from_this())) << deepseek4::bufferIdName(id);
     });
     canonical.registerIn(arena);
     ASSERT_TRUE(arena.allocate());
@@ -284,10 +285,10 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
     // Diagnostic singleton draft-context oracle reads only the row committed by
     // the unchanged singleton target and does not invoke the paired join.
     const auto tensor = [&](B id) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(id)); };
-    const auto projectedRole = method == DrafterMethod::LearnedNextN ? B::NEXTN_CONTEXT_TRUNK : B::DSPARK_CONTEXT_PROJECTED;
+    const auto projectedRole = method == DrafterMethod::LearnedNextN ? deepseek4::NEXTN_CONTEXT_TRUNK : deepseek4::DSPARK_CONTEXT_PROJECTED;
     const DSparkContextAppendArena singletonOperands{{tensor(tapeRole), tapeRole},
-        {tensor(projectedRole), projectedRole}, {tensor(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
-        {tensor(positionsRole), positionsRole}, {tensor(B::DSPARK_RING), B::DSPARK_RING}};
+        {tensor(projectedRole), projectedRole}, {tensor(deepseek4::DSPARK_CONTEXT_LATENT), deepseek4::DSPARK_CONTEXT_LATENT},
+        {tensor(positionsRole), positionsRole}, {tensor(deepseek4::DSPARK_RING), deepseek4::DSPARK_RING}};
     ComputeGraph singleContext;
     const bool nextn = method == DrafterMethod::LearnedNextN;
     singleContext.setTerminalNode(nextn
@@ -378,8 +379,8 @@ void compareOriginalForward(const ForwardSource &source, DrafterMethod method)
     };
     const auto rowTape = static_cast<std::size_t>(manifest->captureWidth()) * sizeof(float);
     const auto packedRing = [&](std::span<const std::byte> bytes) {
-        std::memcpy(mutableRaw(B::DSPARK_RING), bytes.data(), bytes.size());
-        arena.markWritten(B::DSPARK_RING, device, nullptr);
+        std::memcpy(mutableRaw(deepseek4::DSPARK_RING), bytes.data(), bytes.size());
+        arena.markWritten(deepseek4::DSPARK_RING, device, nullptr);
     };
     // Two actual prefill graphs share fixed roots. Replay only their captured
     // suffix through the singleton diagnostic context; no target recomputation
@@ -745,7 +746,7 @@ void checkPairedFactory(const std::filesystem::path &path, DrafterMethod method)
     EXPECT_EQ(liveWorkspace, plan.devices.front().workspace_bytes());
     const auto *definition = dynamic_cast<const DeepSeekV4Graph *>(original->graphBuilder());
     ASSERT_TRUE(definition && definition->arena());
-    const auto *ring = definition->arena()->getTensor(B::DSPARK_RING);
+    const auto *ring = definition->arena()->getTensor(deepseek4::DSPARK_RING);
     ASSERT_TRUE(ring && ring->size_bytes());
     const auto *bytes = static_cast<const std::byte *>(ring->raw_data());
     const auto replayPrefill = [&] {

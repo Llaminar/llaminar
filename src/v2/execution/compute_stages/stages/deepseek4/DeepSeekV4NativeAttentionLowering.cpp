@@ -11,6 +11,7 @@
 #include "DeepSeekV4PostAttentionLowering.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PrimitiveStage.h"
@@ -93,7 +94,8 @@ namespace
     public:
         DecodedKVWorkspaceDeclaration(DeviceId device, PrefillDecodedKVLayout layout)
             : IComputeStage(device), layout_(layout) {}
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
         bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
         WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
         {
@@ -181,7 +183,7 @@ namespace
             }
             checkAttention((terminalRow_ != nullptr) == (rows_.denseGrid && rows_.denseGrid->keepsTerminalRow()),
                 "DeepSeek-V4 attention and its dense grid disagree on the terminal row");
-            if (terminalRow_) contract_.addOutput(BufferId::DSV4_TERMINAL_ROW, "INT32");
+            if (terminalRow_) contract_.addOutput(deepseek4::DSV4_TERMINAL_ROW, "INT32");
             if (visit_)
             {
                 checkAttention(ingress_ && fused_, "DeepSeek-V4 grid observation requires joined pre-sum");
@@ -190,7 +192,8 @@ namespace
         }
 
         /** @return This graph region records genuine attention and its original raw state writer. */
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
         /** @brief Peer-striped attention is an explicit collective in the capture
          * wave. Its original endpoint issues device transfers, not NCCL launches. */
         bool isCollectiveStage() const override
@@ -553,7 +556,7 @@ namespace
         }
         /** @return Retained original arena subview, validated by the original primitive declaration. */
         template<class T, class Binding> T *view(Binding b)
-        { return reinterpret_cast<T *>(storage(b.tensor, bufferIdName(b.buffer)) + b.byteOffset); }
+        { return reinterpret_cast<T *>(storage(b.tensor, deepseek4::bufferIdName(b.buffer)) + b.byteOffset); }
         /** @brief Check the original participant order, including ranks with no wire work. */
         void requirePeerMembership() const
         {

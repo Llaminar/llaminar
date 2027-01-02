@@ -72,19 +72,33 @@ namespace llaminar2
     // Internal helpers
     // =========================================================================
 
+    size_t BufferArena::ensureSlotForRegistration(BufferId id)
+    {
+        const size_t idx = bufferIdSlotIndex(id);
+        if (idx == static_cast<size_t>(-1))
+            return static_cast<size_t>(-1);
+        if (idx >= buffers_.size())
+        {
+            if (allocated_)
+                return static_cast<size_t>(-1);
+            buffers_.resize(idx + 1);
+        }
+        return idx;
+    }
+
     BufferArena::ManagedBuffer &BufferArena::buf(BufferId id)
     {
-        auto idx = static_cast<size_t>(id);
-        if (idx >= kBufferCount)
+        const size_t idx = bufferIdSlotIndex(id);
+        if (idx >= buffers_.size())
         {
-            LOG_ERROR("BufferArena::buf() - BufferId out of range: " << bufferIdName(id)
-                                                                     << " (index=" << idx << ", max=" << kBufferCount << ")");
+            LOG_ERROR("BufferArena::buf() - BufferId out of range: " << bufferName(id)
+                                                                     << " (index=" << idx << ", max=" << buffers_.size() << ")");
         }
-        assert(idx < kBufferCount && "BufferId out of range");
+        assert(idx < buffers_.size() && "BufferId out of range");
         auto &b = buffers_[idx];
         if (!b.registered)
         {
-            LOG_ERROR("BufferArena::buf() - Buffer not registered: " << bufferIdName(id)
+            LOG_ERROR("BufferArena::buf() - Buffer not registered: " << bufferName(id)
                                                                      << " (index=" << idx << ")");
         }
         assert(b.registered && "Buffer not registered");
@@ -93,17 +107,17 @@ namespace llaminar2
 
     const BufferArena::ManagedBuffer &BufferArena::buf(BufferId id) const
     {
-        auto idx = static_cast<size_t>(id);
-        if (idx >= kBufferCount)
+        const size_t idx = bufferIdSlotIndex(id);
+        if (idx >= buffers_.size())
         {
-            LOG_ERROR("BufferArena::buf() - BufferId out of range: " << bufferIdName(id)
-                                                                     << " (index=" << idx << ", max=" << kBufferCount << ")");
+            LOG_ERROR("BufferArena::buf() - BufferId out of range: " << bufferName(id)
+                                                                     << " (index=" << idx << ", max=" << buffers_.size() << ")");
         }
-        assert(idx < kBufferCount && "BufferId out of range");
+        assert(idx < buffers_.size() && "BufferId out of range");
         auto &b = buffers_[idx];
         if (!b.registered)
         {
-            LOG_ERROR("BufferArena::buf() - Buffer not registered: " << bufferIdName(id)
+            LOG_ERROR("BufferArena::buf() - Buffer not registered: " << bufferName(id)
                                                                      << " (index=" << idx << ")");
         }
         assert(b.registered && "Buffer not registered");
@@ -131,14 +145,14 @@ namespace llaminar2
     bool BufferArena::registerBuffer(BufferId id, size_t rows, size_t cols,
                                      const char *dtype, DeviceId device)
     {
-        auto idx = static_cast<size_t>(id);
-        if (idx >= kBufferCount)
+        const size_t idx = ensureSlotForRegistration(id);
+        if (idx == static_cast<size_t>(-1))
             return false;
 
         auto &b = buffers_[idx];
         if (b.registered)
         {
-            LOG_WARN("BufferArena: buffer " << bufferIdName(id) << " already registered");
+            LOG_WARN("BufferArena: buffer " << bufferName(id) << " already registered");
             return false;
         }
 
@@ -222,20 +236,20 @@ namespace llaminar2
 
         if (!registerBuffer(id, rows, cols, bufferTensorTypeToStr(descriptor.tensor_type), descriptor.device))
             return false;
-        buffers_[static_cast<size_t>(id)].device_only_type = deviceOnly;
+        buffers_[bufferIdSlotIndex(id)].device_only_type = deviceOnly;
         return true;
     }
 
     bool BufferArena::registerExternalBuffer(BufferId id, ITensor *tensor)
     {
-        auto idx = static_cast<size_t>(id);
-        if (idx >= kBufferCount)
+        const size_t idx = ensureSlotForRegistration(id);
+        if (idx == static_cast<size_t>(-1))
             return false;
 
         auto &b = buffers_[idx];
         if (b.registered)
         {
-            LOG_WARN("BufferArena: buffer " << bufferIdName(id) << " already registered");
+            LOG_WARN("BufferArena: buffer " << bufferName(id) << " already registered");
             return false;
         }
 
@@ -253,8 +267,8 @@ namespace llaminar2
 
     bool BufferArena::registerExternalBuffer(BufferId id, std::shared_ptr<TensorBase> tensor)
     {
-        const auto index = static_cast<size_t>(id);
-        if (index >= kBufferCount || buffers_[index].registered || !tensor || tensor->is_view() ||
+        const size_t index = ensureSlotForRegistration(id);
+        if (index == static_cast<size_t>(-1) || buffers_[index].registered || !tensor || tensor->is_view() ||
             tensor->transferStorageOwner() != tensor.get() || !tensor->size_bytes())
             return false;
         // No slot is published until every potentially throwing metadata read
@@ -277,20 +291,20 @@ namespace llaminar2
 
     bool BufferArena::bindExternalBuffer(BufferId id, ITensor *tensor)
     {
-        auto idx = static_cast<size_t>(id);
-        if (idx >= kBufferCount || !tensor)
+        const size_t idx = ensureSlotForRegistration(id);
+        if (idx == static_cast<size_t>(-1) || !tensor)
             return false;
 
         auto &b = buffers_[idx];
         if (b.retained_external)
         {
-            LOG_WARN("BufferArena: cannot rebind retained original external root " << bufferIdName(id));
+            LOG_WARN("BufferArena: cannot rebind retained original external root " << bufferName(id));
             return false;
         }
         if (b.owned_tensor || (b.registered && !b.external_tensor))
         {
             LOG_WARN("BufferArena: cannot bind external tensor over arena-owned buffer "
-                     << bufferIdName(id));
+                     << bufferName(id));
             return false;
         }
 
@@ -303,16 +317,16 @@ namespace llaminar2
         if (auto *base = dynamic_cast<TensorBase *>(tensor);
             base && base->debugName().empty())
         {
-            base->setDebugName(bufferIdName(id));
+            base->setDebugName(bufferName(id));
         }
         return true;
     }
 
     void BufferArena::registerAlias(BufferId a, BufferId b)
     {
-        auto idx_a = static_cast<size_t>(a);
-        auto idx_b = static_cast<size_t>(b);
-        assert(idx_a < kBufferCount && idx_b < kBufferCount);
+        const size_t idx_a = ensureSlotForRegistration(a);
+        const size_t idx_b = ensureSlotForRegistration(b);
+        assert(idx_a < buffers_.size() && idx_b < buffers_.size());
 
         auto &ba = buffers_[idx_a];
         auto &bb = buffers_[idx_b];
@@ -604,7 +618,7 @@ namespace llaminar2
             else
             {
                 LOG_DEBUG("[BufferArena] Unknown dtype '" << dtype
-                                                          << "' for " << bufferIdName(id)
+                                                          << "' for " << bufferName(id)
                                                           << ", defaulting to FP32");
                 return config_.factory->createFP32(shape, b.home_device);
             }
@@ -628,7 +642,7 @@ namespace llaminar2
 
         stats_.reset();
 
-        for (size_t i = 0; i < kBufferCount; ++i)
+        for (size_t i = 0; i < buffers_.size(); ++i)
         {
             auto &b = buffers_[i];
             if (!b.registered)
@@ -638,7 +652,7 @@ namespace llaminar2
             if (b.owned_tensor)
                 continue; // Should not happen
 
-            auto bid = static_cast<BufferId>(i);
+            auto bid = slotIndexToBufferId(i);
             // Native CPU constructors adopt backing-owned leases; ordinary
             // shared ownership now preserves the exact physical owner naturally.
             std::shared_ptr<TensorBase> tensor;
@@ -656,7 +670,7 @@ namespace llaminar2
                 // physical admission failure must identify which declared
                 // owner exceeded its BOM), then rethrow the original exception
                 // unchanged so callers still observe its exact type.
-                LOG_ERROR("[BufferArena] Materializing buffer '" << bufferIdName(bid) << "' rows=" << b.rows
+                LOG_ERROR("[BufferArena] Materializing buffer '" << bufferName(bid) << "' rows=" << b.rows
                           << " cols=" << b.cols << " dtype=" << (b.dtype ? b.dtype : "?")
                           << " device=" << b.home_device.toString() << " failed: " << error.what());
                 throw;
@@ -664,14 +678,14 @@ namespace llaminar2
             if (!tensor)
             {
                 LOG_ERROR("[BufferArena] Failed to allocate buffer '"
-                          << bufferIdName(bid) << "'");
+                          << bufferName(bid) << "'");
                 return false;
             }
             if (b.home_device.is_gpu() && tensor->isMapped())
             {
                 throw std::logic_error(
                     "BufferArena: owned GPU graph buffer '" +
-                    std::string(bufferIdName(bid)) +
+                    std::string(bufferName(bid)) +
                     "' resolved to mapped host storage; graph activations must "
                     "remain device-local and mapped transport pages must be "
                     "declared through TransferEngine");
@@ -684,7 +698,7 @@ namespace llaminar2
             b.owned_tensor = tensor;
             b.coherence.authority = CoherenceState::UNINITIALIZED;
             if (b.owned_tensor->debugName().empty())
-                b.owned_tensor->setDebugName(bufferIdName(bid));
+                b.owned_tensor->setDebugName(bufferName(bid));
         }
 
         allocated_ = true;
@@ -715,12 +729,12 @@ namespace llaminar2
 
         size_t owned_bytes = 0;
         size_t external_bytes = 0;
-        for (size_t i = 0; i < kBufferCount; ++i)
+        for (size_t i = 0; i < buffers_.size(); ++i)
         {
             const auto &b = buffers_[i];
             if (!b.registered)
                 continue;
-            auto bid = static_cast<BufferId>(i);
+            auto bid = slotIndexToBufferId(i);
             size_t bytes = 0;
             if (b.owned_tensor)
             {
@@ -740,7 +754,7 @@ namespace llaminar2
                     device = current->toString();
             }
 
-            infos.push_back({bufferIdName(bid), b.rows, b.cols,
+            infos.push_back({bufferName(bid), b.rows, b.cols,
                              b.dtype ? b.dtype : "ext", bytes, device,
                              b.owned_tensor ? "arena" : "external"});
         }
@@ -833,7 +847,7 @@ namespace llaminar2
 
         std::vector<AddressInfo> infos;
         infos.reserve(registeredCount());
-        for (size_t i = 0; i < kBufferCount; ++i)
+        for (size_t i = 0; i < buffers_.size(); ++i)
         {
             const auto &b = buffers_[i];
             if (!b.registered)
@@ -870,7 +884,7 @@ namespace llaminar2
                     ? begin + bytes
                     : begin;
             infos.push_back(AddressInfo{
-                .name = bufferIdName(static_cast<BufferId>(i)),
+                .name = bufferName(slotIndexToBufferId(i)),
                 .rows = b.rows,
                 .cols = b.cols,
                 .dtype = b.dtype ? b.dtype : "ext",
@@ -1046,14 +1060,14 @@ namespace llaminar2
 
     bool BufferArena::validateNoBorrowsActive() const
     {
-        for (size_t i = 0; i < kBufferCount; ++i)
+        for (size_t i = 0; i < buffers_.size(); ++i)
         {
             const auto &b = buffers_[i];
             if (!b.registered)
                 continue;
             if (b.active_read_borrows > 0 || b.active_write_borrow)
             {
-                LOG_ERROR("BufferArena: buffer " << bufferIdName(static_cast<BufferId>(i))
+                LOG_ERROR("BufferArena: buffer " << bufferName(slotIndexToBufferId(i))
                                                  << " has active borrows (read=" << b.active_read_borrows
                                                  << " write=" << b.active_write_borrow << ")");
                 return false;
@@ -1064,22 +1078,21 @@ namespace llaminar2
 
     void BufferArena::validateBorrowSafe(BufferId id, BufferAccess access) const
     {
-        auto idx = static_cast<size_t>(id);
-        const auto &b = buffers_[idx];
+        const auto &b = buf(id);
 
         if (access == BufferAccess::READ)
         {
             // Read borrows can coexist with other reads, but not with writes
             if (b.active_write_borrow)
             {
-                LOG_ERROR("BufferArena: READ borrow on " << bufferIdName(id)
+                LOG_ERROR("BufferArena: READ borrow on " << bufferName(id)
                                                          << " while WRITE borrow is active");
                 assert(false && "active write borrow conflicts with read borrow");
             }
             // Check alias group for write borrows
             if (b.alias_group >= 0 && aliasGroupHasWriteBorrow(b.alias_group, id))
             {
-                LOG_ERROR("BufferArena: READ borrow on " << bufferIdName(id)
+                LOG_ERROR("BufferArena: READ borrow on " << bufferName(id)
                                                          << " while aliased buffer has WRITE borrow");
                 assert(false && "aliased buffer has active write borrow");
             }
@@ -1089,21 +1102,21 @@ namespace llaminar2
             // Write borrows conflict with everything
             if (b.active_read_borrows > 0)
             {
-                LOG_ERROR("BufferArena: WRITE borrow on " << bufferIdName(id)
+                LOG_ERROR("BufferArena: WRITE borrow on " << bufferName(id)
                                                           << " while " << b.active_read_borrows
                                                           << " READ borrows are active");
                 assert(false && "active read borrow conflicts with write borrow");
             }
             if (b.active_write_borrow)
             {
-                LOG_ERROR("BufferArena: WRITE borrow on " << bufferIdName(id)
+                LOG_ERROR("BufferArena: WRITE borrow on " << bufferName(id)
                                                           << " while another WRITE borrow is active");
                 assert(false && "double write borrow");
             }
             // Check alias group for any borrows
             if (b.alias_group >= 0 && aliasGroupHasAnyBorrow(b.alias_group, id))
             {
-                LOG_ERROR("BufferArena: WRITE borrow on " << bufferIdName(id)
+                LOG_ERROR("BufferArena: WRITE borrow on " << bufferName(id)
                                                           << " while aliased buffer has active borrow");
                 assert(false && "aliased buffer has active borrow conflicts with write");
             }
@@ -1112,9 +1125,9 @@ namespace llaminar2
 
     bool BufferArena::aliasGroupHasWriteBorrow(int group, BufferId exclude) const
     {
-        for (size_t i = 0; i < kBufferCount; ++i)
+        for (size_t i = 0; i < buffers_.size(); ++i)
         {
-            if (static_cast<BufferId>(i) == exclude)
+            if (slotIndexToBufferId(i) == exclude)
                 continue;
             const auto &b = buffers_[i];
             if (b.registered && b.alias_group == group && b.active_write_borrow)
@@ -1125,9 +1138,9 @@ namespace llaminar2
 
     bool BufferArena::aliasGroupHasAnyBorrow(int group, BufferId exclude) const
     {
-        for (size_t i = 0; i < kBufferCount; ++i)
+        for (size_t i = 0; i < buffers_.size(); ++i)
         {
-            if (static_cast<BufferId>(i) == exclude)
+            if (slotIndexToBufferId(i) == exclude)
                 continue;
             const auto &b = buffers_[i];
             if (b.registered && b.alias_group == group &&
@@ -1204,8 +1217,8 @@ namespace llaminar2
 
     bool BufferArena::isRegistered(BufferId id) const
     {
-        auto idx = static_cast<size_t>(id);
-        if (idx >= kBufferCount)
+        const size_t idx = bufferIdSlotIndex(id);
+        if (idx >= buffers_.size())
             return false;
         return buffers_[idx].registered;
     }

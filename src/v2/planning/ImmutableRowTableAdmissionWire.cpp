@@ -13,6 +13,7 @@
  */
 #include "ImmutableRowTableAdmissionWire.h"
 #include "MemoryPlanner.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include <limits>
 #include <bit>
 #include <cmath>
@@ -514,7 +515,8 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
             const auto sparse=in.read<std::uint32_t>();
             if(sparse>in.remaining()/4u)throw std::invalid_argument("Ngram wire layout layer count exceeds its frame");
             for(std::uint32_t i=0;i<sparse;++i)layout.sparse_decoder_layers.push_back(in.read<std::uint32_t>());
-            if(!canonical_source->flash_next || layout!=*canonical_source->flash_next)
+            const auto *canonical_qfn = qwen4exp::memoryGeometry(*canonical_source);
+            if(!canonical_qfn || layout!=*canonical_qfn)
                 throw std::invalid_argument("Ngram wire provision layout disagrees with independent receiver source metadata");
             const auto instances=in.read<std::uint32_t>();
             if (instances == 0 || instances > in.remaining() / 128u)

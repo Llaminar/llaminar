@@ -14,6 +14,7 @@
 #include "execution/config/RuntimeConfig.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
+#include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "planning/ModelMemoryProfile.h"
 #include <cstddef>
 

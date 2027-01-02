@@ -8,6 +8,7 @@
 #include "Qwen4ExpPredictorResidualBinding.h"
 #include "../../../../memory/BufferArena.h"
 #include "../../../../models/GraphTypes.h"
+#include "../../../../models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../../../../tensors/TensorClasses.h"
 namespace llaminar2
 {
@@ -29,7 +30,7 @@ void Qwen4ExpPredictorResidualBinding::requireFrozenSource(const LayerGraphSourc
         source.predictorDepth() != weights.depth_index || weights.depth_index != 0)
         throw std::invalid_argument("Dense0 HC construction requires its paired shared or inline depth0 source");
     source.requireFrozenSource(weights.source_layer_index);
-    const auto &extension = weights.fa_block.flash_next;
+    const auto &extension = qwen4exp::layerWeightBindings(weights.fa_block);
     const bool forbid_indexer = source.sourcePolicy() == GraphLayerSourcePolicy::Qwen4ExpSharedPredictor;
     if ((forbid_indexer &&
          (extension.indexer.query || extension.indexer.key || extension.indexer.query_norm || extension.indexer.key_norm)) ||

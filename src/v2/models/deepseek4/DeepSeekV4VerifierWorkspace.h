@@ -9,6 +9,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4SpeculativeBankLayout.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierScratchGeometry.h"
 #include "kernels/deepseek4/DeepSeekV4RowsFlow.h"
@@ -86,7 +87,7 @@ public:
         }
         if (geometry.device.is_cuda())
         {
-            add(BufferId::DSPARK_VERIFY_ATTN_PARTIALS, 1,
+            add(deepseek4::DSPARK_VERIFY_ATTN_PARTIALS, 1,
                 quoteCUDADeepSeekV4VerifierSparsePartialFloats(geometry.maxRows, geometry.heads, geometry.headDim),
                 BufferTensorType::FP32);
         }
@@ -95,7 +96,7 @@ public:
             if (!geometry.device.is_cuda()) throw std::invalid_argument("DeepSeek-V4 verifier rows run as decode rows on CUDA only");
             // Verifier rows that write per-seat/committed banks (DeepSeekV4VerifierUndo.h) keep their descriptors and
             // replaced-state slots in one root; Hopper decode-flow rows also store per-row post/pre dataflow banks.
-            constexpr auto root = BufferId::DSPARK_VERIFY_DECODE_ROWS;
+            constexpr auto root = deepseek4::DSPARK_VERIFY_DECODE_ROWS;
             auto take = [&, at = std::size_t{0}](std::size_t bytes, std::size_t alignment) mutable {
                 at = (at + alignment - 1u) / alignment * alignment;
                 const DeepSeekV4ReplacedStateView view{root, at, bytes};
@@ -130,9 +131,9 @@ public:
             if (geometry.indexerTopK == 0)
                 throw std::invalid_argument("DeepSeek-V4 CSA verifier requires its original indexer stride");
             const auto topK = static_cast<std::size_t>(geometry.indexerTopK);
-            add(BufferId::DSPARK_VERIFY_IDX_SELECTED, rows, topK, BufferTensorType::INT32);
+            add(deepseek4::DSPARK_VERIFY_IDX_SELECTED, rows, topK, BufferTensorType::INT32);
             const auto total = quoteDeepSeekV4VerifierIndexerScoreFloats(geometry.maxRows, target.contextTokens);
-            if (total) add(BufferId::DSPARK_VERIFY_IDX_SCORES, rows, total / rows, BufferTensorType::FP32);
+            if (total) add(deepseek4::DSPARK_VERIFY_IDX_SCORES, rows, total / rows, BufferTensorType::FP32);
         }
     }
 
@@ -168,15 +169,15 @@ private:
     {
         if (!rows || !columns || rows > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t) / columns)
             throw std::overflow_error("DeepSeek-V4 verifier arena root extent");
-        entries_.push_back({id, {.name = bufferIdName(id), .role = role, .shape = {rows, columns},
+        entries_.push_back({id, {.name = deepseek4::bufferIdName(id), .role = role, .shape = {rows, columns},
                                  .tensor_type = type, .device = geometry_.device}});
     }
 
     static constexpr std::array<BufferId, static_cast<std::size_t>(DeepSeekV4PendingBank::Count)> roots_{
-        BufferId::DSPARK_VERIFY_PENDING_RAW, BufferId::DSPARK_VERIFY_PENDING_ATTN_POOL,
-        BufferId::DSPARK_VERIFY_PENDING_IDX_POOL, BufferId::DSPARK_VERIFY_PENDING_ATTN_KV,
-        BufferId::DSPARK_VERIFY_PENDING_ATTN_SCORE, BufferId::DSPARK_VERIFY_PENDING_IDX_KV,
-        BufferId::DSPARK_VERIFY_PENDING_IDX_SCORE};
+        deepseek4::DSPARK_VERIFY_PENDING_RAW, deepseek4::DSPARK_VERIFY_PENDING_ATTN_POOL,
+        deepseek4::DSPARK_VERIFY_PENDING_IDX_POOL, deepseek4::DSPARK_VERIFY_PENDING_ATTN_KV,
+        deepseek4::DSPARK_VERIFY_PENDING_ATTN_SCORE, deepseek4::DSPARK_VERIFY_PENDING_IDX_KV,
+        deepseek4::DSPARK_VERIFY_PENDING_IDX_SCORE};
     DeepSeekV4VerifierWorkspaceGeometry geometry_;
     DeepSeekV4SpeculativeBankLayout pending_;
     std::vector<DeepSeekV4ReplacedStateView> replaced_;

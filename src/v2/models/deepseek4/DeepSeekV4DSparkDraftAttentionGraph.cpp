@@ -6,6 +6,7 @@
  * Its terminal orders scratch reuse; no committed frontier is published.
  */
 #include "DeepSeekV4DSparkDraftAttentionGraph.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DSparkCPUExactProjectionStage.h"
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
@@ -50,12 +51,12 @@ public:
     DraftBlockAttentionStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         std::size_t layer, const BufferArena &arena, const std::int32_t *step, int queryRows = 0)
         : IComputeStage(owner->device()), owner_(std::move(owner)),
-          q_(root(arena, B::DSPARK_QUERY, device())), kv_(root(arena, B::DSPARK_KV, device())),
-          positions_(root(arena, B::DSPARK_POSITIONS, device())), ring_(root(arena, B::DSPARK_RING, device())),
-          out_(root(arena, B::DSPARK_ATTN, device())), decoded_(root(arena, B::DSPARK_CPU_DECODED_CONTEXT, device())),
+          q_(root(arena, deepseek4::DSPARK_QUERY, device())), kv_(root(arena, deepseek4::DSPARK_KV, device())),
+          positions_(root(arena, deepseek4::DSPARK_POSITIONS, device())), ring_(root(arena, deepseek4::DSPARK_RING, device())),
+          out_(root(arena, deepseek4::DSPARK_ATTN, device())), decoded_(root(arena, deepseek4::DSPARK_CPU_DECODED_CONTEXT, device())),
           sinks_(*owner_->stage(layer, S::AttentionSinks).tensor), ringOffset_(layer * owner_->manifest().contextLayout().stageBytes()),
           scale_(1.f / std::sqrt(static_cast<float>(owner_->manifest().kvFormat().headDim))), step_(step),
-          pending_(step ? &root(arena, B::NEXTN_PENDING_RAW, device()) : nullptr),
+          pending_(step ? &root(arena, deepseek4::NEXTN_PENDING_RAW, device()) : nullptr),
           queryRows_(queryRows > 0 ? queryRows : owner_->manifest().blockSize())
     {
         require((owner_->manifest().method() == DrafterMethod::LearnedNextN) == (step_ != nullptr),
@@ -102,7 +103,9 @@ public:
     CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
     { return device().is_cpu() ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None; }
     /** @return Base attention category; this stage has a distinct draft-only name and contract. */
-    ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+    /** @return Specific DeepSeek-V4 sparse attention stage label. */
+    const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
     /** @return Fixed noncausal draft attention stage. */
     std::string name() const override { return "dspark_block_attention"; }
     /** @return Only the prepared CPU participant may execute this stage. */
@@ -111,11 +114,11 @@ public:
     StageBufferContract bufferContract() const override
     {
         StageBufferContract result;
-        result.addInput(B::DSPARK_QUERY, "FP32").addInput(B::DSPARK_KV, "FP32")
-            .addInput(B::DSPARK_POSITIONS, "INT32").addInput(B::DSPARK_RING, "INT32");
+        result.addInput(deepseek4::DSPARK_QUERY, "FP32").addInput(deepseek4::DSPARK_KV, "FP32")
+            .addInput(deepseek4::DSPARK_POSITIONS, "INT32").addInput(deepseek4::DSPARK_RING, "INT32");
         result.addWeight(&sinks_);
-        result.addOutput(B::DSPARK_ATTN, "FP32").addOutput(B::DSPARK_CPU_DECODED_CONTEXT, "FP32");
-        if (pending_) result.addPreallocatedInOut(B::NEXTN_PENDING_RAW, "INT32");
+        result.addOutput(deepseek4::DSPARK_ATTN, "FP32").addOutput(deepseek4::DSPARK_CPU_DECODED_CONTEXT, "FP32");
+        if (pending_) result.addPreallocatedInOut(deepseek4::NEXTN_PENDING_RAW, "INT32");
         return result;
     }
 
@@ -150,18 +153,18 @@ std::array<GraphArenaStorageEntry, 13> makeDSparkCPUDraftAttentionWorkspace(
     const auto rows = static_cast<std::size_t>(m.blockSize());
     const auto d = static_cast<std::size_t>(m.kvFormat().headDim);
     const auto make = [&](BufferId id, std::size_t n, std::size_t width, BufferTensorType type, BufferRole role) -> GraphArenaStorageEntry {
-        return {id, {.name = bufferIdName(id), .role = role, .shape = {n, width}, .tensor_type = type, .device = device}};
+        return {id, {.name = deepseek4::bufferIdName(id), .role = role, .shape = {n, width}, .tensor_type = type, .device = device}};
     };
     const auto scratch = [&](BufferId id, std::size_t width) {
         return make(id, rows, width, BufferTensorType::FP32, BufferRole::SCRATCH);
     };
-    return {make(B::DSPARK_TRUNK, rows, g.hcWidth, BufferTensorType::FP32, BufferRole::INOUT),
-        make(B::DSPARK_POSITIONS, rows, 1, BufferTensorType::INT32, BufferRole::INOUT),
-        scratch(B::DSPARK_HC_MIX, g.hcMix), scratch(B::DSPARK_HC_POST, g.hc), scratch(B::DSPARK_HC_COMB, g.hc * g.hc),
-        scratch(B::DSPARK_NORMALIZED, m.hidden()), scratch(B::DSPARK_QUERY_RANK, g.queryRank),
-        scratch(B::DSPARK_QUERY, g.queryWidth), scratch(B::DSPARK_KV, d), scratch(B::DSPARK_ATTN, g.queryWidth),
-        scratch(B::DSPARK_OUT_RANK, g.outputWidth), scratch(B::DSPARK_OUT, m.hidden()),
-        make(B::DSPARK_CPU_DECODED_CONTEXT, m.window(), d, BufferTensorType::FP32, BufferRole::SCRATCH)};
+    return {make(deepseek4::DSPARK_TRUNK, rows, g.hcWidth, BufferTensorType::FP32, BufferRole::INOUT),
+        make(deepseek4::DSPARK_POSITIONS, rows, 1, BufferTensorType::INT32, BufferRole::INOUT),
+        scratch(deepseek4::DSPARK_HC_MIX, g.hcMix), scratch(deepseek4::DSPARK_HC_POST, g.hc), scratch(deepseek4::DSPARK_HC_COMB, g.hc * g.hc),
+        scratch(deepseek4::DSPARK_NORMALIZED, m.hidden()), scratch(deepseek4::DSPARK_QUERY_RANK, g.queryRank),
+        scratch(deepseek4::DSPARK_QUERY, g.queryWidth), scratch(deepseek4::DSPARK_KV, d), scratch(deepseek4::DSPARK_ATTN, g.queryWidth),
+        scratch(deepseek4::DSPARK_OUT_RANK, g.outputWidth), scratch(deepseek4::DSPARK_OUT, m.hidden()),
+        make(deepseek4::DSPARK_CPU_DECODED_CONTEXT, m.window(), d, BufferTensorType::FP32, BufferRole::SCRATCH)};
 }
 
 std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std::string &predecessor,
@@ -179,7 +182,7 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
     const int liveQueryRows = (terminalQueryRows > 0 && !step) ? terminalQueryRows : rows;
     require(liveQueryRows > 0 && liveQueryRows <= rows, "terminal query rows must lie in [1, blockSize]");
     const auto inventory = makeDSparkCPUDraftAttentionWorkspace(m, device);
-    const auto &ring = root(arena, B::DSPARK_RING, device);
+    const auto &ring = root(arena, deepseek4::DSPARK_RING, device);
     require(ring.native_type() == TensorType::INT32 && ring.size_bytes() == m.contextLayout().ringBytes(),
             "draft attention must consume its original complete committed ring");
     for (const auto &[id, spec] : inventory)
@@ -190,11 +193,11 @@ std::string DSparkCPUDraftAttentionGraph::append(ComputeGraph &graph, const std:
                 "draft attention arena does not match the admitted workspace");
     }
     const auto f = [&](BufferId id) { return FloatBinding(root(arena, id, device), id); };
-    const IntInput positions{root(arena, B::DSPARK_POSITIONS, device), B::DSPARK_POSITIONS};
-    const auto trunk = f(B::DSPARK_TRUNK), post = f(B::DSPARK_HC_POST), comb = f(B::DSPARK_HC_COMB);
-    const auto mixes = f(B::DSPARK_HC_MIX), normalized = f(B::DSPARK_NORMALIZED), queryRank = f(B::DSPARK_QUERY_RANK);
-    const auto queries = f(B::DSPARK_QUERY), kv = f(B::DSPARK_KV), attended = f(B::DSPARK_ATTN);
-    const auto outputRank = f(B::DSPARK_OUT_RANK), output = f(B::DSPARK_OUT);
+    const IntInput positions{root(arena, deepseek4::DSPARK_POSITIONS, device), deepseek4::DSPARK_POSITIONS};
+    const auto trunk = f(deepseek4::DSPARK_TRUNK), post = f(deepseek4::DSPARK_HC_POST), comb = f(deepseek4::DSPARK_HC_COMB);
+    const auto mixes = f(deepseek4::DSPARK_HC_MIX), normalized = f(deepseek4::DSPARK_NORMALIZED), queryRank = f(deepseek4::DSPARK_QUERY_RANK);
+    const auto queries = f(deepseek4::DSPARK_QUERY), kv = f(deepseek4::DSPARK_KV), attended = f(deepseek4::DSPARK_ATTN);
+    const auto outputRank = f(deepseek4::DSPARK_OUT_RANK), output = f(deepseek4::DSPARK_OUT);
     const auto add = [&](const char *name, std::unique_ptr<IComputeStage> stage, std::initializer_list<std::string> deps) {
         const auto node = prefix + name;
         graph.addNode(node, std::move(stage), device);

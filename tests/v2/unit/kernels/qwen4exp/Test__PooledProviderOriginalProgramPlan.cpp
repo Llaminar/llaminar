@@ -46,6 +46,7 @@
 #include "fixtures/backends/PreparedNativeLookupFixtureReplayAccess.h"
 #include "fixtures/backends/NativeOrderingEventGroupReplayAccess.h"
 #include "mocks/MockWorkerGPUContext.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {namespace {
 namespace q=qwen4exp;namespace n=q::pooled_native;namespace p=n::p;
 #include "integration/kernels/qwen4exp/PooledImmutableProviderReplay.inc"

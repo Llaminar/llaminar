@@ -764,7 +764,8 @@ namespace
             }
         }
 
-        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_QSA_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "QWEN4EXP_QSA_ATTENTION"; }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return admission_.has_value(); }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }

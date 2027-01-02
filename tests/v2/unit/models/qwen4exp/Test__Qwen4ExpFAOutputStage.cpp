@@ -7,6 +7,7 @@
  * context. Native counted query descriptors belong to the explicit backend cases.
  */
 #include "../../../utils/Qwen4ExpFAOutputStageFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include <gtest/gtest.h>
 #include <array>
 using namespace llaminar2;
@@ -31,9 +32,11 @@ TEST(Qwen4ExpFAOutputStage, CPUCompactUsesRealPreparedSourceAndIndependentPolicy
         {
             input.sequence_lengths = explicit_lengths ? &lengths : nullptr;
             auto config = source.source.config;
-            config.qfn_hc_up_activation = hc;
-            config.qfn_gdn_output_activation = gdn;
-            config.qfn_fa_output_activation = fa;
+            qwen4exp::updateGraphExtension(config, [&](auto &ext) {
+                ext.hc_up_activation = hc;
+                ext.gdn_output_activation = gdn;
+                ext.fa_output_activation = fa;
+            });
             auto builder = source.builder(config);
             ComputeGraph graph;
             activation.addProducer(graph, rows, DeviceId::cpu());

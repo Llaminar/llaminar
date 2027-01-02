@@ -219,6 +219,7 @@ public:
     bool matchesNgramHashOutput(const TensorBase* root,BufferId buffer,std::size_t offset,std::size_t bytes,std::uint64_t nextWindowIdentity=0)const noexcept;
     /** @brief Return the semantic operation tag without inspecting live device state. */
     ComputeStageType type() const override;
+    const char *stageTypeName() const override;
     /** @brief Distinguish an additional captured diagnostic input view from ordinary normalization. */
     uint64_t graphCaptureVariantSignature() const override;
     /**

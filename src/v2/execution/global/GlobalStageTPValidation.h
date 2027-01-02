@@ -11,6 +11,7 @@
 #pragma once
 #include "config/TPPPValidator.h"
 #include "models/ModelCapabilities.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "OriginalPipelineStageDomain.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"

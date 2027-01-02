@@ -7,6 +7,8 @@
  */
 #pragma once
 #include "models/GraphTypes.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include <array>
@@ -21,7 +23,7 @@ namespace llaminar2::test
 inline void admitQwen4ExpTestTable(GraphConfig &model,
     ImmutableRowStoragePreference requested = ImmutableRowStoragePreference::RAM)
 {
-    const auto geometry = Qwen4ExpMemoryGeometry::fromConfig(*model.flash_next);
+    const auto geometry = Qwen4ExpMemoryGeometry::fromConfig(*qwen4exp::config(model));
     const int ple = static_cast<int>(geometry.ple_decoder_layer);
     if (ple < model.pp_layer_offset || ple >= model.pp_layer_offset + model.n_layers) return;
     constexpr std::size_t capacity = std::size_t{1} << 40;

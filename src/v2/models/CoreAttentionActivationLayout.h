@@ -3,6 +3,7 @@
 #include "backends/DeviceId.h"
 #include "memory/BufferId.h"
 #include "models/AttentionStateOwner.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 #include <stdexcept>
 
@@ -26,7 +27,7 @@ struct CoreAttentionActivationLayout
     case AttentionStateOwner::ModelBanks:
         // DeepSeek-V4 is the original model-bank authority. Retain the
         // existing core declaration for the unqualified CPU/ROCm modes.
-        if (device.is_cuda()) return {BufferId::DSV4_Q, BufferId::DSV4_ATTN};
+        if (device.is_cuda()) return {deepseek4::DSV4_Q, deepseek4::DSV4_ATTN};
         return {BufferId::Q_PROJ, BufferId::ATTN_OUTPUT};
     }
     throw std::invalid_argument("Unknown core attention activation ownership");
@@ -38,7 +39,7 @@ struct CoreAttentionActivationLayout
 {
     if (layout.query == BufferId::Q_PROJ && layout.output == BufferId::ATTN_OUTPUT)
         return has_root(layout.query) && has_root(layout.output);
-    if (layout.query == BufferId::DSV4_Q && layout.output == BufferId::DSV4_ATTN)
+    if (layout.query == deepseek4::DSV4_Q && layout.output == deepseek4::DSV4_ATTN)
         return !has_root(BufferId::Q_PROJ) && !has_root(BufferId::ATTN_OUTPUT) &&
             has_root(layout.query) && has_root(layout.output);
     throw std::invalid_argument("Unknown core attention activation root pair");

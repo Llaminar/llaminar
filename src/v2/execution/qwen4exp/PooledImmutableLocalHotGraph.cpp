@@ -17,6 +17,7 @@
 #include "execution/compute_stages/stages/qwen4exp/PooledImmutableSourcePhaseStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "kernels/qwen4exp/PooledImmutableLocalHotTransportKernels.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <algorithm>
 #include <set>
 namespace llaminar2 {
@@ -153,7 +154,7 @@ public:
         require();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Compact native capture identity changed");
         binding_->enqueue(gpuExecution().nativeStream());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return CollectiveGraphCaptureAuthority::RuntimeBackend;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
@@ -235,7 +236,7 @@ public:
         }
         execution.publish(control_.owner());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
@@ -360,7 +361,7 @@ public:
         }
         execution.publish(control_.owner());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
@@ -403,9 +404,9 @@ auto sourceRoots(const q::PooledImmutableSourcePreparedStorage& storage)
     q::PooledImmutableNativeRoots owner{};if(storage.geometry().parameters().local_owner!=q::adaptive_lookup::None)owner=storage.owner()->roots();
     const auto source=storage.roots(),coordinator=storage.coordinator()->roots();
     return std::array<std::pair<BufferId,std::shared_ptr<TensorBase>>,8>{{
-        {BufferId::QFN_POOLED_SOURCE_FRAME,source.frame},{BufferId::QFN_POOLED_SOURCE_NATIVE,source.native},
-        {BufferId::QFN_POOLED_OWNER_CACHE,owner.cache},{BufferId::QFN_POOLED_OWNER_FRAME,owner.frame},{BufferId::QFN_POOLED_OWNER_NATIVE,owner.native},
-        {BufferId::QFN_POOLED_COORDINATOR_POLICY,coordinator.cache},{BufferId::QFN_POOLED_COORDINATOR_FRAME,coordinator.frame},{BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator.native}}};
+        {qwen4exp::QFN_POOLED_SOURCE_FRAME,source.frame},{qwen4exp::QFN_POOLED_SOURCE_NATIVE,source.native},
+        {qwen4exp::QFN_POOLED_OWNER_CACHE,owner.cache},{qwen4exp::QFN_POOLED_OWNER_FRAME,owner.frame},{qwen4exp::QFN_POOLED_OWNER_NATIVE,owner.native},
+        {qwen4exp::QFN_POOLED_COORDINATOR_POLICY,coordinator.cache},{qwen4exp::QFN_POOLED_COORDINATOR_FRAME,coordinator.frame},{qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator.native}}};
 }
 /** @brief Native-only actual source reader; no expanded FP32 destination exists. */
 class CompactPack final:public IComputeStage {
@@ -427,7 +428,7 @@ public:
         boundary->pooledKernels().enqueueCompactNativePack(*boundary->pooledStorage(),control_,pack_,execution.nativeStream());
         execution.publish(control_.owner());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}

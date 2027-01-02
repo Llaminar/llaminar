@@ -14,6 +14,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/ResolvedRankOrchestration.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "utils/SyntheticPlanningFixtureRegistration.h"
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "execution/global/GlobalStageTPValidation.h"
@@ -359,7 +360,7 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
     plan.routed_tiers.emplace_back().domain = "tp";
 
     ModelMemoryProfile source;
-    source.flash_next.emplace();
+    qwen4exp::setMemoryGeometry(source, {});
     source.d_model = 2560;
     source.expert_count = 512;
     source.expert_used_count = 10;
@@ -397,11 +398,11 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
     plan.shared_expert_domain = "remote";
     EXPECT_EQ(select(), Policy::GFX906MI50);
     plan.shared_expert_domain = "tp";
-    source.flash_next.reset();
+    source.model_geometry.reset();
     EXPECT_EQ(select(), Policy::GFX906MI50);
 
     // Bind the actual named, stationary single-tier authority before admission.
-    source.flash_next.emplace();
+    qwen4exp::setMemoryGeometry(source, {});
     source.architecture = "qwen4exp";
     source.n_layers = 48;
     source.n_heads = 24;
@@ -434,7 +435,9 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
     // head boundaries before publishing any TP proposal.
     for (int layer = 3; layer < source.n_layers; layer += 4)
     {
-        source.flash_next->sparse_decoder_layers.push_back(layer);
+        qwen4exp::updatePlanningGeometry(source, [&](auto &pg) {
+            pg.geometry.sparse_decoder_layers.push_back(layer);
+        });
         for (const auto *role : {"attn_k.weight", "attn_v.weight"})
             source.tensors.push_back({
                 .name = "blk." + std::to_string(layer) + "." + role,
@@ -1592,7 +1595,7 @@ TEST(ResolvedRankOrchestration, FlexibleMultiBackendTopologyCountsAdmissionContr
 {
     using Policy = LocalGPUExpertKernelPolicy;
     ModelMemoryProfile profile;
-    profile.flash_next.emplace();
+    qwen4exp::setMemoryGeometry(profile, {});
     profile.d_model = 2560;
     profile.expert_count = 512;
     profile.expert_used_count = 10;

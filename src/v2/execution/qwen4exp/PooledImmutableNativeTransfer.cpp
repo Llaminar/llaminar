@@ -69,7 +69,7 @@ void PooledNativeTransferSpan::require(DeviceId device, std::size_t alignment) c
         if (!owner) throw std::invalid_argument("Native pooled span lost its original physical owner");
         using Owner = std::decay_t<decltype(owner)>;
         if constexpr (std::is_same_v<Owner, std::shared_ptr<TensorBase>>) {
-            if ((role_ && *role_ >= BufferId::_COUNT) || owner->transferStorageOwner() != owner.get() || owner->is_view() ||
+            if ((role_ && !isValidBufferId(*role_)) || owner->transferStorageOwner() != owner.get() || owner->is_view() ||
                 offset_ > owner->size_bytes() || bytes_ > owner->size_bytes() - offset_ ||
                 (owner->current_device() && owner->current_device() != device))
                 throw std::invalid_argument("Native pooled span changed its original canonical tensor role/subrange");

@@ -229,7 +229,7 @@ public:
     bool supportsBackend(ComputeBackendType backend)const override
     {return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
     /** @brief Identify unchanged native gather arithmetic in execution diagnostics. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_NGRAM_LOOKUP;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP;}
     /** @brief Expose only explicitly bound original native output metadata for snapshot qualification. */
     StageDumpInfo buildDumpInfoImpl()const override{
         StageDumpInfo info;

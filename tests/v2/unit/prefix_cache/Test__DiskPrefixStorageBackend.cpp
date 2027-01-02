@@ -17,6 +17,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 #endif
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
@@ -3129,7 +3130,9 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCro
             config.max_seq_len = 512;
             config.max_activation_rows = 64;
             config.max_request_count = 1;
-            config.deepseek4_head_mix_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands;
+            deepseek4::updateGraphExtension(config, [](auto &ext) {
+                ext.head_mix_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands;
+            });
             DeepSeekV4Graph graph(config);
             PrefixFingerprintMaterial material;
             static_cast<const IGraphBuilder &>(graph).appendPrefixCacheFingerprintMaterial(material);

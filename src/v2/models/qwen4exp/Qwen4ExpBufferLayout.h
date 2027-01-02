@@ -10,6 +10,7 @@
 #include "../../memory/BufferId.h"
 #include "../../kernels/qwen4exp/QwenSparseAttentionArithmetic.h"
 #include "../../execution/local_execution/graph/GraphSchema.h"
+#include "Qwen4ExpMemoryGeometry.h"
 #include "../../planning/ModelMemoryProfile.h"
 #include "../../loaders/ImmutableRowTablePolicy.h"
 #include <optional>

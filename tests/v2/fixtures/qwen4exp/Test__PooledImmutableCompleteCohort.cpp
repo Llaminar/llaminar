@@ -27,6 +27,7 @@
 #include "execution/local_execution/graph/DeviceGraphCaptureController.h"
 #include "../../utils/CompiledGPUBackends.h"
 #include <chrono>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 /** @brief Context identity only; every data/API operation remains unavailable to this host proof. */
 class CohortContext final:public IGPUDeviceContext {
@@ -170,7 +171,7 @@ struct CohortCase {
             if(i==local)readers.emplace_back(c.localBinding);
             else readers.emplace_back(q::PooledImmutableCapturedReadWave::bind(std::get<std::shared_ptr<const q::PooledImmutableCapturedPublicationWave>>(ready.owners[i]),c.memory));
         }
-        const auto read=appendPooledReadCoordinator(c.graph,c.arena,ready,readers,{c.readOutput,BufferId::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)},"read","actual_output");
+        const auto read=appendPooledReadCoordinator(c.graph,c.arena,ready,readers,{c.readOutput,qwen4exp::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)},"read","actual_output");
         std::vector<q::PooledImmutableRetirementParticipant> members;
         for(size_t i=0;i<readers.size();++i) {
             if(i==local)members.emplace_back(c.localBinding);

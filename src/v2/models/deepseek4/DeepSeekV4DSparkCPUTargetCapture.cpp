@@ -3,6 +3,7 @@
  * @brief Capture the exact manifested feature slice without owning target state or copying the trunk.
  */
 #include "DeepSeekV4DSparkCPUTargetCapture.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "execution/local_execution/graph/PreparedStorageSeal.h"
@@ -27,7 +28,7 @@ void require(bool valid, const char *why)
 /** @brief Check an original contiguous FP32 tensor and sufficient row prefix. */
 void requireRoot(const FloatBinding &b, DeviceId device, int rows, std::size_t width)
 {
-    require(b.tensor && b.tensor->home_device() == device && b.tensor->raw_data() && b.buffer < BufferId::_COUNT &&
+    require(b.tensor && b.tensor->home_device() == device && b.tensor->raw_data() && isValidBufferId(b.buffer) &&
         b.tensor->native_type() == TensorType::FP32 && b.byteOffset == 0 && b.tensor->shape().size() == 2 &&
         b.tensor->shape()[0] >= static_cast<std::size_t>(rows) && b.tensor->shape()[1] == width &&
         static_cast<std::size_t>(rows) <= b.tensor->size_bytes() / sizeof(float) / width,
@@ -137,7 +138,7 @@ std::string appendDSparkCPUTargetHCCapture(ComputeGraph &graph, int layer,
     const int kept = retention == DSparkCPUCaptureRows::CommittedSuffix ? std::min(rows, manifest.captureRows()) : rows;
     requireRoot(trunk, device, rows, static_cast<std::size_t>(hc) * hidden);
     requireRoot(capture, device, kept, manifest.captureWidth());
-    require(trunk.buffer != capture.buffer && trunk.tensor != capture.tensor && capture.buffer == BufferId::DSPARK_CONTEXT_CAPTURE,
+    require(trunk.buffer != capture.buffer && trunk.tensor != capture.tensor && capture.buffer == deepseek4::DSPARK_CONTEXT_CAPTURE,
         "HC tape must write only its original disjoint capture root");
     const auto name = "layer" + std::to_string(layer) + "_dspark_cpu_hc_capture";
     graph.addNode(name, std::make_unique<TargetHCTap>(device, rows, kept, hc, hidden, static_cast<int>(layers.size()),

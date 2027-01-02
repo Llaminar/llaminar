@@ -10,7 +10,9 @@
 #include "kernels/qwen4exp/QwenSparseAttention.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
@@ -540,7 +542,7 @@ namespace llaminar2
     std::optional<std::size_t> DeviceGraphOrchestrator::retainedExactPrefillCacheEntries() const
     {
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
+        const bool mapped = graph_builder_ && deepseek4::config(graph_builder_->config()) &&
             deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
         if ((!mapped && (!placement || !placement->fixedHeadPipeline())) || !serving_graph_family_plan_)
             return std::nullopt;
@@ -617,7 +619,7 @@ namespace llaminar2
         }
         if (pipeline_forward_edges_ && pipeline_forward_edges_->fixedHeadPLEConsumer())
             build_input.fixed_head_pipeline_port = pipeline_forward_edges_->fixedHeadPLEConsumer();
-        if (graph_builder_ && (graph_builder_->config().ngram_replicated_ple_cohort || build_input.fixed_head_pipeline_port))
+        if (graph_builder_ && (qwen4exp::graphExtensionOrDefault(graph_builder_->config()).replicated_ple_cohort || build_input.fixed_head_pipeline_port))
             build_input.replicated_ple_query = fixedHeadPLEQuery(build_input);
         auto session = buildGraph().forInput(build_input);
 
@@ -2501,6 +2503,9 @@ namespace llaminar2
                 }
             } });
 
+        state_.reset_zero_extension_buffers =
+            graph_builder_ ? graph_builder_->resetZeroExtensionBufferIds() : std::vector<BufferId>{};
+
         // Delegate core activation root authentication to the graph builder's
         // typed contract so fragmented per-op graphs and persistent megakernel
         // graphs each validate their exact live roots without placeholder slots.
@@ -2582,8 +2587,9 @@ namespace llaminar2
             // With tensor parallelism the pages of a participant hold the heads of its shard.
             const int kv_heads = config.qkv_column_parallel ? config.local_n_kv_heads : config.n_kv_heads;
             const auto &sections = packed.pool_geometry.page.sections;
+            const bool is_qfn = qwen4exp::config(config) != nullptr;
             const bool same_pages = own_state ? sections == own_state->sections && !packed.forward_workspaces->heads
-                : sections.size() == static_cast<std::size_t>(attention_layers) * (config.flash_next ? 2 : 1) &&
+                : sections.size() == static_cast<std::size_t>(attention_layers) * (is_qfn ? 2 : 1) &&
                   packed.forward_workspaces->heads == kv_heads &&
                   packed.forward_workspaces->dimension == config.head_dim;
             // Routed experts need no seat state: one participant holds every
@@ -2591,7 +2597,7 @@ namespace llaminar2
             // shifted history in a second page class owned by the serving
             // seats, and a verifier leaves the recurrent bank unchanged.
             if (!device.is_cpu() || !packed.forward_workspaces ||
-                (!whole && (own_state || config.flash_next || retainsMTPGraphCapacity(config.mtp))) ||
+                (!whole && (own_state || is_qfn || retainsMTPGraphCapacity(config.mtp))) ||
                 (hybrid && config.prefix_cache.enabled) ||
                 packed.forward_workspaces->seats != static_cast<std::size_t>(batch_size) ||
                 (attention_layers <= 0 && !own_state) || !same_pages)
@@ -2626,9 +2632,10 @@ namespace llaminar2
         else if (gpu_serving_ && gpu_serving_->pages.layers.empty())
         {
             const auto state = [&]() -> std::optional<ModelServingState> {
-                if (!config.deepseek_v4) return std::nullopt;
-                auto geom = DeepSeekV4MemoryGeometry::fromConfig(*config.deepseek_v4)
-                    .withIndexerStorage(deepseek4::indexerStorage(config.deepseek_v4_routed_prefill_arithmetic));
+                const auto *ds_ext = deepseek4::graphExtension(config);
+                if (!ds_ext || !ds_ext->config) return std::nullopt;
+                auto geom = DeepSeekV4MemoryGeometry::fromConfig(*ds_ext->config)
+                    .withIndexerStorage(deepseek4::indexerStorage(ds_ext->routed_prefill_arithmetic));
                 if (dspark_cuda_cold_ && gpu_serving_->block_drafts)
                 {
                     const auto &m = dspark_cuda_cold_->weights().manifest();
@@ -2662,13 +2669,13 @@ namespace llaminar2
             if (config.hasRecurrentLayers())
             {
                 GPUServingSparseSeatState sparse{};
-                if (config.flash_next)
+                if (const auto &qfn_cfg = qwen4exp::config(config))
                 {
-                    const auto &mixers = config.flash_next->mixers();
-                    const auto &ngrams = config.flash_next->ngrams();
-                    const auto main_layers = static_cast<std::ptrdiff_t>(config.flash_next->mainLayers());
+                    const auto &mixers = qfn_cfg->mixers();
+                    const auto &ngrams = qfn_cfg->ngrams();
+                    const auto main_layers = static_cast<std::ptrdiff_t>(qfn_cfg->mainLayers());
                     sparse.sparse_layers = static_cast<int>(std::count(mixers.begin(), mixers.begin() + main_layers, Qwen4ExpMixer::SparseAttention));
-                    sparse.pool_size = static_cast<int>(config.flash_next->sparseAttention().compression_ratio);
+                    sparse.pool_size = static_cast<int>(qfn_cfg->sparseAttention().compression_ratio);
                     sparse.index_dim = qwen4exp::QwenSparseIndexDim;
                     sparse.residual_width = config.residualWidth();
                     sparse.ple_conv_history = static_cast<int>(ngrams.convolution_history);

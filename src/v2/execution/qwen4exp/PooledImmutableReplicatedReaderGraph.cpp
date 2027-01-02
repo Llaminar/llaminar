@@ -180,7 +180,7 @@ public:
     }
     /** @return Actual output validation is the reader's original semantic PLE gather. */
     ComputeStageType type() const override
-    { return action_ == rr::Action::AcknowledgeResult ? ComputeStageType::QWEN4EXP_NGRAM_LOOKUP : ComputeStageType::QWEN4EXP_POOLED_SOURCE_PHASE; }
+    { return action_ == rr::Action::AcknowledgeResult ? ComputeStageType::IMMUTABLE_LOOKUP : ComputeStageType::IMMUTABLE_LOOKUP_SOURCE_PHASE; }
     std::string name() const override { return "PooledImmutableReplicatedReaderPhase"; }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
     bool supportsPaddedPrefillRealLengthContract() const override { return true; }
@@ -355,7 +355,7 @@ public:
             execution.publish(output_.root.get());
         return true;
     }
-    ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER; }
+    ComputeStageType type() const override { return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER; }
     /** @return An actual native endpoint, independent of NCCL/RCCL collective capture eligibility. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
     { return CollectiveGraphCaptureAuthority::RuntimeBackend; }

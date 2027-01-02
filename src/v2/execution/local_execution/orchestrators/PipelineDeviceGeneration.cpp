@@ -26,6 +26,7 @@
 #include "Qwen4ExpFixedHeadPipelinePort.h"
 #include "execution/qwen4exp/FixedHeadPipelineTerminalEvidence.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "loaders/ResolvedImmutableRowTablePlacement.h"
 #include "PipelineActivationFanout.h"
 #include "DeviceGraphOrchestrator.h"
@@ -1484,10 +1485,11 @@ bool PipelineDeviceGeneration::prepareServing(const ServingGraphFamilyMaterializ
             const auto &first = *stages_.front();
             const auto &config = first.graph_builder_->config();
             const auto &placement = config.ngram_table_placement;
-            if (!collective_ || !pipeline_inventory_ || !config.flash_next || !placement ||
+            const auto &qfn_cfg = qwen4exp::config(config);
+            if (!collective_ || !pipeline_inventory_ || !qfn_cfg || !placement ||
                 transport_ != Transport::NativeDomains)
                 throw std::logic_error("Fixed PLE native pipeline lost its original admitted graph source");
-            const auto &ngram = config.flash_next->ngrams();
+            const auto &ngram = qfn_cfg->ngrams();
             if (ngram.table.dimensions.size() != 2 || ngram.heads != qwen4exp::kNgramHeads ||
                 ngram.head_offsets.size() != qwen4exp::kNgramHeads ||
                 ngram.head_vocab_sizes.size() != qwen4exp::kNgramHeads ||

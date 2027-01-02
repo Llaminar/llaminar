@@ -538,7 +538,7 @@ namespace llaminar2
             !expected_device_ptr)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Cannot publish prepared arena graph input"
-                      << " buffer=" << bufferIdName(id)
+                      << " buffer=" << (arena_ ? arena_->bufferName(id) : bufferIdName(id))
                       << " producer=" << (producer ? producer : "unknown")
                       << " device=" << device.toString()
                       << " stream=" << producer_stream
@@ -552,7 +552,7 @@ namespace llaminar2
             arena_device_ptr != expected_device_ptr)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Raw graph-input producer no longer targets its arena binding"
-                      << " buffer=" << bufferIdName(id)
+                      << " buffer=" << arena_->bufferName(id)
                       << " producer=" << (producer ? producer : "unknown")
                       << " device=" << device.toString()
                       << " expected_ptr=" << expected_device_ptr
@@ -567,7 +567,7 @@ namespace llaminar2
         catch (const std::exception &e)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Failed to publish prepared arena graph input"
-                      << " buffer=" << bufferIdName(id)
+                      << " buffer=" << arena_->bufferName(id)
                       << " producer=" << (producer ? producer : "unknown")
                       << " device=" << device.toString()
                       << " error=" << e.what());

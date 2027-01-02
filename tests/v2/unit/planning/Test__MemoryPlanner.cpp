@@ -21,6 +21,7 @@
 #include "execution/mtp/MTPForwardConstruction.h"
 #include "execution/serving/CPUServingMTPState.h"
 #include "models/qwen/LayerGraphIdentity.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include <gtest/gtest.h>
 #include "planning/MemoryPlanner.h"
 #include "memory/CPUStorageRoot.h"
@@ -4737,7 +4738,7 @@ TEST(Test__MemoryPlanner, NgramStorageHasOneExactHostOwnerAcrossGpuParticipants)
         EXPECT_EQ(plan.physicalPlan().find({0,DeviceId{DeviceType::CPU,1}}),nullptr);
         final=std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.physicalPlan());
         EXPECT_EQ(host->bytes(PhysicalMemoryOwner::ImmutableTableStorage),
-            ImmutableRowTable::physicalBytesForNativeExtent(profile.flash_next->ple_table_native_bytes,
+            ImmutableRowTable::physicalBytesForNativeExtent(qwen4exp::memoryGeometry(profile)->ple_table_native_bytes,
                 selected.placement->storagePolicy()));
         const auto selected_mismatch=selected.physical_plan.requiredFootprintMismatch(plan.physicalPlan());
         const auto resolved_mismatch=plan.physicalPlan().requiredFootprintMismatch(selected.physical_plan);
@@ -4872,7 +4873,7 @@ TEST(Test__MemoryPlanner, NgramVRAMEligibilityUsesEachOriginalUploadGeometry)
     DevicePlanConfig first;
     first.world_rank=0;first.device=DeviceId::cuda(0);first.max_seq_len=64;first.device_total_bytes=64ull<<30;
     first.device_free_bytes=60ull<<30;first.associated_host_memory=PhysicalMemoryResource{0,DeviceId::cpu(),128ull<<30,120ull<<30};
-    const auto row=static_cast<std::size_t>(profile.flash_next->ple_table_row_bytes);
+    const auto row=static_cast<std::size_t>(qwen4exp::memoryGeometry(profile)->ple_table_row_bytes);
     const auto wide=resolveGPUWeightLoadMemoryGeometry(row+4096,{.staging_stream_count=1,.staging_budget_bytes=4096});
     first.ordinary_weight_load_geometry=wide;
     first.weight_load_staging={wide.staging_bytes,wide.host_staging_bytes};
@@ -5443,10 +5444,13 @@ TEST(Test__MemoryPlanner, SparseQueryProfileProjectionExcludesPredictorOnlyLayer
     profile.n_layers = 4;
     profile.mtp_layer_count = 1;
     EXPECT_EQ(profile.sparseQueryProgramCount(), 1u);
-    profile.flash_next.emplace();
-    profile.flash_next->sparse_decoder_layers = {4};
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) {
+        pg.geometry.sparse_decoder_layers = {4};
+    });
     EXPECT_EQ(profile.sparseQueryProgramCount(), 1u); // Predictor-only sparse geometry is not a main program.
-    profile.flash_next->sparse_decoder_layers = {3, 4};
+    qwen4exp::updatePlanningGeometry(profile, [](auto &pg) {
+        pg.geometry.sparse_decoder_layers = {3, 4};
+    });
     EXPECT_EQ(profile.sparseQueryProgramCount(), 2u);
     profile.n_layers = -1;
     EXPECT_THROW(profile.sparseQueryProgramCount(), std::invalid_argument);

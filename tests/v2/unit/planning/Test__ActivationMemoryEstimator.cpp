@@ -13,6 +13,7 @@
 #include "kernels/gdn/GDNPreparedQK.h"
 #include "memory/BufferArena.h"
 #include "memory/GraphArenaStorageLayout.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <string>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 using namespace llaminar2;
 
@@ -41,9 +43,9 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4NativeRouteArenaUsesOriginalFrag
     profile.expert_count = 256;
     profile.expert_used_count = 6;
     profile.expert_shared_feed_forward_length = 2048;
-    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
-        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
-    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+    deepseek4::setMemoryGeometry(profile, DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64});
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 2)
         .bindParticipants({DeviceId::cuda(0), DeviceId::cuda(1)}, 2048, profile.vocab_size);
     const auto bytes = [](const GraphArenaStorageLayout &layout, BufferId id) -> size_t {
         const auto roots = layout.entries();
@@ -150,8 +152,8 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4ModelAttentionDeclaresExactCoreR
     const auto cuda = DeviceId::cuda(0);
     const auto expected = coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, cuda);
     const auto generic = coreAttentionActivationLayout(AttentionStateOwner::KVCache, cuda);
-    EXPECT_EQ(expected.query, BufferId::DSV4_Q);
-    EXPECT_EQ(expected.output, BufferId::DSV4_ATTN);
+    EXPECT_EQ(expected.query, deepseek4::DSV4_Q);
+    EXPECT_EQ(expected.output, deepseek4::DSV4_ATTN);
     for (const auto device : {DeviceId::cpu(), DeviceId::rocm(0)})
     {
         const auto other = coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, device);
@@ -174,9 +176,9 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4ModelAttentionDeclaresExactCoreR
     profile.expert_count = 256;
     profile.expert_used_count = 6;
     profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 2048;
-    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
-        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
-    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+    deepseek4::setMemoryGeometry(profile, DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64});
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(profile), 2)
         .bindParticipants({cuda, DeviceId::cuda(1)}, 2048, profile.vocab_size);
     for (const auto &a : tp.assignments())
     {

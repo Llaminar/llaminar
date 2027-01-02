@@ -9,6 +9,7 @@
 #include "../../mocks/MockLocalTPContext.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
@@ -23,6 +24,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace
 {
@@ -88,7 +90,7 @@ TEST(DeepSeekV4TopologyAdmission, GraphBuilderAuthenticatesResidentAndGenericRoo
     ASSERT_TRUE(builder.validateCoreActivationRoots(live));
     for (auto retired : residentRetiredRoots)
         EXPECT_FALSE(builder.validateCoreActivationRoots([&](BufferId id) { return live(id) || id == retired; }));
-    for (auto required : {BufferId::DSV4_Q, BufferId::DSV4_ATTN, BufferId::ATTN_PROJ,
+    for (auto required : {deepseek4::DSV4_Q, deepseek4::DSV4_ATTN, BufferId::ATTN_PROJ,
                           BufferId::MOE_GATE_SCRATCH, BufferId::MOE_SHARED_EXPERT_OUTPUT})
         EXPECT_FALSE(builder.validateCoreActivationRoots([&](BufferId id) { return live(id) && id != required; }));
 
@@ -105,7 +107,7 @@ TEST(DeepSeekV4TopologyAdmission, GraphBuilderAuthenticatesResidentAndGenericRoo
 TEST(DeepSeekV4TopologyAdmission, DenseCUDADomainRetainsOriginalDomainAtEachValidWidth)
 {
     const auto model = deepSeekV4Metadata();
-    const auto &geometry = *model.memoryProfile().deepseek_v4;
+    const auto &geometry = *deepseek4::memoryGeometry(model.memoryProfile());
     const int maximum = DeepSeekV4TensorParallelGeometry::maximumParticipants(geometry);
     for (int width = 2; width <= maximum; ++width)
     {
@@ -122,7 +124,7 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDADomainRetainsOriginalDomainAtEachVali
 TEST(DeepSeekV4TopologyAdmission, DenseCUDADomainRejectsForeignPhysicalAndExpertRoles)
 {
     const auto model = deepSeekV4Metadata();
-    const auto &geometry = *model.memoryProfile().deepseek_v4;
+    const auto &geometry = *deepseek4::memoryGeometry(model.memoryProfile());
     const auto check = [&](auto mutate) {
         auto candidate = denseDeepSeekPlacement(3);
         mutate(candidate.domains.front());
@@ -142,7 +144,7 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDADomainRejectsForeignPhysicalAndExpert
 TEST(DeepSeekV4TopologyAdmission, MappedShardServiceRetainsBothOriginalDomains)
 {
     const auto model = deepSeekV4Metadata();
-    const auto &geometry = *model.memoryProfile().deepseek_v4;
+    const auto &geometry = *deepseek4::memoryGeometry(model.memoryProfile());
     auto plan = denseDeepSeekPlacement(2);
     EXPECT_FALSE(deepseek4::requiresExactMappedWidths(nullptr));
     EXPECT_FALSE(deepseek4::requiresExactMappedWidths(&plan));
@@ -313,7 +315,7 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDARankPlanSealsOriginalAttentionAndShar
         const auto &assignment = rank.runtime.retained_local_tp_assignment;
         ASSERT_TRUE(assignment);
         ASSERT_EQ(assignment->worldSize(), width);
-        const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*model.memoryProfile().deepseek_v4, width);
+        const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*deepseek4::memoryGeometry(model.memoryProfile()), width);
         int sharedEnd = 0;
         for (const auto &member : assignment->assignments())
         {
@@ -342,7 +344,7 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDARankPlanSealsImagePublicationOnlyFrom
         directory.tensors.push_back({.name = "blk." + std::to_string(layer) + ".exp_probs_b_vl.bias",
             .dimensions = {4}, .type = GGUFTensorType::F32, .offset = 0, .size_bytes = 16, .split_idx = 0});
     const PlanningModelMetadata vision(ModelMemoryProfile::fromGGUF(directory), 3);
-    ASSERT_GT(vision.memoryProfile().deepseek_v4->image_bank_rows, 0u);
+    ASSERT_GT(vision.memoryProfile().imageBankRows(), 0u);
     ExecutionPlanBuilder builder;
     for (const int width : {2, 3})
     {
@@ -440,8 +442,10 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAFragmentRouterKeepsOriginalHashAndSco
     INT32Tensor hash({32u, 2u});
     FP32Tensor bias({4u});
     LayerWeights weights;
-    weights.deepseek_v4.hash_table = &hash;
-    weights.deepseek_v4.router_bias = &bias;
+    DeepSeekV4LayerWeights<TensorBase *> dsv4_weights;
+    dsv4_weights.hash_table = &hash;
+    dsv4_weights.router_bias = &bias;
+    deepseek4::setLayerWeights(weights, std::move(dsv4_weights));
     const std::int32_t recordedToken = 7; // Address identity only; no GPU dereference in the contract test.
     ForwardInput input{};
     input.token_ids_device = &recordedToken;

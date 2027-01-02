@@ -10,6 +10,7 @@
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/qwen4exp/Qwen4ExpSchema.h"
 #include "models/GraphTypes.h"
 #include "execution/config/RuntimeConfig.h"
@@ -32,10 +33,14 @@ TEST(Qwen4ExpGraphConfig, AttentionBasePrefixIdentitySurvivesSetupReload)
     struct Restore { AttentionConfig &setup; AttentionConfig previous; ~Restore(){setup=previous;} } restore{setup,setup};
     GraphConfig config;config.default_device=DeviceId::rocm(0);
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false),config);
-    config.attention_phase_schedule=qwen4exp::QwenSparseAttentionPhaseSchedule::Uniform;
-    config.attention_arithmetic = A::FixedFP32;
+    qwen4exp::updateGraphExtension(config,[](auto &ext) {
+        ext.attention_phase_schedule=qwen4exp::QwenSparseAttentionPhaseSchedule::Uniform;
+        ext.attention_arithmetic = A::FixedFP32;
+    });
     Qwen4ExpGraph ordinary(config);
-    config.attention_arithmetic = A::TileFP16WithFP32Totals;
+    qwen4exp::updateGraphExtension(config,[](auto &ext) {
+        ext.attention_arithmetic = A::TileFP16WithFP32Totals;
+    });
     Qwen4ExpGraph candidate(config);
     PrefixFingerprintMaterial before;candidate.appendPrefixCacheFingerprintMaterial(before);
     setup.reload();setup.qfn_sparse_attention=A::FixedFP32;
@@ -67,16 +72,18 @@ TEST(Qwen4ExpGraphConfig, HCUpActivationPolicyIsFrozenForPlanningAndReplay)
     setup.qfn_hc_up_activation = QuantizedActivationOperandPrecision::SingleQ8;
     GraphConfig ordinary;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), ordinary);
-    EXPECT_EQ(candidate.qfn_hc_up_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(ordinary.qfn_hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).hc_up_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(ordinary).hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
     const auto copied = candidate;
-    EXPECT_EQ(copied.qfn_hc_up_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(copied).hc_up_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
     setup.qfn_hc_up_activation = kDefaultQwen4ExpHCUpActivation;
     GraphConfig default_graph;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), default_graph);
-    EXPECT_EQ(default_graph.qfn_hc_up_activation, candidate.qfn_hc_up_activation);
-    EXPECT_NE(default_graph.qfn_hc_up_activation, ordinary.qfn_hc_up_activation);
-    EXPECT_EQ(GraphConfig{}.qfn_hc_up_activation, kDefaultQwen4ExpHCUpActivation);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(default_graph).hc_up_activation,
+              qwen4exp::graphExtensionOrDefault(candidate).hc_up_activation);
+    EXPECT_NE(qwen4exp::graphExtensionOrDefault(default_graph).hc_up_activation,
+              qwen4exp::graphExtensionOrDefault(ordinary).hc_up_activation);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(GraphConfig{}).hc_up_activation, kDefaultQwen4ExpHCUpActivation);
 }
 
 TEST(Qwen4ExpTerminalWeights, NativeHeadInventoryAndFrozenBindingsReplaceOrdinaryNorm)
@@ -109,17 +116,19 @@ TEST(Qwen4ExpTerminalWeights, NativeHeadInventoryAndFrozenBindingsReplaceOrdinar
     }
     FrozenModelWeightSet frozen(strategy, builder.freezeBindings());
     const auto bindings = makeModelWeightBindings(frozen);
-    ASSERT_NE(bindings.hyper_connection_head.norm, nullptr);
-    ASSERT_NE(bindings.hyper_connection_head.down, nullptr);
-    ASSERT_NE(bindings.hyper_connection_head.up, nullptr);
-    EXPECT_EQ(bindings.hyper_connection_head.norm->identity.role, WeightRole::HyperConnectionNorm);
-    EXPECT_EQ(bindings.hyper_connection_head.down->identity.role, WeightRole::HyperConnectionProjection);
-    EXPECT_EQ(bindings.hyper_connection_head.up->identity.role, WeightRole::HyperConnectionProjection);
+    const auto &head_bindings = qwen4exp::headWeightBindings(bindings);
+    ASSERT_NE(head_bindings.norm, nullptr);
+    ASSERT_NE(head_bindings.down, nullptr);
+    ASSERT_NE(head_bindings.up, nullptr);
+    EXPECT_EQ(head_bindings.norm->identity.role, WeightRole::HyperConnectionNorm);
+    EXPECT_EQ(head_bindings.down->identity.role, WeightRole::HyperConnectionProjection);
+    EXPECT_EQ(head_bindings.up->identity.role, WeightRole::HyperConnectionProjection);
     const auto views = toLegacyModelWeights(bindings);
-    EXPECT_EQ(views.hyper_connection_head.norm, operands[0].get());
-    EXPECT_EQ(views.hyper_connection_head.down, operands[1].get());
-    EXPECT_EQ(views.hyper_connection_head.up, operands[2].get());
-    EXPECT_EQ(views.hyper_connection_head.inject, nullptr);
+    const auto &head_views = qwen4exp::headWeights(views);
+    EXPECT_EQ(head_views.norm, operands[0].get());
+    EXPECT_EQ(head_views.down, operands[1].get());
+    EXPECT_EQ(head_views.up, operands[2].get());
+    EXPECT_EQ(head_views.inject, nullptr);
     EXPECT_EQ(views.final_norm, nullptr);
     GraphConfig flash;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), flash);
@@ -129,7 +138,9 @@ TEST(Qwen4ExpTerminalWeights, NativeHeadInventoryAndFrozenBindingsReplaceOrdinar
                               &HyperConnectionWeights<TensorBase *>::up})
     {
         auto incomplete = views;
-        incomplete.hyper_connection_head.*member = nullptr;
+        auto incomplete_hc = qwen4exp::headWeights(incomplete);
+        incomplete_hc.*member = nullptr;
+        qwen4exp::setHeadWeights(incomplete, incomplete_hc);
         incomplete.final_norm = operands[0].get();
         EXPECT_FALSE(hasRequiredTerminalInputWeights(flash, incomplete));
     }
@@ -144,7 +155,7 @@ TEST(Qwen4ExpGraphConfig, SeparatesResidualTransportFromComputeAndOutputHead)
 {
     GraphConfig config;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(), config);
-    ASSERT_NE(config.flash_next, nullptr);
+    ASSERT_NE(qwen4exp::config(config), nullptr);
     EXPECT_EQ(config.n_layers, 48);
     EXPECT_EQ(config.total_n_layers, 48);
     EXPECT_EQ(config.d_model, 2560);
@@ -203,14 +214,14 @@ TEST(Qwen4ExpGraphConfig, PredictorIsExcludedOnlyFromACompleteExportInterval)
     full.n_layers = 49;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(), full);
     EXPECT_EQ(full.n_layers, 48);
-    EXPECT_EQ(full.flash_next->predictorLayers(), 1u);
+    EXPECT_EQ(qwen4exp::config(full)->predictorLayers(), 1u);
     GraphConfig plain;
     plain.d_model = 896;
     EXPECT_EQ(plain.residualWidth(), 896);
     EXPECT_EQ(plain.terminalHeadWidth(), 896);
     GraphConfig without_predictor;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), without_predictor);
-    EXPECT_EQ(without_predictor.flash_next->predictorLayers(), 0u);
+    EXPECT_EQ(qwen4exp::config(without_predictor)->predictorLayers(), 0u);
 }
 } // namespace llaminar2::test
 
@@ -233,12 +244,12 @@ TEST(Qwen4ExpGraphConfig, GDNOutputActivationPolicyIsFrozenAndIndependent)
     setup.qfn_gdn_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
     GraphConfig ordinary;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), ordinary);
-    EXPECT_EQ(candidate.qfn_gdn_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(candidate.qfn_hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
-    EXPECT_EQ(ordinary.qfn_gdn_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).gdn_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(ordinary).gdn_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
     const auto frozen = candidate;
-    EXPECT_EQ(frozen.qfn_gdn_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(GraphConfig{}.qfn_gdn_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(frozen).gdn_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(GraphConfig{}).gdn_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
 }
 } // namespace llaminar2::test
 
@@ -260,12 +271,12 @@ TEST(Qwen4ExpGraphConfig, FAOutputActivationPolicyIsFrozenAndIndependent)
     setup.qfn_fa_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
     GraphConfig ordinary;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), ordinary);
-    EXPECT_EQ(candidate.qfn_fa_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(candidate.qfn_hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
-    EXPECT_EQ(ordinary.qfn_fa_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).fa_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(ordinary).fa_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
     const auto frozen = candidate;
-    EXPECT_EQ(frozen.qfn_fa_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(GraphConfig{}.qfn_fa_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(frozen).fa_output_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(GraphConfig{}).fa_output_activation, QuantizedActivationOperandPrecision::SingleQ8);
 }
 
 /** @test A copied graph retains QKV-only policy after setup changes; default remains SingleQ8. */
@@ -285,12 +296,12 @@ TEST(Qwen4ExpGraphConfig, GDNQKVActivationPolicyIsFrozenAndIndependent)
     setup.qfn_gdn_qkv_activation = QuantizedActivationOperandPrecision::SingleQ8;
     GraphConfig ordinary;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), ordinary);
-    EXPECT_EQ(candidate.qfn_gdn_qkv_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(candidate.qfn_hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
-    EXPECT_EQ(ordinary.qfn_gdn_qkv_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).gdn_qkv_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(candidate).hc_up_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(ordinary).gdn_qkv_activation, QuantizedActivationOperandPrecision::SingleQ8);
     const auto frozen = candidate;
-    EXPECT_EQ(frozen.qfn_gdn_qkv_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
-    EXPECT_EQ(GraphConfig{}.qfn_gdn_qkv_activation, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(frozen).gdn_qkv_activation, QuantizedActivationOperandPrecision::TwoTermQ8);
+    EXPECT_EQ(qwen4exp::graphExtensionOrDefault(GraphConfig{}).gdn_qkv_activation, QuantizedActivationOperandPrecision::SingleQ8);
 }
 
 /** @test The actual factory binding copies admission before the graph freezes its arithmetic
@@ -308,28 +319,28 @@ TEST(Qwen4ExpGraphConfig, AttentionDefaultGraphBindsOnlyItsAdmittedParticipant)
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), config);
     config.max_request_count = 1;
     config.kv_cache_precision = KVCachePrecision::FP16;
-    config.bindAdmittedQwenSparseAttentionProgram(admitted);
-    EXPECT_EQ(config.attention_arithmetic, A::TileFP16WithFP32Totals);
-    EXPECT_EQ(config.attention_phase_schedule, S::Prefill8Decode33);
+    bindAdmittedQwenSparseAttentionProgram(config, admitted);
+    EXPECT_EQ(graphExtensionOrDefault(config).attention_arithmetic, A::TileFP16WithFP32Totals);
+    EXPECT_EQ(graphExtensionOrDefault(config).attention_phase_schedule, S::Prefill8Decode33);
     Qwen4ExpGraph graph(config);
     PrefixFingerprintMaterial material;
     graph.appendPrefixCacheFingerprintMaterial(material);
     config.default_device = DeviceId::rocm(1);
-    EXPECT_THROW(config.bindAdmittedQwenSparseAttentionProgram(admitted), std::invalid_argument);
-    EXPECT_EQ(config.attention_arithmetic, A::TileFP16WithFP32Totals);
-    EXPECT_EQ(config.attention_phase_schedule, S::Prefill8Decode33);
+    EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(config, admitted), std::invalid_argument);
+    EXPECT_EQ(graphExtensionOrDefault(config).attention_arithmetic, A::TileFP16WithFP32Totals);
+    EXPECT_EQ(graphExtensionOrDefault(config).attention_phase_schedule, S::Prefill8Decode33);
     config.default_device = DeviceId::cpu();
-    config.bindAdmittedQwenSparseAttentionProgram(admitted);
-    EXPECT_EQ(config.attention_arithmetic, A::FixedFP32);
-    EXPECT_EQ(config.attention_phase_schedule, S::Uniform);
+    bindAdmittedQwenSparseAttentionProgram(config, admitted);
+    EXPECT_EQ(graphExtensionOrDefault(config).attention_arithmetic, A::FixedFP32);
+    EXPECT_EQ(graphExtensionOrDefault(config).attention_phase_schedule, S::Uniform);
     GraphConfig gdn_only;
     gdn_only.default_device = DeviceId::cpu();
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), gdn_only);
     gdn_only.n_layers = 3;
-    EXPECT_NO_THROW(gdn_only.bindAdmittedQwenSparseAttentionProgram({}));
-    EXPECT_EQ(gdn_only.attention_arithmetic, A::FixedFP32);
+    EXPECT_NO_THROW(bindAdmittedQwenSparseAttentionProgram(gdn_only, {}));
+    EXPECT_EQ(graphExtensionOrDefault(gdn_only).attention_arithmetic, A::FixedFP32);
     gdn_only.n_layers = 4;
-    EXPECT_THROW(gdn_only.bindAdmittedQwenSparseAttentionProgram({}), std::invalid_argument);
+    EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(gdn_only, {}), std::invalid_argument);
 }
 
 /** @test Complete retained admission selects original CPU I/O and QSA programs without replacing active request state. */
@@ -393,7 +404,7 @@ TEST(Qwen4ExpGraphConfig, RetainedAdmittedRuntimePreservesOriginalProgramsAndFac
             graph.pp_layer_offset=7;graph.n_layers=4;
             graph.max_request_count=1;graph.kv_cache_precision=KVCachePrecision::FP16;
             // Original failure: a retained fast path supplied no admitted projection.
-            EXPECT_THROW(graph.bindAdmittedQwenSparseAttentionProgram(reused.attention_participants),std::invalid_argument);
+            EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(graph, reused.attention_participants),std::invalid_argument);
             restoreRetainedAdmittedRuntime(reused,prepared,0);
             EXPECT_EQ(reused.attention_participants.get(),prepared.attention_participants.get());
             EXPECT_EQ(reused.ngram_table_placement,prepared.ngram_table_placement);
@@ -407,25 +418,25 @@ TEST(Qwen4ExpGraphConfig, RetainedAdmittedRuntimePreservesOriginalProgramsAndFac
             EXPECT_EQ(reused.activation_precision,ActivationPrecision::BF16);
             EXPECT_FALSE(reused.attention_participants.owner_before(prepared.attention_participants));
             EXPECT_FALSE(prepared.attention_participants.owner_before(reused.attention_participants));
-            EXPECT_NO_THROW(graph.bindAdmittedQwenSparseAttentionProgram(reused.attention_participants));
-            EXPECT_EQ(graph.attention_arithmetic,policy.arithmetic);
-            EXPECT_EQ(graph.attention_phase_schedule,policy.schedule);
+            EXPECT_NO_THROW(bindAdmittedQwenSparseAttentionProgram(graph, reused.attention_participants));
+            EXPECT_EQ(graphExtensionOrDefault(graph).attention_arithmetic,policy.arithmetic);
+            EXPECT_EQ(graphExtensionOrDefault(graph).attention_phase_schedule,policy.schedule);
             reused.attention_participants.reset();
             // Repeated handoff borrows the original object, rather than resolving
             // defaults from a new request or accumulating copied participant rows.
             restoreRetainedAdmittedRuntime(reused,prepared,0);
             EXPECT_EQ(reused.attention_participants,prepared.attention_participants);
             auto foreign=graph;foreign.default_device={backend,99};
-            EXPECT_THROW(foreign.bindAdmittedQwenSparseAttentionProgram(reused.attention_participants),std::invalid_argument);
+            EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(foreign, reused.attention_participants),std::invalid_argument);
             // Keep the actual attention layer inside the changed interval;
             // a GDN-only interval correctly performs no QSA policy lookup.
             auto interval=graph;interval.n_layers=3;
-            EXPECT_THROW(interval.bindAdmittedQwenSparseAttentionProgram(reused.attention_participants),std::invalid_argument);
+            EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(interval, reused.attention_participants),std::invalid_argument);
             if(backend==DeviceType::ROCm){
                 auto precision=graph;precision.kv_cache_precision=KVCachePrecision::FP32;
-                EXPECT_THROW(precision.bindAdmittedQwenSparseAttentionProgram(reused.attention_participants),std::invalid_argument);
+                EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(precision, reused.attention_participants),std::invalid_argument);
                 auto capacity=graph;capacity.max_request_count=2;
-                EXPECT_THROW(capacity.bindAdmittedQwenSparseAttentionProgram(reused.attention_participants),std::invalid_argument);
+                EXPECT_THROW(bindAdmittedQwenSparseAttentionProgram(capacity, reused.attention_participants),std::invalid_argument);
             }
             reused.attention_participants.reset();
         }

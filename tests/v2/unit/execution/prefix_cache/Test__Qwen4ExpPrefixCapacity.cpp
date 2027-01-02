@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 using Geometry = qwen4exp::Qwen4ExpArchiveGeometry;
@@ -215,7 +216,7 @@ TEST(Qwen4ExpPrefixCapacity, RuntimePublisherPreservesDenseShiftedKVWithoutAuxil
     FP32Tensor pools{{4,128}},partial{{4,128}};
     Qwen4ExpAuxiliaryState::Params params{.cache=*main,.device=DeviceId::cpu(),.requestCapacity=1,.eosToken=42};
     params.sparseLayers.push_back({0,0,0,16,
-        {pools,BufferId::QFN_QSA_POOLED_KEYS,0},{partial,BufferId::QFN_QSA_PARTIAL_KEYS,0}});
+        {pools,qwen4exp::QFN_QSA_POOLED_KEYS,0},{partial,qwen4exp::QFN_QSA_PARTIAL_KEYS,0}});
     main->attachAuxiliaryState(std::make_unique<Qwen4ExpAuxiliaryState>(std::move(params)),nullptr);
     ASSERT_NE(main->auxiliaryState(),nullptr);
     ASSERT_EQ(shifted->auxiliaryState(),nullptr);

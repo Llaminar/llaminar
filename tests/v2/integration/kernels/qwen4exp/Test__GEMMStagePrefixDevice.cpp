@@ -37,6 +37,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 /** @brief Fail the exact native infrastructure operation without changing execution policy. */
@@ -307,7 +308,7 @@ void proveQueryWork(DeviceId device,bool grouped,QueryWorkGeometry geometry={})
                 std::vector<std::unique_ptr<INT32Tensor>> owners;ProjectionRowWorkDeclaration declaration{.rowsPerRequest=rows,.sourceCapacity=4096,.firstRequiredLogicalRow=qwen4exp::QwenSparseFirstRankingLogicalRow};
                 for(int request=0;request<requests;++request){auto owner=std::make_unique<INT32Tensor>(std::vector<std::size_t>{2});std::fill_n(static_cast<std::int32_t*>(owner->raw_mutable_data()),2,0);
                     TransferEngine::prepareDeviceInput(owner.get(),device,stream);TransferEngine::requireDeviceInput(owner.get(),device,stream);
-                    declaration.sources.push_back({.tensor=owner.get(),.buffer=BufferId::QFN_QSA_REPLAY,.frontierByteOffset=0,.liveByteOffset=sizeof(std::int32_t)});owners.push_back(std::move(owner));}
+                    declaration.sources.push_back({.tensor=owner.get(),.buffer=qwen4exp::QFN_QSA_REPLAY,.frontierByteOffset=0,.liveByteOffset=sizeof(std::int32_t)});owners.push_back(std::move(owner));}
                 for(auto* t:{&input,&output}){TransferEngine::prepareDeviceInput(t,device,stream);TransferEngine::requireDeviceInput(t,device,stream);}
                 GEMMStage stage({.device_id=device,.A=&input,.B=weight.get(),.C=&output,.m=physical,.n=n,.k=k,
                     .force_decode_equivalent_verifier_prefill=grouped,.projection_row_work=declaration,.prepared_ref=ref,.prepared_store=store});

@@ -15,6 +15,7 @@
 #include <limits>
 #include <set>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::test
 {
@@ -286,7 +287,7 @@ TEST(DeepSeekV4VerifierWorkspaceContract, QuotesDistinctPendingRootsAndOneSerial
         {
             EXPECT_TRUE(registered.insert(entry.id).second);
             EXPECT_EQ(entry.descriptor.device, device);
-            EXPECT_EQ(entry.descriptor.name, bufferIdName(entry.id));
+            EXPECT_EQ(entry.descriptor.name, deepseek4::bufferIdName(entry.id));
         }
         for (std::size_t k = 0; k < count; ++k)
         {
@@ -308,17 +309,17 @@ TEST(DeepSeekV4VerifierWorkspaceContract, QuotesDistinctPendingRootsAndOneSerial
             EXPECT_EQ(description.role, BufferRole::INOUT);
             EXPECT_EQ(description.sizeBytes(), previousEnd);
         }
-        EXPECT_EQ(find(BufferId::DSPARK_VERIFY_IDX_SELECTED).descriptor.sizeBytes(), rows * topK * sizeof(std::int32_t));
-        EXPECT_EQ(find(BufferId::DSPARK_VERIFY_IDX_SCORES).descriptor.sizeBytes(),
+        EXPECT_EQ(find(deepseek4::DSPARK_VERIFY_IDX_SELECTED).descriptor.sizeBytes(), rows * topK * sizeof(std::int32_t));
+        EXPECT_EQ(find(deepseek4::DSPARK_VERIFY_IDX_SCORES).descriptor.sizeBytes(),
             rows * (target.contextTokens / 4) * sizeof(float));
         if (device.is_cuda())
         {
-            EXPECT_EQ(find(BufferId::DSPARK_VERIFY_ATTN_PARTIALS).descriptor.sizeBytes(),
+            EXPECT_EQ(find(deepseek4::DSPARK_VERIFY_ATTN_PARTIALS).descriptor.sizeBytes(),
                 rows * 2 * 4 * 16 * (depth + 2) * sizeof(float));
         }
         else
         {
-            EXPECT_FALSE(registered.contains(BufferId::DSPARK_VERIFY_ATTN_PARTIALS));
+            EXPECT_FALSE(registered.contains(deepseek4::DSPARK_VERIFY_ATTN_PARTIALS));
         }
     }
 }
@@ -331,14 +332,14 @@ TEST(DeepSeekV4VerifierWorkspaceContract, EmptyPhysicalBanksAreNotRegistered)
     none.layers = {{0, 0, 0}};
     const DeepSeekV4VerifierWorkspace rawOnly(none, {DeviceId::cpu(), 1, 257, 128, 0});
     ASSERT_EQ(rawOnly.entries().size(), 1u);
-    EXPECT_EQ(rawOnly.entries().front().id, BufferId::DSPARK_VERIFY_PENDING_RAW);
+    EXPECT_EQ(rawOnly.entries().front().id, deepseek4::DSPARK_VERIFY_PENDING_RAW);
 
     auto incomplete = fixtureGeometry(3);
     const DeepSeekV4VerifierWorkspace noPool(incomplete, {DeviceId::cuda(0), 3, 5, 128, 11});
     EXPECT_EQ(noPool.pending(1, DeepSeekV4PendingBank::AttentionPool).view.capacityRows, 0);
     EXPECT_FALSE(std::ranges::any_of(noPool.entries(), [](const auto &e) {
-        return e.id == BufferId::DSPARK_VERIFY_PENDING_ATTN_POOL || e.id == BufferId::DSPARK_VERIFY_PENDING_IDX_POOL ||
-               e.id == BufferId::DSPARK_VERIFY_IDX_SCORES;
+        return e.id == deepseek4::DSPARK_VERIFY_PENDING_ATTN_POOL || e.id == deepseek4::DSPARK_VERIFY_PENDING_IDX_POOL ||
+               e.id == deepseek4::DSPARK_VERIFY_IDX_SCORES;
     }));
     EXPECT_FALSE(noPool.bankLayout().frame(2, 2).valid());
     EXPECT_THROW((DeepSeekV4VerifierWorkspace(incomplete, {DeviceId::cpu(), 1, 2, 128, 0})), std::invalid_argument);
@@ -359,7 +360,7 @@ TEST(DeepSeekV4VerifierWorkspaceContract, PreAttentionRowsStayInTheirBank)
             return reinterpret_cast<std::uintptr_t>(storage.rows.scratch + rows) - 4096u;
         }();
         EXPECT_GE(bank.bytes, last + 255u); // The stage aligns the first bank to 256 bytes.
-        const auto root = std::ranges::find(workspace.entries(), BufferId::DSPARK_VERIFY_DECODE_ROWS, &GraphArenaStorageEntry::id);
+        const auto root = std::ranges::find(workspace.entries(), deepseek4::DSPARK_VERIFY_DECODE_ROWS, &GraphArenaStorageEntry::id);
         ASSERT_NE(root, workspace.entries().end());
         EXPECT_GE(root->descriptor.shape[1] * sizeof(std::uint32_t), bank.byteOffset + bank.bytes);
     }

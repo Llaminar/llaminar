@@ -8,6 +8,7 @@
  */
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 #include "backends/BackendManager.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
@@ -70,6 +71,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <cuda_runtime_api.h>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 /** @brief Independent original fixed-shape CUDA arithmetic used only as a control. */
 extern "C" bool cudaNativeQuantisedPrefill_fp32_withPolicy(const std::int8_t *, const std::uint8_t *,
@@ -121,7 +123,8 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
     ASSERT_TRUE(suffix && frontier && suffix != frontier);
     EXPECT_EQ(suffix->dependencies, (std::vector<std::string>{predecessor}));
     EXPECT_EQ(frontier->dependencies, (std::vector<std::string>{contextName}));
-    EXPECT_EQ(frontier->stage->type(), ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER);
+    EXPECT_EQ(frontier->stage->type(), ComputeStageType::MODEL_STATE_UPDATE);
+    EXPECT_STREQ(frontier->stage->stageTypeName(), "DEEPSEEK_V4_SEQUENCE_FRONTIER");
     const auto *sites = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(suffix->stage.get());
     ASSERT_TRUE(sites);
     const auto nSites = sites->cudaLiveArrivalSites();
@@ -157,8 +160,8 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
     const auto synchronize = [&] { return backend->synchronizeStream(stream, device.ordinal); };
     ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_GEOMETRY, geometry.data(), sizeof(geometry)));
     ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_POSITION_IDS, positions.data(), positions.size() * sizeof(int)));
-    ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_CONTEXT_CAPTURE, captureRows.data(), captureRows.size() * sizeof(float)));
-    ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_RING, initial.data(), initial.size()));
+    ASSERT_NO_FATAL_FAILURE(upload(deepseek4::DSPARK_CONTEXT_CAPTURE, captureRows.data(), captureRows.size() * sizeof(float)));
+    ASSERT_NO_FATAL_FAILURE(upload(deepseek4::DSPARK_RING, initial.data(), initial.size()));
 
     auto native = worker.createGraphCapture(stream);
     auto *cudaGraph = dynamic_cast<CUDAGraphCapture *>(native.get());
@@ -218,7 +221,7 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
     {
         int base = 0;
         ASSERT_TRUE(input.kv_cache->importModelStateFrontier(0, 0, stream));
-        ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_RING, initial.data(), initial.size()));
+        ASSERT_NO_FATAL_FAILURE(upload(deepseek4::DSPARK_RING, initial.data(), initial.size()));
         ASSERT_TRUE(backend->hostToDeviceOnStream(control, initial.data(), initial.size(), device.ordinal, stream));
         ASSERT_TRUE(synchronize());
         for (const int count : counts)
@@ -237,7 +240,7 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
             }
             ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_GEOMETRY, geometry.data(), sizeof(geometry)));
             ASSERT_NO_FATAL_FAILURE(upload(B::PREFILL_CHUNK_POSITION_IDS, positions.data(), positions.size() * sizeof(int)));
-            ASSERT_NO_FATAL_FAILURE(upload(B::DSPARK_CONTEXT_CAPTURE, captureRows.data(), captureRows.size() * sizeof(float)));
+            ASSERT_NO_FATAL_FAILURE(upload(deepseek4::DSPARK_CONTEXT_CAPTURE, captureRows.data(), captureRows.size() * sizeof(float)));
             ASSERT_TRUE(native->launch());
             if (used)
             {
@@ -250,7 +253,7 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
                 ASSERT_TRUE(observe(gotA, a));
                 ASSERT_TRUE(observe(gotScale, sa));
                 ASSERT_TRUE(observe(gotKV, schedule.partialElements ? workspace->getBuffer(partials) : kv));
-                ASSERT_TRUE(pack(static_cast<const float *>(tensor(B::DSPARK_CONTEXT_CAPTURE).gpu_data_ptr()), used, m.captureWidth()));
+                ASSERT_TRUE(pack(static_cast<const float *>(tensor(deepseek4::DSPARK_CONTEXT_CAPTURE).gpu_data_ptr()), used, m.captureWidth()));
                 ASSERT_TRUE(project(draft.globalGemm(G::MainProjection), used, fc));
                 kernels->headNormRope({.extent = shape, .heads = 1, .headDim = m.hidden(), .normalize = true, .eps = m.normEps(),
                     .gain = gain(draft.global(G::MainNorm), m.hidden()), .rope = RopePolicy{.ropeDim = 0}, .data = fc}, stream);
@@ -297,7 +300,7 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
             }
             int seenFrontier = -1;
             ASSERT_TRUE(backend->deviceToHostOnStream(&seenFrontier, cacheCount, sizeof(seenFrontier), device.ordinal, stream));
-            ASSERT_TRUE(backend->deviceToHostOnStream(seen.data(), tensor(B::DSPARK_RING).gpu_data_ptr(), seen.size(), device.ordinal, stream));
+            ASSERT_TRUE(backend->deviceToHostOnStream(seen.data(), tensor(deepseek4::DSPARK_RING).gpu_data_ptr(), seen.size(), device.ordinal, stream));
             ASSERT_TRUE(backend->deviceToHostOnStream(want.data(), control, want.size(), device.ordinal, stream));
             ASSERT_TRUE(synchronize());
             base += count;
@@ -330,8 +333,8 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
     for (auto role : {B::REQUEST_TOKEN_IDS, B::REQUEST_POSITION_IDS, B::REQUEST_BATCH_GEOMETRY,
             B::PREFILL_CHUNK_TOKEN_IDS, B::PREFILL_CHUNK_POSITION_IDS, B::PREFILL_CHUNK_GEOMETRY})
     {
-        ASSERT_TRUE(arena.isRegistered(role)) << bufferIdName(role);
-        ASSERT_TRUE(arena.allocateDeviceStorage(role, device)) << bufferIdName(role);
+        ASSERT_TRUE(arena.isRegistered(role)) << deepseek4::bufferIdName(role);
+        ASSERT_TRUE(arena.allocateDeviceStorage(role, device)) << deepseek4::bufferIdName(role);
     }
     auto *const tokenIDs = static_cast<std::int32_t *>(arena.getDevicePtr(B::PREFILL_CHUNK_TOKEN_IDS, device));
     auto *const positions = static_cast<std::int32_t *>(arena.getDevicePtr(B::PREFILL_CHUNK_POSITION_IDS, device));
@@ -398,7 +401,7 @@ void verifyCUDAPrefillHCTapeOwner(DeviceGraphOrchestrator &original, BufferArena
         ASSERT_TRUE(node && originalNode && node->stage && originalNode->stage);
         EXPECT_EQ(node->dependencies, originalNode->dependencies);
         const auto contract = node->stage->bufferContract();
-        if (std::ranges::any_of(contract.outputs, [](const auto &out) { return out.id == B::DSPARK_CONTEXT_CAPTURE; }))
+        if (std::ranges::any_of(contract.outputs, [](const auto &out) { return out.id == deepseek4::DSPARK_CONTEXT_CAPTURE; }))
         {
             ++tapes;
             EXPECT_EQ(node->stage->name(), "deepseek4_resident_post_attention");
@@ -506,10 +509,10 @@ void replayCUDADraftIngress(DeviceGraphOrchestrator &original, BufferArena &aren
             device.ordinal, stream));
         ASSERT_TRUE(ordinary.apply_tensor(embedding->tensor, nullptr, rows, hidden, oracleOutput.get(), nullptr, 0));
         ASSERT_TRUE(observe(expected, oracleOutput->gpu_data_ptr()));
-        ASSERT_TRUE(observe(actualIds, tensor(B::DSPARK_BLOCK_IDS).gpu_data_ptr()));
-        ASSERT_TRUE(observe(positions, tensor(B::DSPARK_POSITIONS).gpu_data_ptr()));
-        ASSERT_TRUE(observe(gathered, tensor(B::DSPARK_EMBEDDING).gpu_data_ptr()));
-        ASSERT_TRUE(observe(trunk, tensor(B::DSPARK_TRUNK).gpu_data_ptr()));
+        ASSERT_TRUE(observe(actualIds, tensor(deepseek4::DSPARK_BLOCK_IDS).gpu_data_ptr()));
+        ASSERT_TRUE(observe(positions, tensor(deepseek4::DSPARK_POSITIONS).gpu_data_ptr()));
+        ASSERT_TRUE(observe(gathered, tensor(deepseek4::DSPARK_EMBEDDING).gpu_data_ptr()));
+        ASSERT_TRUE(observe(trunk, tensor(deepseek4::DSPARK_TRUNK).gpu_data_ptr()));
         ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
         EXPECT_EQ(actualIds, expectedIds);
         EXPECT_EQ(gathered == expected, true);
@@ -799,10 +802,10 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_TRUE(arena.allocate());
                 // Recording validates committed inputs even though this fixture never launches the graph.
                 auto kernels = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(device);
-                for (auto id : {BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
+                for (auto id : {deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL})
                 {
                     auto *pool = dynamic_cast<TensorBase *>(arena.getTensor(id));
-                    ASSERT_TRUE(pool && pool->gpu_data_ptr()) << bufferIdName(id);
+                    ASSERT_TRUE(pool && pool->gpu_data_ptr()) << deepseek4::bufferIdName(id);
                     kernels->zeroBank(pool->gpu_data_ptr(), pool->size_bytes(), stream);
                     TransferEngine::publishDeviceWrite(pool, device, stream);
                 }
@@ -828,14 +831,14 @@ void verifyOriginalCUDAOwners(Proof proof)
                         for (const auto *ports : {&contract.inputs, &contract.outputs, &contract.inouts})
                             for (const auto &port : *ports)
                                 if (auto *root = dynamic_cast<TensorBase *>(arena.getTensor(port.id)); root && !root->gpu_data_ptr())
-                                    ASSERT_TRUE(arena.allocateDeviceStorage(port.id, device)) << name << ' ' << bufferIdName(port.id);
+                                    ASSERT_TRUE(arena.allocateDeviceStorage(port.id, device)) << name << ' ' << deepseek4::bufferIdName(port.id);
                     }
                 }
-                const auto &geometry = *grouped.deepseek_v4;
+                const auto &geometry = *deepseek4::config(grouped);
                 using Role = WorkspaceGraphParticipantRole;
                 auto *cache = runner->inferenceState().kv_cache.get();
                 ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr());
-                auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, device));
+                auto *receiptRows = static_cast<std::int32_t *>(arena.getDevicePtr(deepseek4::DSPARK_VERIFY_ACCEPTED_COUNTS, device));
                 ASSERT_TRUE(receiptRows);
                 auto publisher = verifier->buildCUDAAcceptedBankLeaf(*cache);
                 WorkspaceAllocator allocator(memory);
@@ -867,7 +870,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 auto storage = TransferEngine::instance().admitGPUActivationRoot({11u}, TensorType::INT32, worker, stream);
                 auto *c = static_cast<std::int32_t *>(control->gpu_data_ptr());
                 auto *words = static_cast<std::int32_t *>(storage->gpu_data_ptr());
-                auto *receipt = static_cast<DSparkGenerationDecision *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_DECISION_RECEIPT, device));
+                auto *receipt = static_cast<DSparkGenerationDecision *>(arena.getDevicePtr(deepseek4::DSPARK_VERIFY_DECISION_RECEIPT, device));
                 ASSERT_TRUE(receipt);
                 auto *targetTokens = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::MTP_VERIFIER_INPUT_TOKENS, device));
                 const auto *joinedFrontier = cache->deviceSequenceCachedTokenCountPtr();
@@ -905,7 +908,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 ASSERT_NO_FATAL_FAILURE(upload(BufferId::MTP_VERIFIER_POSITION_IDS, positions));
                 std::vector<float> wide, anchor;
                 std::vector<float> wideHeadInput(geometry.hidden()), singletonHeadInput(geometry.hidden());
-                const auto raw = BufferId::DSPARK_VERIFY_PENDING_RAW;
+                const auto raw = deepseek4::DSPARK_VERIFY_PENDING_RAW;
                 const auto rawBytes = arena.getTensor(raw)->size_bytes();
                 std::vector<std::byte> wideRaw(rawBytes), singletonRaw(rawBytes);
                 std::array<std::vector<float>, 2> headTrunk, headMixes;
@@ -992,7 +995,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                 std::array<std::int32_t, kDeviceGenerationControlCount> initialControl{};
                 initialControl[kDeviceGenerationControlOk] = 1;
                 initialControl[kDeviceGenerationControlRemainingTokenCount] = 6;
-                const auto ringId = BufferId::DSV4_RAW_RING;
+                const auto ringId = deepseek4::DSV4_RAW_RING;
                 const auto ringBytes = arena.getTensor(ringId)->size_bytes();
                 std::vector<std::byte> before(ringBytes), after(ringBytes);
                 const auto readRing = [&](auto &snapshot) {
@@ -1001,7 +1004,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                     ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 };
                 const auto createOwner = [&] { return worker.worker()->createGraphCapture(stream); };
-                const auto *i = static_cast<const std::int32_t *>(arena.getDevicePtr(BufferId::DSPARK_VERIFY_GREEDY_IDS, device));
+                const auto *i = static_cast<const std::int32_t *>(arena.getDevicePtr(deepseek4::DSPARK_VERIFY_GREEDY_IDS, device));
                 ASSERT_TRUE(i);
                 auto exact = recordDSparkCUDATargetFamily(createOwner, children,
                     {grouped.max_seq_len, static_cast<int>(geometry.vocab()), 0, words, nullptr, joinedFrontier,
@@ -1087,7 +1090,7 @@ void verifyOriginalCUDAOwners(Proof proof)
             targetGraph->arena()->forEachRegistered([&](BufferId id) {
                 auto *root = dynamic_cast<TensorBase *>(targetGraph->arena()->getTensor(id));
                 if (root && !root->is_view() && root->transferStorageOwner() == root)
-                    EXPECT_TRUE(view.registerExternalBuffer(id, root->shared_from_this())) << bufferIdName(id);
+                    EXPECT_TRUE(view.registerExternalBuffer(id, root->shared_from_this())) << deepseek4::bufferIdName(id);
             });
             const auto arenaOwner = PhysicalMemoryOwner::ActivationArena;
             const auto before = memory->claimedBytes(device, arenaOwner, fresh);

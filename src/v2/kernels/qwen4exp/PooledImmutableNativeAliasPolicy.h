@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "PooledImmutableNativeOperands.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <array>
 #include <stdexcept>
 namespace llaminar2::qwen4exp::detail {
@@ -79,7 +80,7 @@ inline void requireOwnerAliasDeclarations(alias_native::OwnerAction action,const
     inputs.requireDeclarations(action,original);const auto& p=original.parameters();
     requireAliasRoots(roots,{p.cache.bytes,p.frame.bytes,p.native.bytes});
     const std::array values{roots.cache,roots.frame,roots.native};
-    const std::array ids{BufferId::QFN_POOLED_OWNER_CACHE,BufferId::QFN_POOLED_OWNER_FRAME,BufferId::QFN_POOLED_OWNER_NATIVE};
+    const std::array ids{qwen4exp::QFN_POOLED_OWNER_CACHE,qwen4exp::QFN_POOLED_OWNER_FRAME,qwen4exp::QFN_POOLED_OWNER_NATIVE};
     for(size_t role=0;role<inputs.spans().size();++role)if(inputs.spans()[role]){
         const auto& input=*inputs.spans()[role];
         for(size_t root=0;root<3;++root){
@@ -121,7 +122,7 @@ inline void requireCoordinatorAliasDeclarations(alias_native::CoordinatorAction 
     inputs.requireDeclarations(action,original);const auto& p=original.parameters();
     requireAliasRoots(roots,{p.cache.bytes,p.frame.bytes,p.native.bytes});
     const std::array values{roots.cache,roots.frame,roots.native};
-    const std::array ids{BufferId::QFN_POOLED_COORDINATOR_POLICY,BufferId::QFN_POOLED_COORDINATOR_FRAME,BufferId::QFN_POOLED_COORDINATOR_NATIVE};
+    const std::array ids{qwen4exp::QFN_POOLED_COORDINATOR_POLICY,qwen4exp::QFN_POOLED_COORDINATOR_FRAME,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE};
     for(size_t role=0;role<inputs.spans().size();++role)if(inputs.spans()[role]){
         const auto& input=*inputs.spans()[role];
         for(size_t root=0;root<3;++root){

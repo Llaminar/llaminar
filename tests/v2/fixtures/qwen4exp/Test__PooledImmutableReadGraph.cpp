@@ -9,6 +9,7 @@
 #include "PooledImmutableOriginalProgramReplay.h"
 #include "execution/qwen4exp/PooledImmutableParticipantReadGraph.h"
 #include "../../utils/CompiledGPUBackends.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 /** @return Original local or remote read holders, without substituting a storage/channel owner. */
 std::vector<q::PooledImmutableReadParticipant> readMembers(SourceGraphCase& c,const PooledImmutablePublicationCompletion& ready){
@@ -17,7 +18,7 @@ std::vector<q::PooledImmutableReadParticipant> readMembers(SourceGraphCase& c,co
 /** @return Actual source→publication→Ready, using the concrete original source/owner chain. */
 PooledImmutablePublicationCompletion readReady(SourceGraphCase& c){const auto source=appendPooledSourceCoordinatorMembers(c.graph,c.arena,c.sourceMembers,c.boundary,c.coordCode,*c.control,c.complete.last,"source",c.mixedVictim?&*c.mixedVictim:nullptr);const auto members=publicationMembers(c);return appendPooledPublicationCoordinator(c.graph,c.arena,source,members,c.coordCode,"publication");}
 /** @return Exact original FP32 consumer declaration; cold construction reads no live device data. */
-q::PooledNativeTensorSpan readOutput(SourceGraphCase& c){return {c.readOutput,BufferId::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)};}
+q::PooledNativeTensorSpan readOutput(SourceGraphCase& c){return {c.readOutput,qwen4exp::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)};}
 TEST(PooledImmutableReadGraph, ActualOriginalRootFactoriesAndAllIssuedEdgesRetainSuccessAndFailureDrain){
     std::vector<PooledOriginalRecipe> cases;
     for(size_t count:{1u,2u,4u,8u})for(uint32_t local=0;local<=count;++local)for(bool zero:{false,true}){

@@ -69,7 +69,7 @@ void Qwen4ExpPrimitiveStage::add(Qwen4ExpArenaBinding<Type> binding,
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
     require(binding.tensor && binding.tensor->native_type() == Type,
             "Qwen4Exp stage arena operand has the wrong native scalar type");
-    require(binding.buffer < BufferId::_COUNT, "Qwen4Exp stage requires a canonical arena BufferId");
+    require(isValidBufferId(binding.buffer), "Qwen4Exp stage requires a canonical arena BufferId");
     require(rows > 0 && columns > 0 && rows <= std::numeric_limits<std::size_t>::max() / columns / 4,
             "Qwen4Exp stage operand geometry is empty or overflows bytes");
     const auto bytes = rows * columns * 4;
@@ -593,17 +593,34 @@ bool Qwen4ExpPrimitiveStage::matchesNgramHashOutput(const TensorBase* root,Buffe
 ComputeStageType Qwen4ExpPrimitiveStage::type() const
 {
     return std::visit(Overload{
-        [](const BranchRMSNorm &) { return ComputeStageType::QWEN4EXP_BRANCH_RMS_NORM; },
-        [](const ResidualExpand &) { return ComputeStageType::QWEN4EXP_RESIDUAL_EXPAND; },
-        [](const ResidualDown &) { return ComputeStageType::QWEN4EXP_RESIDUAL_DOWN; },
-        [](const ResidualRead &) { return ComputeStageType::QWEN4EXP_RESIDUAL_READ; },
-        [](const ResidualWrite &) { return ComputeStageType::QWEN4EXP_RESIDUAL_WRITE; },
-        [](const ResidualWriteBranchRMSNorm &) { return ComputeStageType::QWEN4EXP_RESIDUAL_WRITE; },
-        [](const NgramHash &) { return ComputeStageType::QWEN4EXP_NGRAM_HASH; },
-        [](const PLEGate &) { return ComputeStageType::QWEN4EXP_PLE_GATE; },
-        [](const PLEConv &) { return ComputeStageType::QWEN4EXP_PLE_CONV; },
-        [](const CommitConvHistory &) { return ComputeStageType::QWEN4EXP_COMMIT_CONV_HISTORY; },
-        [](const CommitTokenHistory &) { return ComputeStageType::QWEN4EXP_COMMIT_TOKEN_HISTORY; }
+        [](const BranchRMSNorm &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const ResidualExpand &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const ResidualDown &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const ResidualRead &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const ResidualWrite &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const ResidualWriteBranchRMSNorm &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const NgramHash &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const PLEGate &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const PLEConv &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const CommitConvHistory &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const CommitTokenHistory &) { return ComputeStageType::MODEL_STATE_UPDATE; }
+    }, params_.operation);
+}
+
+const char *Qwen4ExpPrimitiveStage::stageTypeName() const
+{
+    return std::visit(Overload{
+        [](const BranchRMSNorm &) { return "QWEN4EXP_BRANCH_RMS_NORM"; },
+        [](const ResidualExpand &) { return "QWEN4EXP_RESIDUAL_EXPAND"; },
+        [](const ResidualDown &) { return "QWEN4EXP_RESIDUAL_DOWN"; },
+        [](const ResidualRead &) { return "QWEN4EXP_RESIDUAL_READ"; },
+        [](const ResidualWrite &) { return "QWEN4EXP_RESIDUAL_WRITE"; },
+        [](const ResidualWriteBranchRMSNorm &) { return "QWEN4EXP_RESIDUAL_WRITE"; },
+        [](const NgramHash &) { return "QWEN4EXP_NGRAM_HASH"; },
+        [](const PLEGate &) { return "QWEN4EXP_PLE_GATE"; },
+        [](const PLEConv &) { return "QWEN4EXP_PLE_CONV"; },
+        [](const CommitConvHistory &) { return "QWEN4EXP_COMMIT_CONV_HISTORY"; },
+        [](const CommitTokenHistory &) { return "QWEN4EXP_COMMIT_TOKEN_HISTORY"; }
     }, params_.operation);
 }
 

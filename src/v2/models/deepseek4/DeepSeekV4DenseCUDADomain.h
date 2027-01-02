@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4MappedShardDomain.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"

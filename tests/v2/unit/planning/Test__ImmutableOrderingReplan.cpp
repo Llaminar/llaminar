@@ -18,6 +18,7 @@
 #include "transfer/TransferEngine.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "memory/BufferArena.h"
 #include "../../utils/Qwen4ExpPlanningGGUFFixture.h"
 #include <gtest/gtest.h>
@@ -48,7 +49,7 @@ DevicePlanConfig consumer(DeviceType backend,std::uint64_t rows=64)
 /** @return Original native source words only; source/file authentication remains a separate real owner duty. */
 ImmutableRowTableSource source(const ModelMemoryProfile &profile)
 {
-    const auto &g=*profile.flash_next;
+    const auto &g=*qwen4exp::memoryGeometry(profile);
     return {.rows=g.ple_table_rows,.row_elements=g.ple_row_elements,.format=static_cast<GGUFTensorType>(g.ple_table_gguf_type)};
 }
 /** @return Canonical immutable request after mandatory graph/source owners are declared. */

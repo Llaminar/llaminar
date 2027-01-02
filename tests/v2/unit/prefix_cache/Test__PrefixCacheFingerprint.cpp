@@ -20,6 +20,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4GroupedRoutedSource.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 

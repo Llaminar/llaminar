@@ -59,6 +59,8 @@
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
@@ -474,17 +476,19 @@ size_t routedParticipantActivationBytes(
 /** @return Whether this actual continuation owns the model's PLE decoder block. */
 bool ownsNgramLookup(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
     const auto last = cfg.last_layer < 0 ? profile.n_layers - 1 : cfg.last_layer;
-    return profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-        cfg.first_layer <= static_cast<int>(profile.flash_next->ple_decoder_layer) &&
-        last >= static_cast<int>(profile.flash_next->ple_decoder_layer);
+    return qfn && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+        cfg.first_layer <= static_cast<int>(qfn->ple_decoder_layer) &&
+        last >= static_cast<int>(qfn->ple_decoder_layer);
 }
 /** @return Checked original source geometry without reading native table bytes. */
 ImmutableRowTableExtent ngramExtent(const ModelMemoryProfile &profile)
 {
-    if (!profile.flash_next || profile.flash_next->ple_table_row_bytes > std::numeric_limits<std::size_t>::max())
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    if (!qfn || qfn->ple_table_row_bytes > std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument("Ngram planning requires representable original source metadata");
-    const auto &g = *profile.flash_next;
+    const auto &g = *qfn;
     const auto extent = ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(g.ple_table_gguf_type),
         g.ple_table_rows, static_cast<std::size_t>(g.ple_table_row_bytes));
     if (extent.nativeBytes() != g.ple_table_native_bytes)
@@ -494,7 +498,7 @@ ImmutableRowTableExtent ngramExtent(const ModelMemoryProfile &profile)
 /** @return Original source geometry only; planning never opens a file or reads native payload. */
 ImmutableRowTableSource ngramNativeSource(const ModelMemoryProfile &profile)
 {
-    const auto extent=ngramExtent(profile);const auto &source=*profile.flash_next;
+    const auto extent=ngramExtent(profile);const auto &source=*qwen4exp::memoryGeometry(profile);
     ImmutableRowTableSource result{.rows=source.ple_table_rows,.row_elements=source.ple_row_elements,
         .format=static_cast<GGUFTensorType>(source.ple_table_gguf_type)};
     if(result.rowBytes()!=extent.rowBytes())
@@ -516,7 +520,8 @@ void requireGPUAdaptiveDomain(const ModelMemoryProfile &profile,const DevicePlan
         cfg.tensor_parallel_assignment->head_start >= 0 && cfg.tensor_parallel_assignment->kv_head_start >= 0 &&
         cfg.tensor_parallel_assignment->head_start <= profile.n_heads - cfg.tensor_parallel_assignment->head_count &&
         cfg.tensor_parallel_assignment->kv_head_start <= profile.n_kv_heads - cfg.tensor_parallel_assignment->kv_head_count;
-    if(!profile.flash_next || profile.mainLayerCount()!=48 || profile.flash_next->ple_heads!=16 ||
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    if(!qfn || profile.mainLayerCount()!=48 || qfn->ple_heads!=16 ||
         !cfg.device.is_gpu() || (cfg.total_shards!=1 && !exactTP) || cfg.batch_size!=1 || cfg.first_layer!=0 ||
         (cfg.last_layer>=0?cfg.last_layer:profile.mainLayerCount()-1)!=profile.mainLayerCount()-1 ||
         cfg.execution_role!=DeviceExecutionMemoryRole::ContinuationGraph || cfg.local_pipeline_backend ||
@@ -696,10 +701,11 @@ std::size_t fixedPLEPipelineScratch(const ModelMemoryProfile& profile, const Dev
     const auto* pipeline = fixedPLEPipeline(cfg);
     if (!pipeline)
         return 0;
-    if (!profile.flash_next)
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    if (!qfn)
         throw std::invalid_argument("Fixed PLE scratch requires its original QFN source");
     return pipeline->scratchBytes({cfg.world_rank, cfg.device}, pipeline->maximumRows(),
-        profile.flash_next->ple_table_row_bytes) / sizeof(std::int32_t);
+        qfn->ple_table_row_bytes) / sizeof(std::int32_t);
 }
 
 /**
@@ -714,11 +720,12 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
     if(!cfg.ngram_execution_policy || !cfg.ngram_execution_policy->isFixedHeadSharded())return 0;
     cfg.ngram_execution_policy->validate();
     const int p=cfg.total_shards;
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
     if (cfg.ngram_execution_policy->isCPUFixedHeadSharded())
     {
-        if (!profile.flash_next || profile.flash_next->ple_heads != 16 ||
-            profile.flash_next->ple_head_offsets.size() != 16 ||
-            profile.flash_next->ple_head_vocab_sizes.size() != 16 ||
+        if (!qfn || qfn->ple_heads != 16 ||
+            qfn->ple_head_offsets.size() != 16 ||
+            qfn->ple_head_vocab_sizes.size() != 16 ||
             cfg.ngram_tp_topology != ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU ||
             !cfg.device.is_cpu() || p < 2 || p > 16 || (16 % p) != 0 ||
             cfg.shard_index < 0 || cfg.shard_index >= p ||
@@ -729,8 +736,8 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
                 "CPU fixed-head lookup requires full-main global CPU TP with degree dividing 16 (2/4/8/16)");
         return p;
     }
-    if(!profile.flash_next || profile.mainLayerCount()!=48 || profile.flash_next->ple_heads!=16 ||
-       profile.flash_next->ple_head_offsets.size()!=16 || profile.flash_next->ple_head_vocab_sizes.size()!=16 ||
+    if(!qfn || profile.mainLayerCount()!=48 || qfn->ple_heads!=16 ||
+       qfn->ple_head_offsets.size()!=16 || qfn->ple_head_vocab_sizes.size()!=16 ||
        cfg.ngram_tp_topology!=ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal ||
        !cfg.device.is_gpu() || (p!=2 && p!=4 && p!=8) || cfg.shard_index<0 || cfg.shard_index>=p ||
        cfg.first_layer!=0 || cfg.last_layer!=profile.mainLayerCount()-1 || cfg.batch_size!=1 ||
@@ -751,14 +758,14 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
  */
 std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
-    if (profile.deepseek_v4) return deepseek4::SharedFP8Geometry::tileRows;
-    if (profile.flash_next && cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels) return 32u;
+    if (deepseek4::memoryGeometry(profile)) return deepseek4::SharedFP8Geometry::tileRows;
+    if (qwen4exp::memoryGeometry(profile) && cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels) return 32u;
     return 0u;
 }
 /** @return Whether a GPU serving session uses mixed-width DSpark block verification bodies. */
 bool servingMixedBlockVerify(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
-    return profile.deepseek_v4 && cfg.gpu_serving_request && cfg.gpu_serving_request->drafts > 0 &&
+    return deepseek4::memoryGeometry(profile) && cfg.gpu_serving_request && cfg.gpu_serving_request->drafts > 0 &&
         cfg.dspark_cuda && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN;
 }
 /** @return Dynamically computed decode body row cap for this serving session (Issue #163). */
@@ -782,9 +789,10 @@ std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const DevicePla
 /** @brief Hidden rows of a pooled MTP server that wait for the token after them. */
 CPUServingMTPGeometry servingMTPState(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
     return {.seats = cfg.batch_size, .verifier_rows = cfg.packed_cpu_serving_request->mtp_verifier_rows,
-        .residual_width = profile.flash_next ? static_cast<int>(profile.flash_next->residual_width) : profile.d_model,
-        .origin = profile.flash_next ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly};
+        .residual_width = qfn ? static_cast<int>(qfn->residual_width) : profile.d_model,
+        .origin = qfn ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly};
 }
 
 /** @return Same resident graph row capacity used by the complete device plan. */
@@ -853,7 +861,7 @@ NgramModeMemory ngramModeMemory(const ModelMemoryProfile &profile, const DeviceP
         return {arena,terminalHost,GPUGraphMemoryContract::reservationBytesPerExecutable(cfg.device)};
     }
     if (immutableRowLookupUsesNativeDeviceStorage(storage) || !cfg.device.is_gpu()) return {arena, 0u, 0u};
-    const auto &g = *profile.flash_next;
+    const auto &g = *qwen4exp::memoryGeometry(profile);
     const auto flattened = checkedMultiply(static_cast<std::size_t>(cfg.batch_size),
         static_cast<std::size_t>(rows), "native lookup flattened graph rows");
     const auto ids = checkedMultiply(flattened, g.ple_heads, "native lookup ID capacity");
@@ -887,7 +895,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .batch_size = cfg.batch_size,
             .resident_graph_rows = ngramActivationRows(profile, cfg),
             .context_tokens = cfg.max_seq_len > 0 ? cfg.max_seq_len : profile.max_seq_len,
-            .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
+            .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (deepseek4::memoryGeometry(profile) || qwen4exp::memoryGeometry(profile))),
             .local_d_ff = dff,
             .local_n_heads = heads,
             .local_n_kv_heads = kv,
@@ -1480,7 +1488,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 first_ngram_physical_owner=true;
                 if(placement.isGPUAdaptive())
                 {
-                    if(placement.gpuAdaptiveRowElements()!=profile.flash_next->ple_row_elements)
+                    if(placement.gpuAdaptiveRowElements()!=qwen4exp::memoryGeometry(profile)->ple_row_elements)
                         throw std::invalid_argument("Resolved adaptive row elements differ from the actual native source");
                     const auto geometry=AdaptiveImmutableLookupGeometry::fromLayoutWithLocalHot(placement.gpuAdaptiveLayout(),
                         ngramNativeSource(profile),placement.gpuAdaptiveRequest(),placement.gpuAdaptiveLocalHotCaches());
@@ -1920,7 +1928,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             };
             bool priced_qfn_serving_helpers = false;
             if (cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels &&
-                profile.flash_next.has_value() && cfg.total_shards == 1)
+                qwen4exp::memoryGeometry(profile) != nullptr && cfg.total_shards == 1)
             {
                 if (cfg.gpu_serving_request)
                 {
@@ -2073,9 +2081,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             !cfg.graph_snapshot_memory.authored_source_outputs.empty())
         {
-            if (!profile.flash_next)
+            const auto *qfn = qwen4exp::memoryGeometry(profile);
+            if (!qfn)
                 throw std::invalid_argument("Source-owned QSA snapshots require authenticated Flash Next metadata");
-            auto contribution = qwenSparseSnapshotMemory(*profile.flash_next, profile.mainLayerCount(), cfg.first_layer, last_layer,
+            auto contribution = qwenSparseSnapshotMemory(*qfn, profile.mainLayerCount(), cfg.first_layer, last_layer,
                 max_seq, cfg.batch_size, activation_seq,
                 cfg.graph_snapshot_memory.retained_main_forward_arena_count,
                 cfg.graph_snapshot_memory.authored_source_outputs);
@@ -2084,7 +2093,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 if (cfg.generation_request_capacity <= 0 || cfg.mtp_target_query_rows <= 0 ||
                     cfg.mtp_target_query_rows % cfg.generation_request_capacity != 0)
                     throw std::invalid_argument("QSA verifier snapshots require exact request-flattened retained row geometry");
-                const auto verifier = qwenSparseSnapshotMemory(*profile.flash_next, profile.mainLayerCount(),
+                const auto verifier = qwenSparseSnapshotMemory(*qfn, profile.mainLayerCount(),
                     cfg.first_layer, last_layer, max_seq, cfg.generation_request_capacity,
                     cfg.mtp_target_query_rows / cfg.generation_request_capacity,
                     cfg.graph_snapshot_memory.retained_main_forward_arena_count,
@@ -2429,8 +2438,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             if (const auto &serving = cfg.gpu_serving_request)
             {
                 auto own = [&]() -> std::optional<ModelServingState> {
-                    if (!profile.deepseek_v4) return std::nullopt;
-                    auto geom = profile.deepseek_v4->withIndexerStorage(
+                    const auto *dsv4 = deepseek4::memoryGeometry(profile);
+                    if (!dsv4) return std::nullopt;
+                    auto geom = dsv4->withIndexerStorage(
                         deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic));
                     if (cfg.dspark_cuda && serving->drafts)
                     {
@@ -2474,9 +2484,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 live_recurrent_state_bytes = checkedMultiply(live_recurrent_state_bytes, static_cast<std::size_t>(serving->seats),
                     "recurrent state of the serving seats");
                 gpu_sparse_seat_state = {};
-                if (profile.flash_next)
+                const auto *qfn_geom = qwen4exp::memoryGeometry(profile);
+                if (qfn_geom)
                 {
-                    const auto &fn = *profile.flash_next;
+                    const auto &fn = *qfn_geom;
                     gpu_sparse_seat_state.sparse_layers = static_cast<int>(std::ranges::count_if(
                         fn.sparse_decoder_layers,
                         [&](auto layer) { return static_cast<int>(layer) < profile.mainLayerCount(); }));
@@ -2492,7 +2503,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 {
                     if (!gpu_seat_state_layers) throw std::invalid_argument("The predictor of a model without recurrent state has no serving bodies on a GPU");
                     // The predictor has one attention layer. Its rows are one more section of each page, and the hidden row before the next token belongs to the state of a seat.
-                    const int hidden_w = profile.flash_next ? static_cast<int>(profile.flash_next->residual_width) : profile.d_model;
+                    const int hidden_w = qfn_geom ? static_cast<int>(qfn_geom->residual_width) : profile.d_model;
                     gpu_serving_attention->layers += 1;
                     gpu_seat_state_bytes += static_cast<std::size_t>(hidden_w) * sizeof(float);
                     const auto geometry = HybridGDNStateGeometry::resolve(profile.n_heads, 0, local_query_heads, profile.gdn_group_count, profile.gdn_time_step_rank,
@@ -2581,10 +2592,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 prefix_capacity_layout.hybrid_device_state_bytes = persistent_state.prefix_hybrid_device_state_bytes;
                 prefix_capacity_layout.hybrid_state_bytes = persistent_state.prefix_hybrid_device_state_bytes;
                 prefix_capacity_layout.includes_hybrid_state = persistent_state.prefix_hybrid_device_state_bytes > 0;
+                const auto *qfn_prefix = qwen4exp::memoryGeometry(profile);
                 if (cfg.mtp_enabled &&
                     persistent_state.mtp_full_attention_layers > 0)
                 {
-                    prefix_capacity_layout.mtp_origin=profile.flash_next ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly;
+                    prefix_capacity_layout.mtp_origin=qfn_prefix ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly;
                     prefix_capacity_layout.mtp_layers = persistent_state.mtp_full_attention_layers;
                     prefix_capacity_layout.mtp_kv_bytes = checkedMultiply(
                             static_cast<size_t>(
@@ -2612,7 +2624,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     if (cfg.mtp_enabled)
                     {
                         prefix_capacity_layout.terminal_hidden_bytes = checkedMultiply(
-                                profile.flash_next ? profile.flash_next->residual_width : static_cast<size_t>(
+                                qfn_prefix ? qfn_prefix->residual_width : static_cast<size_t>(
                                     std::max(0, profile.d_model)),
                                 sizeof(float),
                                 "prefix terminal hidden state");
@@ -2649,16 +2661,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     prefix_capacity_layout.includes_terminal_logits = true;
                 }
 
-                if (profile.flash_next)
+                if (qfn_prefix)
                 {
-                    const bool owns_ple = cfg.first_layer <= static_cast<int>(profile.flash_next->ple_decoder_layer) &&
-                        static_cast<int>(profile.flash_next->ple_decoder_layer) <= last_layer;
+                    const bool owns_ple = cfg.first_layer <= static_cast<int>(qfn_prefix->ple_decoder_layer) &&
+                        static_cast<int>(qfn_prefix->ple_decoder_layer) <= last_layer;
                     prefix_capacity_layout = qwen4ExpPrefixCapacityLayout(prefix_capacity_layout,
                         {.sparse_layers = static_cast<size_t>(persistent_state.main_sparse_attention_layers),
-                         .ple_channels = owns_ple ? profile.flash_next->residual_width : 0u},
+                         .ple_channels = owns_ple ? qfn_prefix->residual_width : 0u},
                         {.sparse_layers = static_cast<size_t>(persistent_state.mtp_sparse_attention_layers)}, max_seq);
                 }
-                if (profile.deepseek_v4)
+                if (const auto *dsv4 = deepseek4::memoryGeometry(profile))
                 {
                     // Same authority as the live owner's prefixPayloadCapacityLayout().
                     prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
@@ -2667,7 +2679,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         prefix_capacity_layout.drafter_endpoint.emplace(cfg.dspark_cuda->weights().manifest().contextLayout(), max_seq);
                     prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
                         deepSeekV4ArchiveGeometry(
-                            profile.deepseek_v4->slice(cfg.first_layer, last_layer).withIndexerStorage(
+                            dsv4->slice(cfg.first_layer, last_layer).withIndexerStorage(
                                 deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)),
                             max_seq));
                 }
@@ -2753,7 +2765,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         activation_seq,
                         profile.d_model,
                         *cfg.local_tp_backend,
-                        profile.deepseek_v4 && cfg.device.is_cuda()
+                        deepseek4::memoryGeometry(profile) && cfg.device.is_cuda()
                             ? LocalTPWireContract::NativeFP32Only
                             : LocalTPWireContract::IncludesFP16Conversion)
                         .perDeviceBytes();
@@ -2821,8 +2833,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
                     "DeepSeek-V4 DSpark CPU canonical activation roots");
             }
-            if (cfg.gpu_serving_request && profile.deepseek_v4)
-                activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4,
+            if (const auto *dsv4 = deepseek4::memoryGeometry(profile);
+                cfg.gpu_serving_request && dsv4)
+                activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*dsv4,
                     {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, cfg)), .context = max_seq,
                         .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
                     "rows of several serving requests");
@@ -2968,11 +2981,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.mtp_enabled
                             ? cfg.mtp_target_query_rows
                             : 0,
-                    .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
+                    .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (deepseek4::memoryGeometry(profile) || qwen4exp::memoryGeometry(profile))),
                     .seat_recurrent_state = cfg.gpu_serving_request.has_value(),
                     .generation_request_capacity = cfg.generation_request_capacity,
                     .gpu_gdn_retention = gdn_retained,
-                    .mtp_dense_layout = cfg.mtp_enabled && profile.flash_next_predictor
+                    .mtp_dense_layout = cfg.mtp_enabled && qwen4exp::predictorMetadata(profile)
                         ? std::optional{cfg.mtp_shifted_kv_head_layout} : std::nullopt,
                     .mtp_terminal_logits_layout =
                         replicated_dense_decode
@@ -3211,10 +3224,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             });
         };
         const int last_main = std::min(last_layer, profile.mainLayerCount() - 1);
+        const bool has_qfn_workspace = qwen4exp::memoryGeometry(profile) != nullptr;
 #endif
 #ifdef HAVE_ROCM
         if (cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
-            cfg.device.is_rocm() && profile.flash_next && cfg.first_layer <= last_main &&
+            cfg.device.is_rocm() && has_qfn_workspace && cfg.first_layer <= last_main &&
             cfg.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
             useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(cfg.usesGFX906MI50Kernels()), ForwardExecutionPhase::Decode,
                 ForwardExecutionRole::MainInference, 1, cfg.batch_size))
@@ -3236,7 +3250,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 break;
             }
         }
-        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+        if (has_qfn_workspace && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             usesRetainedGDNPreAttention(qfnRetainedGDNPreAttentionEnabled(cfg.usesGFX906MI50Kernels()),
                 cfg.device, cfg.routed_compute_policy, ForwardExecutionPhase::Decode,
                 ForwardExecutionRole::MainInference, 1, cfg.batch_size))
@@ -3246,7 +3260,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             // setup arithmetic already frozen above for prepared weight pricing.
             for (int layer = cfg.first_layer; layer <= last_main; ++layer)
             {
-                if (profile.flashNextSparseLayerCount(layer, layer) ||
+                if (profile.sparseLayerCount(layer, layer) ||
                     !qfnRetainedGDNPreAttentionEnabled(cfg.usesGFX906MI50Kernels() &&
                         qwen4ExpRetainedGDNSources(layer, matches_source).supports(
                             weight_source_policy.gdn_projection_arithmetic)))
@@ -3257,12 +3271,12 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 break;
             }
         }
-        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+        if (has_qfn_workspace && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             usesRetainedROCmQSAAttention(qfnRetainedROCmQSAAttentionEnabled(cfg.usesGFX906MI50Kernels()),
                 cfg.device, ForwardExecutionPhase::Decode,
                 ForwardExecutionRole::MainInference, 1, cfg.batch_size))
         {
-            if (profile.flashNextSparseLayerCount(cfg.first_layer, last_main) > 0)
+            if (profile.sparseLayerCount(cfg.first_layer, last_main) > 0)
             {
                 workspace_bytes = checkedAdd(workspace_bytes,
                     retainedROCmQSAAttentionWorkspace().total_bytes_with_alignment(),
@@ -3271,13 +3285,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         }
 #endif
 #ifdef HAVE_CUDA
-        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+        if (has_qfn_workspace && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             usesRetainedCUDAGDN(qfnRetainedCUDAGDNEnabled(true), cfg.device,
                 ForwardExecutionPhase::Decode, ForwardExecutionRole::MainInference, 1, cfg.batch_size))
         {
             for (int layer = cfg.first_layer; layer <= last_main; ++layer)
             {
-                if (profile.flashNextSparseLayerCount(layer, layer) ||
+                if (profile.sparseLayerCount(layer, layer) ||
                     !qfnRetainedCUDAGDNEnabled(
                         qwen4ExpRetainedGDNSources(layer, matches_source).supports(
                             weight_source_policy.gdn_projection_arithmetic)))
@@ -3288,11 +3302,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 break;
             }
         }
-        if (profile.flash_next && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
+        if (has_qfn_workspace && cfg.execution_role == DeviceExecutionMemoryRole::ContinuationGraph &&
             usesRetainedCUDAQSAAttention(qfnRetainedCUDAQSAAttentionEnabled(true), cfg.device,
                 ForwardExecutionPhase::Decode, ForwardExecutionRole::MainInference, 1, cfg.batch_size))
         {
-            if (profile.flashNextSparseLayerCount(cfg.first_layer, last_main) > 0)
+            if (profile.sparseLayerCount(cfg.first_layer, last_main) > 0)
             {
                 workspace_bytes = checkedAdd(workspace_bytes,
                     retainedCUDAQSAAttentionWorkspace().total_bytes_with_alignment(),
@@ -3850,10 +3864,11 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const std::size_t terminal_bytes = terminal ? CPUStorageRoot<float>(
                 checkedMultiply(terminal_rows, row_floats, "pooled terminal logits"),
                 PhysicalMemoryOwner::PrefixHostTier, cfg.device).physicalBytes() : 0;
+            const auto *qfn_pooled = qwen4exp::memoryGeometry(profile);
             const std::size_t seat_bytes = cfg.prefix_cache.enabled
                 ? allocator->bom().bytes(PhysicalMemoryOwner::RecurrentLiveState) / static_cast<std::size_t>(cfg.batch_size) +
-                    (profile.flash_next ? (profile.sparseServingState()->arena_floats +
-                        (mtp ? profile.flash_next->residual_width : 0u)) * sizeof(float) : 0u)
+                    (qfn_pooled ? (profile.sparseServingState()->arena_floats +
+                        (mtp ? qfn_pooled->residual_width : 0u)) * sizeof(float) : 0u)
                 : 0u;
             const PooledCheckpointPolicy checkpoint_policy{request.geometry.page_tokens, terminal, mtp};
             const std::size_t images_per_record = seat_bytes
@@ -3981,7 +3996,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.state_spans = static_cast<std::uint32_t>(gpu_seat_state_layers) * (profile.gdn_conv_kernel_size > 1 ? 2u : 1u)
             + static_cast<std::uint32_t>(gpu_sparse_seat_state.spanCount());
         session.most_drafts = static_cast<std::uint32_t>(request.drafts);
-        session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.flash_next ? profile.flash_next->residual_width : profile.d_model) : 0u;
+        const auto *qfn_serving = qwen4exp::memoryGeometry(profile);
+        session.hidden_width = request.drafts ? static_cast<std::uint32_t>(qfn_serving ? qfn_serving->residual_width : profile.d_model) : 0u;
         session.state_spans += request.drafts != 0;
         session.counted_pieces = servingCountedPieces(profile, cfg);
         if (gpu_serving_own_state)
@@ -3997,7 +4013,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             session.confidence_scheduled = is_dspark_block;
             // Leave session.cost_*_us at 0 so the serving window calibrates the affine step cost
             // ledger once at runtime startup on the live GPU(s), model weights, and quantization.
-            if (profile.deepseek_v4->image_bank_rows)
+            if (profile.imageBankRows())
             {
                 session.image_token = deepseek4::kImageSentinelBase;
                 session.image_tokens = static_cast<std::uint32_t>(deepseek4::kImageSentinelCount);
@@ -4142,15 +4158,16 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
         const auto [prior,inserted]=resolved_host_providers.emplace(key,placement);
         if(!inserted && *prior->second!=*placement)
             throw std::invalid_argument("One shared host provider cannot deduplicate conflicting resolved layouts/requests/live envelopes");
+        const auto *qfn = qwen4exp::memoryGeometry(profile);
         if(placement->isHostAdaptive() && immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-            profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
+            qfn->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
                 placement->hostAdaptiveMaximumLiveRows())
             throw std::invalid_argument("Resolved adaptive provider is smaller than an actual consumer's live-ID envelope");
         if(placement->isGPUAdaptive())
         {
             requireGPUAdaptiveDomain(profile,cfg);
             if(immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-                profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
+                qfn->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0)>
                     placement->gpuAdaptiveMaximumLiveRows())
                 throw std::invalid_argument("Resolved mixed domain cannot shrink its original live-ID envelope");
         }
@@ -4217,7 +4234,7 @@ std::vector<MemoryPlan> MemoryPlanner::planGroups(
             if(*cfg.ngram_execution_policy!=policy || cfg.ngram_host_placement!=first.ngram_host_placement)
                 throw std::invalid_argument("Shared host adaptive consumers have conflicting policy/locality before admission");
             maximum=std::max(maximum,immutableRowTableMaximumLiveIds(ngramActivationRows(profile,cfg),cfg.batch_size,
-                profile.flash_next->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0));
+                qwen4exp::memoryGeometry(profile)->ple_heads,cfg.mtp_target_query_rows,cfg.mtp_enabled?cfg.mtp_target_query_rows:0));
         }
         const std::vector<std::vector<DevicePlanConfig>> groups{configs};
         const auto input=immutableRowTablePlacementInput(profile,groups,host,first.ngram_host_placement);
@@ -4719,11 +4736,12 @@ std::optional<ImmutableRowTableAdmissionRequest> MemoryPlanner::immutableRowTabl
             cfg.tensor_parallel_assignment ? cfg.tensor_parallel_assignment->kv_head_start : 0,
             cfg.tensor_parallel_assignment ? cfg.tensor_parallel_assignment->kv_head_count : 0});
     }
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
     if(requested.isHostAdaptive() || requested.isGPUAdaptive())
     {
         std::size_t maximum=0;
         for(const auto &c:consumers)
-            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,profile.flash_next->ple_heads,
+            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,qfn->ple_heads,
                 c.mtp_rows,c.retained_mtp_rows));
         for(const auto &group:groups)for(const auto &cfg:group)
             if(ownsNgramLookup(profile,cfg) && cfg.ngram_host_placement!=host_placement)
@@ -4772,7 +4790,7 @@ std::optional<ImmutableRowTableAdmissionRequest> MemoryPlanner::immutableRowTabl
     const auto fixed=planGroups(profile,consumer_groups);
     for(const auto &group:fixed)for(const auto &bom:group.physicalPlan().resources())required.add(bom);
     auto provision=std::shared_ptr<const ImmutableRowTableExecutionProvision>(new ImmutableRowTableExecutionProvision(
-        requested,*profile.flash_next,host_placement,std::move(consumers),execution.build(),required.build()));
+        requested,*qfn,host_placement,std::move(consumers),execution.build(),required.build()));
     if(requested.isFixedHeadSharded())provision->require(requested,input,provision->requiredBase());
     // Execution is already in the frozen base; only the original bulk table
     // and genuinely incremental resident upload remain lowest priority.
@@ -4802,7 +4820,8 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     PhysicalMemoryPlan execution,PhysicalMemoryPlan required_base,const NativeOrderingEventBudgetProjection& ordering,
     const std::shared_ptr<const RetainedHostServiceDeclarations>& originalServices)
 {
-    if(!profile.flash_next || ngramExtent(profile)!=input.extent() || consumers.empty())
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
+    if(!qfn || ngramExtent(profile)!=input.extent() || consumers.empty())
         throw std::invalid_argument("Remote ngram provision requires the receiver's exact original source metadata");
     PhysicalMemoryPlanBuilder independently_derived;
     std::set<std::tuple<int, std::string>> executionWorkers;
@@ -4892,7 +4911,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     {
         std::size_t maximum=0;
         for(const auto &c:consumers)
-            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,profile.flash_next->ple_heads,
+            maximum=std::max(maximum,immutableRowTableMaximumLiveIds(c.rows,c.batch,qfn->ple_heads,
                 c.mtp_rows,c.retained_mtp_rows));
         PhysicalMemoryPlan mandatory;
         if(requested.isGPUAdaptive()){
@@ -4926,7 +4945,7 @@ std::shared_ptr<const ImmutableRowTableExecutionProvision> MemoryPlanner::restor
     if(required_base.requiredFootprintMismatch(mandatory_floor.build()))
         throw std::invalid_argument("Remote ngram provision fixed base omits common activation plus mandatory execution");
     auto result=std::shared_ptr<const ImmutableRowTableExecutionProvision>(new ImmutableRowTableExecutionProvision(
-        requested,*profile.flash_next,input.hostPlacement(),std::move(consumers),std::move(execution),std::move(required_base)));
+        requested,*qfn,input.hostPlacement(),std::move(consumers),std::move(execution),std::move(required_base)));
     result->require(requested,input,result->requiredBase());return result;
 }
 

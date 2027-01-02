@@ -16,6 +16,7 @@
 #include <typeinfo>
 #include "../../../utils/CompiledGPUBackends.h"
 #include <fstream>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 TEST(PooledImmutableOwnerPinChain, OriginalConcretePositiveAndC0ChainsPass){for(uint32_t capacity:{0u,3u}){OwnerChainCase c(capacity);
     EXPECT_NO_THROW(requirePooledPinOwnerCompletion(c.graph,c.returned,c.complete.last));const auto before=c.graph.getExecutionOrder().size();
@@ -610,7 +611,7 @@ class CurrentDemandTrunk final:public IComputeStage {
 public:
     explicit CurrentDemandTrunk(DeviceId device):IComputeStage(device){}
     bool execute(IDeviceContext*)override{return true;}
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_SOURCE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_SOURCE_PHASE;}
     bool supportsBackend(ComputeBackendType)const override{return false;}
     StageBufferRequirements getBufferRequirements()const override{return {};}
     StageBufferContract bufferContract()const override{return {};}
@@ -639,7 +640,7 @@ TEST(PooledImmutableCurrentDemand, SourcePublishedBeforeTrunkAndResponseAfterTru
         std::vector<q::PooledImmutableReadParticipant> readers;
         for(const auto& member:ready.owners)readers.emplace_back(q::PooledImmutableCapturedReadWave::bind(std::get<std::shared_ptr<const q::PooledImmutableCapturedPublicationWave>>(member),c.memory));
         const auto read=appendPooledReadCoordinator(c.graph,c.arena,ready,readers,
-            {c.readOutput,BufferId::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)},"read","original_output");
+            {c.readOutput,qwen4exp::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)},"read","original_output");
         std::vector<q::PooledImmutableRetirementParticipant> retiring;
         for(const auto& member:read.owners)retiring.emplace_back(q::PooledImmutableCapturedRetirementWave::bind(std::get<std::shared_ptr<const q::PooledImmutableCapturedReadWave>>(member),c.memory));
         const auto retired=appendPooledRetirementCoordinator(c.graph,c.arena,read,retiring,c.coordCode,"retirement");
@@ -740,10 +741,10 @@ TEST(PooledImmutableCurrentDemand, RealFactoryRegenerationConsumesOriginalFrameA
         .nativeFormat=declared.format,.nativeRowElements=static_cast<int>(declared.row_elements),.nativeRowBytes=declared.owner.row_bytes};
     context.hash.multipliers={9007199254740993ULL,9007199254740995ULL,9007199254740997ULL};
     for(int head=0;head<16;++head){context.hash.moduli[head]=7;context.hash.offsets[head]=7*head;}
-    const Qwen4ExpFloatBinding output(*c.readOutput,BufferId::QFN_PLE_EMBEDDING);
+    const Qwen4ExpFloatBinding output(*c.readOutput,qwen4exp::QFN_PLE_EMBEDDING);
     const Qwen4ExpPLEBuffers buffers{
         Qwen4ExpNativeIntInput{context.device,static_cast<const std::int32_t*>(c.queryTokens->gpu_data_ptr()),1},
-        Qwen4ExpIntBinding(*c.queryPrior,BufferId::QFN_PLE_TOKEN_HISTORY),Qwen4ExpIntBinding(*c.ids,BufferId::QFN_NGRAM_ROW_IDS),
+        Qwen4ExpIntBinding(*c.queryPrior,qwen4exp::QFN_PLE_TOKEN_HISTORY),Qwen4ExpIntBinding(*c.ids,qwen4exp::QFN_NGRAM_ROW_IDS),
         output,output,output,output,output,output,output,output};
     std::shared_ptr<const q::IPooledImmutableNativeKernels> first=q::createCUDAPooledImmutableNativeKernels();
     std::shared_ptr<const q::IPooledImmutableNativeKernels> second=q::createCUDAPooledImmutableNativeKernels();
@@ -785,10 +786,10 @@ TEST(PooledImmutableCurrentDemand, CountedPrefillKeepsOriginalLiveExtentAuthorit
         .nativeFormat=declared.format,.nativeRowElements=static_cast<int>(declared.row_elements),.nativeRowBytes=declared.owner.row_bytes};
     context.hash.multipliers={9007199254740993ULL,9007199254740995ULL,9007199254740997ULL};
     for(int head=0;head<16;++head){context.hash.moduli[head]=7;context.hash.offsets[head]=7*head;}
-    const Qwen4ExpFloatBinding output(*c.readOutput,BufferId::QFN_PLE_EMBEDDING);
+    const Qwen4ExpFloatBinding output(*c.readOutput,qwen4exp::QFN_PLE_EMBEDDING);
     const Qwen4ExpPLEBuffers buffers{
         Qwen4ExpNativeIntInput{device,static_cast<const std::int32_t*>(c.queryTokens->gpu_data_ptr()),4},
-        Qwen4ExpIntBinding(*c.queryPrior,BufferId::QFN_PLE_TOKEN_HISTORY),Qwen4ExpIntBinding(*c.ids,BufferId::QFN_NGRAM_ROW_IDS),
+        Qwen4ExpIntBinding(*c.queryPrior,qwen4exp::QFN_PLE_TOKEN_HISTORY),Qwen4ExpIntBinding(*c.ids,qwen4exp::QFN_NGRAM_ROW_IDS),
         output,output,output,output,output,output,output,output};
     const auto rows=DeviceRowRange::deviceCounted(4,live);
     const Qwen4ExpPooledLookupStorage storage{&c.arena,c.boundary,c.coordCode,*c.control,rows,
@@ -842,16 +843,16 @@ TEST(PooledImmutableOwnerPinChain, SoleLocalDirectedSourceKeepsOriginalPhasesAnd
             auto* live=static_cast<std::int32_t*>(c.queryLive->gpu_data_ptr());
             const auto tokens=counted?DeviceRowRange::deviceCounted(4,live):DeviceRowRange::fullyActive(4);
             q::PooledNativeOperandSpans begin{};
-            begin[static_cast<unsigned>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{c.ids,BufferId::QFN_NGRAM_ROW_IDS,0,64*sizeof(std::uint64_t)};
+            begin[static_cast<unsigned>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{c.ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,64*sizeof(std::uint64_t)};
             if(counted)begin[static_cast<unsigned>(q::PooledNativeOperand::OriginalCount)]=q::PooledNativeTensorSpan{c.queryLive,BufferId::PREFILL_CHUNK_GEOMETRY,0,sizeof(std::int32_t)};
             const auto& p=c.boundary->pooledStorage()->geometry().parameters();
             begin[static_cast<unsigned>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{
-                c.boundary->pooledStorage()->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,
+                c.boundary->pooledStorage()->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,
                 p.offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),sizeof(std::uint64_t)};
             ComputeGraph graph;
             const auto completed=appendPooledImmutableDirectedLookupGraph(graph,c.arena,c.boundary,transport,c.coordCode,
                 {tokens.repeatEachRow(16),n::OriginalIdWidth::UInt64},begin,*c.control,
-                {c.readOutput,BufferId::QFN_PLE_EMBEDDING,0,64*160*sizeof(float)},"p1","p1/output");
+                {c.readOutput,qwen4exp::QFN_PLE_EMBEDDING,0,64*160*sizeof(float)},"p1","p1/output");
             const auto local=std::get<std::shared_ptr<const PooledImmutableLocalRetirementCompletion>>(completed.retirement);
             ASSERT_TRUE(local);EXPECT_NO_THROW(requirePooledSourceRetirementCompletion(graph,completed.retirement));
             // Use the real model hash constructor and the same exact typed
@@ -863,8 +864,8 @@ TEST(PooledImmutableOwnerPinChain, SoleLocalDirectedSourceKeepsOriginalPhasesAnd
             graph.addNode("model/hash",std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
                 .device_id=device,.rows=rows,.operation=Qwen4ExpPrimitiveStage::NgramHash{
                     Qwen4ExpNativeIntInput{device,static_cast<const std::int32_t*>(c.queryTokens->gpu_data_ptr()),4},
-                    Qwen4ExpIntBinding(*c.queryPrior,BufferId::QFN_PLE_TOKEN_HISTORY),
-                    Qwen4ExpIntBinding(*c.ids,BufferId::QFN_NGRAM_ROW_IDS),policy}}),device);
+                    Qwen4ExpIntBinding(*c.queryPrior,qwen4exp::QFN_PLE_TOKEN_HISTORY),
+                    Qwen4ExpIntBinding(*c.ids,qwen4exp::QFN_NGRAM_ROW_IDS),policy}}),device);
             graph.addDependency(completed.source.first,"model/hash");
             ASSERT_TRUE(completed.source.demand);
             declareDemandTrunk(graph,device,completed.source.demand->published);
@@ -904,9 +905,9 @@ TEST(PooledImmutableCurrentDemand, GroupedPrefixRejectsMissingPriorAndSubstitute
         Qwen4ExpPLEContext context{.device=device,.prefix="L1_ple_",.rows={4,Qwen4ExpNativeIntInput{device,live,1}},.hidden=1,.epsilon=1e-6f,
             .nativeFormat=declared.format,.nativeRowElements=static_cast<int>(declared.row_elements),.nativeRowBytes=declared.owner.row_bytes,
             .arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier,.projectionRows=rows};
-        const Qwen4ExpFloatBinding output(*c.readOutput,BufferId::QFN_PLE_EMBEDDING);
+        const Qwen4ExpFloatBinding output(*c.readOutput,qwen4exp::QFN_PLE_EMBEDDING);
         const Qwen4ExpPLEBuffers buffers{Qwen4ExpNativeIntInput{device,static_cast<const std::int32_t*>(c.queryTokens->gpu_data_ptr()),4},
-            Qwen4ExpIntBinding(*c.queryPrior,BufferId::QFN_PLE_TOKEN_HISTORY),Qwen4ExpIntBinding(*c.ids,BufferId::QFN_NGRAM_ROW_IDS),
+            Qwen4ExpIntBinding(*c.queryPrior,qwen4exp::QFN_PLE_TOKEN_HISTORY),Qwen4ExpIntBinding(*c.ids,qwen4exp::QFN_NGRAM_ROW_IDS),
             output,output,output,output,output,output,output,output};
         const Qwen4ExpPooledLookupStorage storage{&c.arena,c.boundary,c.coordCode,*c.control,rows,
             Qwen4ExpIntBinding(*c.queryLive,BufferId::PREFILL_CHUNK_GEOMETRY),{}};

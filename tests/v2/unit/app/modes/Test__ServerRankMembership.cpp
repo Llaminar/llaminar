@@ -12,6 +12,7 @@
  */
 #include "app/modes/ServerRankMembership.h"
 #include "app/modes/ServerExecutionEvidence.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include <gtest/gtest.h>
 
 using namespace llaminar2;
@@ -438,8 +439,9 @@ TEST(ServerExecutionEvidence, ReportsActualRoutedComputeAndRejectsUniformAssumpt
 TEST(ServerExecutionEvidence, SparseTrunkAndDensePredictorHaveIndependentAttentionOwners)
 {
     ModelMemoryProfile model{.architecture = "qwen4exp", .n_layers = 4};
-    model.flash_next.emplace();
-    model.flash_next->sparse_decoder_layers = {1, 3};
+    qwen4exp::updatePlanningGeometry(model, [](auto &pg) {
+        pg.geometry.sparse_decoder_layers = {1, 3};
+    });
     for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
     {
         RankExecutionPlan plan;
@@ -450,8 +452,8 @@ TEST(ServerExecutionEvidence, SparseTrunkAndDensePredictorHaveIndependentAttenti
         EXPECT_TRUE(off.at("flash_attention_devices").empty());
 
         model.mtp_layer_count = 1;
-        model.flash_next_predictor = Qwen4ExpPredictorMetadata{4, Qwen4ExpPredictorAttention::Dense,
-            Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::SharedGGUF};
+        qwen4exp::setPredictorMetadata(model, Qwen4ExpPredictorMetadata{4, Qwen4ExpPredictorAttention::Dense,
+            Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::SharedGGUF});
         plan.runtime.mtp.enabled = true;
         plan.has_lm_head = true;
         const auto mixed = serverExecutionTopologyTags(selected, plan, model);
@@ -460,7 +462,7 @@ TEST(ServerExecutionEvidence, SparseTrunkAndDensePredictorHaveIndependentAttenti
         plan.has_lm_head = false;
         EXPECT_TRUE(serverExecutionTopologyTags(selected, plan, model).at("flash_attention_devices").empty());
         model.mtp_layer_count = 0;
-        model.flash_next_predictor.reset();
+        qwen4exp::setPredictorMetadata(model, std::nullopt);
     }
 }
 

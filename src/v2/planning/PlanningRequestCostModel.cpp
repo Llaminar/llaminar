@@ -25,6 +25,7 @@
 #include "collective/DeviceCountedAllGather.h"
 #include "interfaces/IMPIContext.h"
 #include "loaders/WeightIdentity.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include "utils/Logger.h"
 #include <algorithm>
@@ -863,9 +864,10 @@ namespace llaminar2
                         // not the transformer's hidden width. HC/PLE gains
                         // already span their full branch or lexical vector.
                         double coordinates = extension_norm ? elements : norm ? std::max(elements, double(profile.d_model)) : elements;
-                        if (weight.role == WeightRole::SparseIndexerNorm && profile.flash_next)
+                        if (const auto *qfn = qwen4exp::memoryGeometry(profile);
+                            weight.role == WeightRole::SparseIndexerNorm && qfn)
                             coordinates *= weight.source_name.ends_with(".indexer.q_norm.weight")
-                                ? profile.flash_next->indexer_query_heads : profile.flash_next->indexer_key_heads;
+                                ? qfn->indexer_query_heads : qfn->indexer_key_heads;
                         const double operations = weight.role == WeightRole::GDNSsmParam ? 0 :
                             count * coordinates * (norm ? 8.0 :
                                 weight.role == WeightRole::SharedExpertInputGate || weight.role == WeightRole::PerLayerEmbeddingConvolution ? 2.0 : 1.0);
@@ -1453,7 +1455,8 @@ namespace llaminar2
                 (result.communication - layer_comm_before) +
                 (result.ssd_expert_io - layer_ssd_io_before);
             ++stage_layers.back();
-            if (profile.flash_next && layer == static_cast<int>(profile.flash_next->ple_decoder_layer))
+            if (const auto *qfn = qwen4exp::memoryGeometry(profile);
+                qfn && layer == static_cast<int>(qfn->ple_decoder_layer))
                 ple_stage = result.stage_seconds.size() - 1u;
             previous = std::move(continuation);
         }
@@ -1574,9 +1577,10 @@ namespace llaminar2
                             weight.role == WeightRole::SparseIndexerNorm || weight.role == WeightRole::PerLayerEmbeddingNorm;
                         const bool norm = extension_norm || weight.role == WeightRole::Norm || weight.role == WeightRole::OutputNorm;
                         double coordinates = extension_norm ? elements : norm ? std::max(elements, double(profile.d_model)) : elements;
-                        if (weight.role == WeightRole::SparseIndexerNorm && profile.flash_next)
+                        if (const auto *qfn = qwen4exp::memoryGeometry(profile);
+                            weight.role == WeightRole::SparseIndexerNorm && qfn)
                             coordinates *= weight.source_name.ends_with(".indexer.q_norm.weight")
-                                ? profile.flash_next->indexer_query_heads : profile.flash_next->indexer_key_heads;
+                                ? qfn->indexer_query_heads : qfn->indexer_key_heads;
                         const double operations = weight.role == WeightRole::GDNSsmParam ? 0 :
                             count * coordinates * (norm ? 8.0 :
                                 weight.role == WeightRole::SharedExpertInputGate || weight.role == WeightRole::PerLayerEmbeddingConvolution ? 2.0 : 1.0);

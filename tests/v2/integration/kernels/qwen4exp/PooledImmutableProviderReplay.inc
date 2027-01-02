@@ -35,7 +35,7 @@ public:
     /** @return Exact native backend for the original device. */
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
     /** @return Fixture marker category, distinct from a CPU callback. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_NGRAM_LOOKUP;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP;}
     /** @return Complete immutable marker/device identity; replay never rebinds it. */
     std::uint64_t graphCaptureVariantSignature()const override{return 0x43415553414c0100ULL^reinterpret_cast<std::uintptr_t>(marker_)^(static_cast<std::uint64_t>(device().type)<<48)^static_cast<std::uint64_t>(device().ordinal);}
     /** @return No tensor snapshot is invented by the fixture terminal marker. */
@@ -108,10 +108,10 @@ public:
     /** @return Only original preallocated root reads/writes. */
     StageBufferContract bufferContract()const override{
         auto contract=StageBufferContract::build();
-        if(fault_.action==n::OwnerAction::Pin)contract.addInput(BufferId::QFN_POOLED_OWNER_FRAME,"INT8").addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
-        else contract.addInput(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8").addPreallocatedInOut(BufferId::QFN_POOLED_OWNER_FRAME,"INT8");
+        if(fault_.action==n::OwnerAction::Pin)contract.addInput(qwen4exp::QFN_POOLED_OWNER_FRAME,"INT8").addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
+        else contract.addInput(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8").addPreallocatedInOut(qwen4exp::QFN_POOLED_OWNER_FRAME,"INT8");
         if(fault_.fault==identity_fixture::IdentityFault::PinCommitFlags)
-            contract.addPreallocatedInOut(BufferId::QFN_POOLED_OWNER_CACHE,"INT8");
+            contract.addPreallocatedInOut(qwen4exp::QFN_POOLED_OWNER_CACHE,"INT8");
         return contract;
     }
     /** @return Complete immutable original address/geometry/fault identity. */
@@ -123,7 +123,7 @@ public:
     /** @return Capture-only declared invalid producer, never serving code. */
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     /** @return Original participant-local native semantic kind. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     /** @param backend Candidate actual execution backend.
      * @return Only this original backend.
      */
@@ -414,8 +414,8 @@ public:
         requireProvider(bool(code),"Real provider native phase bundle unavailable");code->initialize(*owner,stream);code->initialize(*coordinator,stream);
         boundary=q::ImmutableLookupExecutionBoundary::createPooled(service,sourceGeometry,owner,coordinator,memory,stream);
         arena=std::make_unique<BufferArena>();
-        const std::array roles{BufferId::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,BufferId::QFN_PLE_EMBEDDING,
-            BufferId::REQUEST_TOKEN_IDS,BufferId::QFN_PLE_TOKEN_HISTORY,BufferId::STOCHASTIC_DRAFT_TOKEN_IDS};
+        const std::array roles{qwen4exp::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,qwen4exp::QFN_PLE_EMBEDDING,
+            BufferId::REQUEST_TOKEN_IDS,qwen4exp::QFN_PLE_TOKEN_HISTORY,BufferId::STOCHASTIC_DRAFT_TOKEN_IDS};
         for(std::size_t index=0;index<declarations.size();++index){
             std::shared_ptr<TensorBase> root(declarations[index].materialize(memory));
             if(index>=4)std::fill_n(static_cast<std::int32_t*>(root->raw_mutable_data()),root->numel(),index==6?-1:0);
@@ -485,22 +485,22 @@ public:
 #endif
     /** @brief Build once through actual reusable stages and capture dependency planning. */
     void build(){
-        q::PooledNativeOperandSpans begin{};const auto ids=arena->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS),count=arena->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY);
+        q::PooledNativeOperandSpans begin{};const auto ids=arena->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS),count=arena->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY);
         const auto& offsets=boundary->pooledStorage()->geometry().parameters().offsets;
-        begin[static_cast<unsigned>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,std::size_t{maximum}*(width==n::OriginalIdWidth::UInt32?4:8)};
+        begin[static_cast<unsigned>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,std::size_t{maximum}*(width==n::OriginalIdWidth::UInt32?4:8)};
         begin[static_cast<unsigned>(q::PooledNativeOperand::OriginalCount)]=q::PooledNativeTensorSpan{count,BufferId::PREFILL_CHUNK_GEOMETRY,0,4};
-        begin[static_cast<unsigned>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{boundary->pooledStorage()->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,
+        begin[static_cast<unsigned>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{boundary->pooledStorage()->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,
             offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),8};
-        const auto output=arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);
+        const auto output=arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);
         const auto tokens=DeviceRowRange::deviceCounted(tokenQueries?maximum/16:maximum,
             static_cast<const std::int32_t*>(count->gpu_data_ptr()));
         const auto original=tokenQueries?tokens.repeatEachRow(16):tokens;
         overboundInputs.emplace(n::CoordinatorAction::Begin,coordinator->plan(),n::OriginalRows{original,width},begin);
         if(originalProgram.spec.earlyCurrentCausal){
             const Qwen4ExpNativeIntInput query{device,static_cast<const std::int32_t*>(arena->getSharedTensor(BufferId::REQUEST_TOKEN_IDS)->gpu_data_ptr()),4};
-            const Qwen4ExpIntBinding prior(*arena->getSharedTensor(BufferId::QFN_PLE_TOKEN_HISTORY),BufferId::QFN_PLE_TOKEN_HISTORY);
-            const Qwen4ExpIntBinding idBinding(*ids,BufferId::QFN_NGRAM_ROW_IDS);
-            const Qwen4ExpFloatBinding outputBinding(*output,BufferId::QFN_PLE_EMBEDDING);
+            const Qwen4ExpIntBinding prior(*arena->getSharedTensor(qwen4exp::QFN_PLE_TOKEN_HISTORY),qwen4exp::QFN_PLE_TOKEN_HISTORY);
+            const Qwen4ExpIntBinding idBinding(*ids,qwen4exp::QFN_NGRAM_ROW_IDS);
+            const Qwen4ExpFloatBinding outputBinding(*output,qwen4exp::QFN_PLE_EMBEDDING);
             Qwen4ExpPLEContext context{.device=device,.prefix="causal_ple_",.rows={4,Qwen4ExpNativeIntInput{device,static_cast<const std::int32_t*>(count->gpu_data_ptr()),1}},
                 .hidden=1,.epsilon=1e-6f,.nativeFormat=file.type,.nativeRowElements=static_cast<int>(file.columns),.nativeRowBytes=file.row_bytes};
             context.hash.multipliers={3,5,7};for(int head=0;head<16;++head){context.hash.moduli[head]=7;context.hash.offsets[head]=7*head;}
@@ -517,11 +517,11 @@ public:
             early->consume(compute,context,buffers,storage,hash,{"causal_trunk_complete"});early->requireConsumed();
         }else if(tokenQueries)
             appendPooledImmutablePLELookupGraph(compute,*arena,boundary,code,tokens,
-                {ids,BufferId::QFN_NGRAM_ROW_IDS,0,std::size_t{maximum}*sizeof(std::uint64_t)},
+                {ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,std::size_t{maximum}*sizeof(std::uint64_t)},
                 q::PooledNativeTensorSpan{count,BufferId::PREFILL_CHUNK_GEOMETRY,0,sizeof(std::int32_t)},*control,
-                {output,BufferId::QFN_PLE_EMBEDDING,0,output->size_bytes()},"production_ple","ple_gather");
+                {output,qwen4exp::QFN_PLE_EMBEDDING,0,output->size_bytes()},"production_ple","ple_gather");
         else appendPooledImmutableLocalLookupGraph(compute,*arena,boundary,code,{original,width},std::move(begin),*control,
-            {output,BufferId::QFN_PLE_EMBEDDING,0,output->size_bytes()},"real_provider");
+            {output,qwen4exp::QFN_PLE_EMBEDDING,0,output->size_bytes()},"real_provider");
 #ifdef LLAMINAR_POOLED_NATIVE_PROGRAM_DIAGNOSTIC
         bindDiagnosticProgram(compute);
 #endif
@@ -651,13 +651,13 @@ public:
     }
     /** @brief Capture a genuine smaller PLE variant against the same original source roots and token count. */
     void buildSmallProductionGraph(){
-        const auto ids=arena->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS),count=arena->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY);
-        const auto output=arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);
+        const auto ids=arena->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS),count=arena->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY);
+        const auto output=arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);
         const auto token=DeviceRowRange::deviceCounted(1,static_cast<const std::int32_t*>(count->gpu_data_ptr()));
         appendPooledImmutablePLELookupGraph(smallCompute,*arena,boundary,code,token,
-            {ids,BufferId::QFN_NGRAM_ROW_IDS,0,16*sizeof(std::uint64_t)},
+            {ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,16*sizeof(std::uint64_t)},
             q::PooledNativeTensorSpan{count,BufferId::PREFILL_CHUNK_GEOMETRY,0,sizeof(std::int32_t)},*control,
-            {output,BufferId::QFN_PLE_EMBEDDING,0,16*file.columns*sizeof(float)},"production_ple_small","ple_gather_small");
+            {output,qwen4exp::QFN_PLE_EMBEDDING,0,16*file.columns*sizeof(float)},"production_ple_small","ple_gather_small");
 #ifdef LLAMINAR_POOLED_NATIVE_PROGRAM_DIAGNOSTIC
         bindDiagnosticProgram(smallCompute);
 #endif
@@ -688,7 +688,7 @@ public:
      * @param error Optional existing canonical first-error input, authored before the original upload.
      */
     void input(std::span<const std::uint64_t> original,sampling_math::DeviceGenerationError error=sampling_math::DeviceGenerationError::None){
-        requireProvider(original.size()<=maximum && (!tokenQueries || !(original.size()%16)),"Real provider original input exceeds its exact token/ID bound");auto ids=arena->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS);
+        requireProvider(original.size()<=maximum && (!tokenQueries || !(original.size()%16)),"Real provider original input exceeds its exact token/ID bound");auto ids=arena->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS);
         std::memset(ids->raw_mutable_data(),0xff,ids->size_bytes());
         if(width==n::OriginalIdWidth::UInt64){if(!original.empty())std::memcpy(ids->raw_mutable_data(),original.data(),original.size_bytes());}
         else for(std::size_t i=0;i<original.size();++i){requireProvider(original[i]<=~std::uint32_t{0},"Real UInt32 producer overflow");static_cast<std::uint32_t*>(ids->raw_mutable_data())[i]=original[i];}
@@ -715,7 +715,7 @@ public:
         requireProvider(graphs.launch(tokenQueries && original.size()<=16?smallGraph:graph),"Real provider captured replay failed");
         for(const auto& storage:{owner->roots(),coordinator->roots(),boundary->pooledStorage()->roots()})
             for(const auto& root:{storage.cache,storage.frame,storage.native})if(root)TransferEngine::publishDeviceWrite(root.get(),device,stream);
-        TransferEngine::publishDeviceWrite(control->owner(),device,stream);TransferEngine::publishDeviceWrite(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING).get(),device,stream);
+        TransferEngine::publishDeviceWrite(control->owner(),device,stream);TransferEngine::publishDeviceWrite(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING).get(),device,stream);
         requireProvider(backend->recordEvent(stop,device.ordinal,stream) && backend->waitForEvent(stop,device.ordinal),"Real provider replay did not retire");
         float elapsed=0;requireProvider(backend->eventElapsedTimeMs(start,stop,device.ordinal,&elapsed),"Real provider timing read failed");
         backend->destroyEvent(stop,device.ordinal);backend->destroyEvent(start,device.ordinal);
@@ -730,7 +730,7 @@ public:
     void validateTiming(std::span<const std::uint64_t> original){
         for(const auto& storage:{owner->roots(),coordinator->roots(),boundary->pooledStorage()->roots()})
             for(const auto& root:{storage.cache,storage.frame,storage.native})if(root)TransferEngine::publishDeviceWrite(root.get(),device,stream);
-        TransferEngine::publishDeviceWrite(control->owner(),device,stream);TransferEngine::publishDeviceWrite(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING).get(),device,stream);
+        TransferEngine::publishDeviceWrite(control->owner(),device,stream);TransferEngine::publishDeviceWrite(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING).get(),device,stream);
         validateReplay(original);
     }
     /** @brief Shared byte/counter oracle, never part of measured execution. @param original Fixed input trace. */
@@ -752,7 +752,7 @@ public:
             for(std::size_t position=0;position<original.size();++position){const auto row=file.original(original[position]);std::memcpy(selected.data()+position*file.row_bytes,row.data(),row.size());}
             q::decodeCPUImmutableLookupRows(file.type,file.columns,file.row_bytes,selected.data(),original.size(),expected.data());
         }
-        const auto actual=read<float>(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
+        const auto actual=read<float>(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
         EXPECT_EQ(std::memcmp(actual.data(),expected.data(),expected.size()*sizeof(float)),0);
         const auto io=read<q::ImmutableLookupDeviceState>(source.native->gpu_data_ptr(),1).front();
         const auto outcome=read<n::SourceFrontier>(static_cast<const std::byte*>(source.native->gpu_data_ptr())+offsets.frontier,1).front();
@@ -812,7 +812,7 @@ public:
         EXPECT_EQ(frontier.disposition,n::SourceDisposition::Consumed);EXPECT_EQ(frontier.status,q::adaptive_lookup::Status::Cancelled);
         EXPECT_EQ(io.issuedSequence,io.consumedSequence);EXPECT_GT(io.nativeBytes,0u);EXPECT_EQ(io.nativeBytes,io.idCount*file.row_bytes);
         EXPECT_EQ(observation.source_bytes,io.nativeBytes);EXPECT_EQ(observation.source_rows,io.idCount);
-        const auto actual=read<float>(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
+        const auto actual=read<float>(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
         EXPECT_EQ(std::memcmp(actual.data(),expected.data(),expected.size()*sizeof(float)),0);
         expectedRequests+=io.idCount!=0;expectedIds+=io.idCount;
         EXPECT_EQ(boundary->captureIdentity(),identity);
@@ -848,7 +848,7 @@ public:
         EXPECT_NE(frame.status,q::adaptive_lookup::Status::Success);EXPECT_EQ(frame.unique_rows,17u);
         const auto physical=read<p::OwnerFrame>(static_cast<const std::byte*>(owner->roots().frame->gpu_data_ptr())+op.frame.control,1).front();
         EXPECT_EQ(physical.phase,p::OwnerPhase::Idle);EXPECT_EQ(physical.held_pins,0u);EXPECT_EQ(physical.reservations,0u);
-        const auto actual=read<float>(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
+        const auto actual=read<float>(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
         EXPECT_EQ(std::memcmp(actual.data(),expected.data(),expected.size()*sizeof(float)),0);
     }
     /** @brief Fail the actual retained source parent before request publication or through its original provider.
@@ -869,7 +869,7 @@ public:
         for(const auto& storage:{owner->roots(),coordinator->roots(),boundary->pooledStorage()->roots()})
             for(const auto& root:{storage.cache,storage.frame,storage.native})if(root)TransferEngine::publishDeviceWrite(root.get(),device,stream);
         TransferEngine::publishDeviceWrite(control->owner(),device,stream);
-        TransferEngine::publishDeviceWrite(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING).get(),device,stream);
+        TransferEngine::publishDeviceWrite(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING).get(),device,stream);
         requireProvider(backend->recordEvent(stop,device.ordinal,stream) && backend->waitForEvent(stop,device.ordinal),"Real provider failure did not retire");
         float elapsed=0;requireProvider(backend->eventElapsedTimeMs(start,stop,device.ordinal,&elapsed),"Real provider failure timing read failed");
         backend->destroyEvent(stop,device.ordinal);backend->destroyEvent(start,device.ordinal);
@@ -901,7 +901,7 @@ public:
         EXPECT_EQ(observed.calls,1u);EXPECT_EQ(observed.failed_frames,1u);EXPECT_EQ(observed.completed_live_ids,0u);
         EXPECT_EQ(observed.source_rows,0u);EXPECT_EQ(observed.source_bytes,0u);EXPECT_EQ(observed.promotions,0u);
         EXPECT_EQ(observed.evictions,slots?1u:0u);
-        const auto actual=read<float>(arena->getSharedTensor(BufferId::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
+        const auto actual=read<float>(arena->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING)->gpu_data_ptr(),expected.size());
         EXPECT_EQ(std::memcmp(actual.data(),expected.data(),expected.size()*sizeof(float)),0); // No failed row/output escapes.
         const auto outcome=read<n::SourceFrontier>(static_cast<const std::byte*>(source.native->gpu_data_ptr())+offsets.frontier,1).front();
         EXPECT_EQ(outcome.disposition,abortBeforePublication?n::SourceDisposition::Aborted:n::SourceDisposition::Consumed);

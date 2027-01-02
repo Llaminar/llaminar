@@ -10,6 +10,7 @@
 #include "PooledImmutableSourcePhaseStage.h"
 #include "kernels/qwen4exp/PooledImmutableSourcePreparedStorage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "transfer/TransferEngine.h"
 #include <array>
 #include <limits>
@@ -29,16 +30,16 @@ auto bindings(const qwen4exp::PooledImmutableSourcePreparedStorage& storage){
     Roots owner{};if(storage.geometry().parameters().local_owner!=qwen4exp::adaptive_lookup::None)owner=storage.owner()->roots();
     const auto source=storage.roots(),coordinator=storage.coordinator()->roots();
     return std::array<std::pair<BufferId,std::shared_ptr<TensorBase>>,8>{{
-        {BufferId::QFN_POOLED_SOURCE_FRAME,source.frame},{BufferId::QFN_POOLED_SOURCE_NATIVE,source.native},
-        {BufferId::QFN_POOLED_OWNER_CACHE,owner.cache},{BufferId::QFN_POOLED_OWNER_FRAME,owner.frame},{BufferId::QFN_POOLED_OWNER_NATIVE,owner.native},
-        {BufferId::QFN_POOLED_COORDINATOR_POLICY,coordinator.cache},{BufferId::QFN_POOLED_COORDINATOR_FRAME,coordinator.frame},{BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator.native}}};
+        {qwen4exp::QFN_POOLED_SOURCE_FRAME,source.frame},{qwen4exp::QFN_POOLED_SOURCE_NATIVE,source.native},
+        {qwen4exp::QFN_POOLED_OWNER_CACHE,owner.cache},{qwen4exp::QFN_POOLED_OWNER_FRAME,owner.frame},{qwen4exp::QFN_POOLED_OWNER_NATIVE,owner.native},
+        {qwen4exp::QFN_POOLED_COORDINATOR_POLICY,coordinator.cache},{qwen4exp::QFN_POOLED_COORDINATOR_FRAME,coordinator.frame},{qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator.native}}};
 }
 }
 void bindPooledSourceRoots(BufferArena& arena,const qwen4exp::ImmutableLookupExecutionBoundary& boundary){
     if(isGraphCaptureActive())throw std::logic_error("Pooled source roots must be declared before capture");
     const auto source=boundary.pooledStorage()->roots();
-    const std::array pairs{std::pair{BufferId::QFN_POOLED_SOURCE_FRAME,source.frame},
-        std::pair{BufferId::QFN_POOLED_SOURCE_NATIVE,source.native}};
+    const std::array pairs{std::pair{qwen4exp::QFN_POOLED_SOURCE_FRAME,source.frame},
+        std::pair{qwen4exp::QFN_POOLED_SOURCE_NATIVE,source.native}};
     for(const auto& [role,root]:pairs)
         if(arena.isRegistered(role) && arena.getTensor(role)!=root.get())
             throw std::logic_error("Pooled source canonical arena role belongs to another original root");
@@ -66,7 +67,7 @@ PooledImmutableSourcePhaseStage::PooledImmutableSourcePhaseStage(BufferArena& ar
     if(output_){
         const auto& out=*output_;
         if(!out.root || out.root->is_view() || out.root->transferStorageOwner()!=out.root.get() || out.root->native_type()!=TensorType::FP32 ||
-           out.buffer>=BufferId::_COUNT || !out.root->cols() || out.bytes%(out.root->cols()*sizeof(float)) || out.offset%4 || (!out.bytes || out.bytes>count*sizeof(float) || out.bytes%(p.row_elements*sizeof(float))) || out.offset>out.root->size_bytes() ||
+           !isValidBufferId(out.buffer) || !out.root->cols() || out.bytes%(out.root->cols()*sizeof(float)) || out.offset%4 || (!out.bytes || out.bytes>count*sizeof(float) || out.bytes%(p.row_elements*sizeof(float))) || out.offset>out.root->size_bytes() ||
            out.bytes>out.root->size_bytes()-out.offset)
             throw std::invalid_argument("Pooled reader requires its original exact FP32 span declaration");
         const std::array<TensorBase*,1> original{out.root.get()};prepared_.emplace(device(),original);
@@ -157,14 +158,14 @@ StageBufferContract PooledImmutableSourcePhaseStage::bufferContract()const{
     requireDeclarations();auto contract=StageBufferContract::build();
     const auto& storage=*boundary_->pooledStorage();
     for(const auto& [role,root]:bindings(storage))if(root){
-        if(role==BufferId::QFN_POOLED_SOURCE_FRAME || role==BufferId::QFN_POOLED_SOURCE_NATIVE ||
-           (qwen4exp::isPooledPublicationImport(action_) && role==BufferId::QFN_POOLED_COORDINATOR_NATIVE))contract.addPreallocatedInOut(role,"INT8");
-        else if(action_==qwen4exp::PooledSourceAction::PlanReads && role==BufferId::QFN_POOLED_COORDINATOR_NATIVE)contract.addPreallocatedInOut(role,"INT8");
+        if(role==qwen4exp::QFN_POOLED_SOURCE_FRAME || role==qwen4exp::QFN_POOLED_SOURCE_NATIVE ||
+           (qwen4exp::isPooledPublicationImport(action_) && role==qwen4exp::QFN_POOLED_COORDINATOR_NATIVE))contract.addPreallocatedInOut(role,"INT8");
+        else if(action_==qwen4exp::PooledSourceAction::PlanReads && role==qwen4exp::QFN_POOLED_COORDINATOR_NATIVE)contract.addPreallocatedInOut(role,"INT8");
         else if(qwen4exp::isPooledRetirementOperation(action_) &&
-            ((role==BufferId::QFN_POOLED_COORDINATOR_NATIVE && action_!=qwen4exp::PooledSourceAction::PackReaderRetirement) ||
-             (role==BufferId::QFN_POOLED_COORDINATOR_FRAME && (action_==qwen4exp::PooledSourceAction::ImportReleases || action_==qwen4exp::PooledSourceAction::ReconcileReleases || action_==qwen4exp::PooledSourceAction::FinishRetired || action_==qwen4exp::PooledSourceAction::SnapshotReleased)) ||
-             (role==BufferId::QFN_POOLED_COORDINATOR_POLICY && action_==qwen4exp::PooledSourceAction::ReconcileReleases)))contract.addPreallocatedInOut(role,"INT8");
-        else if(action_==qwen4exp::PooledSourceAction::ImportReadRows && owner_==storage.geometry().parameters().local_owner && (role==BufferId::QFN_POOLED_OWNER_FRAME || role==BufferId::QFN_POOLED_OWNER_NATIVE))contract.addPreallocatedInOut(role,"INT8");
+            ((role==qwen4exp::QFN_POOLED_COORDINATOR_NATIVE && action_!=qwen4exp::PooledSourceAction::PackReaderRetirement) ||
+             (role==qwen4exp::QFN_POOLED_COORDINATOR_FRAME && (action_==qwen4exp::PooledSourceAction::ImportReleases || action_==qwen4exp::PooledSourceAction::ReconcileReleases || action_==qwen4exp::PooledSourceAction::FinishRetired || action_==qwen4exp::PooledSourceAction::SnapshotReleased)) ||
+             (role==qwen4exp::QFN_POOLED_COORDINATOR_POLICY && action_==qwen4exp::PooledSourceAction::ReconcileReleases)))contract.addPreallocatedInOut(role,"INT8");
+        else if(action_==qwen4exp::PooledSourceAction::ImportReadRows && owner_==storage.geometry().parameters().local_owner && (role==qwen4exp::QFN_POOLED_OWNER_FRAME || role==qwen4exp::QFN_POOLED_OWNER_NATIVE))contract.addPreallocatedInOut(role,"INT8");
         else contract.addInput(role,"INT8");
     }
     contract.addPreallocatedInOut(BufferId::MTP_GENERATION_CONTROL,"INT32");

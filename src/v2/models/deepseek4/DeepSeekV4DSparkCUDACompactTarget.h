@@ -3,6 +3,7 @@
  * @brief Record one exact-width target leaf with an immutable admitted compact sampling policy.
  */
 #pragma once
+#include "DeepSeekV4BufferId.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkFullVerifier.h"
 #include "backends/ExplicitGPUStream.h"
 #include "backends/GenerationPenaltyHistory.h"
@@ -125,12 +126,12 @@ inline void recordDSparkCUDAArenaCompactTargetDecision(IBackend &backend, Device
         return arena.getDevicePtr(id, device);
     };
     decision.targetInputTokens = static_cast<const std::int32_t *>(root(B::MTP_VERIFIER_INPUT_TOKENS));
-    decision.receipt = static_cast<DSparkGenerationDecision *>(root(B::DSPARK_VERIFY_DECISION_RECEIPT));
-    decision.publicationCounts = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    decision.receipt = static_cast<DSparkGenerationDecision *>(root(deepseek4::DSPARK_VERIFY_DECISION_RECEIPT));
+    decision.publicationCounts = static_cast<std::int32_t *>(root(deepseek4::DSPARK_VERIFY_ACCEPTED_COUNTS));
     // Both CUDA drafters propose their argmax, so q is a point mass in support slot zero.
-    const DSparkCompactTable draft{.ids = static_cast<const std::int32_t *>(root(B::DSPARK_SUPPORT)),
-        .probability = static_cast<const float *>(root(B::DSPARK_PROBABILITY)), .width = 1,
-        .rowStride = static_cast<int>(arena.getCols(B::DSPARK_SUPPORT))};
+    const DSparkCompactTable draft{.ids = static_cast<const std::int32_t *>(root(deepseek4::DSPARK_SUPPORT)),
+        .probability = static_cast<const float *>(root(deepseek4::DSPARK_PROBABILITY)), .width = 1,
+        .rowStride = static_cast<int>(arena.getCols(deepseek4::DSPARK_SUPPORT))};
     recordDSparkCUDACompactTargetDecision(backend, device,
         dsparkCUDACompactTargetView(arena, device, static_cast<const float *>(root(B::ALL_POSITION_LOGITS))),
         policy, draft, request.seed, request.comparisons, decision, stream, request.penalties);

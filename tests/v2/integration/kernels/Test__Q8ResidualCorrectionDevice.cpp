@@ -28,6 +28,7 @@
 #include "utils/GpuPreparedGemmHarness.h"
 #include "utils/Q8ResidualAllFormatOracle.h"
 #include "../../utils/Qwen4ExpFAOutputStageFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "kernels/common/Q8ResidualGroupedGeometry.h"
 #include "kernels/common/Q8ResidualGroupedDiagnostic.h"
 #include "backends/BackendManager.h"
@@ -246,9 +247,12 @@ void proveGDN(DeviceId device, bool fa_output = false)
    {
     GraphConfig config;
     Qwen4ExpGraphConfigBuilder::populateFromDirectory(test::qwen4MetadataFixture(false),config);
-    config.default_device=device;config.qfn_hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
-    config.qfn_gdn_output_activation=QuantizedActivationOperandPrecision::SingleQ8;
-    config.qfn_fa_output_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+    config.default_device=device;
+    qwen4exp::updateGraphExtension(config,[](auto &ext) {
+     ext.hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
+     ext.gdn_output_activation=QuantizedActivationOperandPrecision::SingleQ8;
+     ext.fa_output_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+    });
     faBuilder=std::make_unique<test::Qwen4ExpFAOutputStageBuilder>(config);
     faBuilder->setPreparedWeightStore(&store);
     faGate=std::make_unique<FP32Tensor>(std::vector<std::size_t>{std::size_t(m),std::size_t(k)});

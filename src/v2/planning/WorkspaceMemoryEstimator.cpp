@@ -18,6 +18,7 @@
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/WeightShardGeometry.h"
+#include "models/deepseek4/DeepSeekV4PlanningGeometry.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "models/deepseek4/DeepSeekV4Weights.h"
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "planning/PersistentStateMemoryEstimator.h"
 #include "models/qwen4exp/Qwen4ExpCPUMegakernelWorkspace.h"
+#include "models/qwen4exp/Qwen4ExpMemoryGeometry.h"
 #include "models/qwen4exp/Qwen4ExpPredictorProjectionGeometry.h"
 #include "models/qwen4exp/Qwen4ExpProjectionWorkspace.h"
 #include "models/qwen/LayerGraphIdentity.h"
@@ -305,7 +307,8 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
     if (device.is_cuda())
     {
 #ifdef HAVE_CUDA
-        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next)
+        if (const auto *qfn = qwen4exp::memoryGeometry(profile);
+            geometry.cuda_qfn_persistent_megakernels && qfn)
         {
             // Stationary TensorSharded CUDA QFN models lower every routed layer
             // (0..main-1 and the 1L MTP sidecar) directly into persistent
@@ -319,8 +322,8 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
                 ? geometry.local_d_ff
                 : static_cast<int>(shardColumns(
                       static_cast<size_t>(std::max(profile.d_ff, profile.expert_feed_forward_length)), shards));
-            const int low_rank = profile.flash_next->residual_gate_rank > 0
-                ? static_cast<int>(profile.flash_next->residual_gate_rank)
+            const int low_rank = qfn->residual_gate_rank > 0
+                ? static_cast<int>(qfn->residual_gate_rank)
                 : 320;
             const int verifier_rows = std::clamp(
                 geometry.mtp_target_query_rows > 0 ? geometry.mtp_target_query_rows : total_rows,
@@ -398,7 +401,8 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
         // Every main routed layer and the 1L MTP predictor layer lower into
         // persistent cooperative megakernels on ROCm QFN and never instantiate
         // legacy MoEWorkspaceBuffers::rocmMoE (~760 MiB).
-        if (geometry.rocm_qfn_persistent_megakernels && profile.flash_next)
+        if (const auto *qfn = qwen4exp::memoryGeometry(profile);
+            geometry.rocm_qfn_persistent_megakernels && qfn)
         {
             // TensorSharded ROCm QFN lowers every routed/GDN/QSA layer directly
             // into persistent cooperative megakernels with an overlaid transient
@@ -410,8 +414,8 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
                 ? geometry.local_d_ff
                 : static_cast<int>(shardColumns(
                       static_cast<size_t>(std::max(profile.d_ff, profile.expert_feed_forward_length)), shards));
-            const int low_rank = profile.flash_next->residual_gate_rank > 0
-                ? static_cast<int>(profile.flash_next->residual_gate_rank)
+            const int low_rank = qfn->residual_gate_rank > 0
+                ? static_cast<int>(qfn->residual_gate_rank)
                 : 320;
             const int verifier_rows = std::clamp(
                 geometry.mtp_target_query_rows > 0 ? geometry.mtp_target_query_rows : total_rows,
@@ -616,7 +620,7 @@ size_t exactHybridVerifierStateWorkspaceBytes(
               geometry.generation_request_capacity).requests()
         : std::max(1, geometry.batch_size);
 #ifdef HAVE_CUDA
-    if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+    if (geometry.cuda_qfn_persistent_megakernels && qwen4exp::memoryGeometry(profile) &&
         geometry.mtp_target_query_rows <= cuda::grouped_verifier::kMaxVerifierRows)
     {
         if (geometry.gpu_gdn_retention)
@@ -908,16 +912,18 @@ bool isRetainedMTPSidecarLayer(
 int qwenPredictorProjectionRows(const TensorSizeInfo &tensor,const ModelMemoryProfile &profile,
     const WorkspaceMemoryGeometry &geometry,int ordinary_rows,int shifted_prefill_rows)
 {
+    const auto *qfn = qwen4exp::memoryGeometry(profile);
     return Qwen4ExpPredictorProjectionGeometry::workspaceRows(ordinary_rows,shifted_prefill_rows,
         workspaceSourceRole(tensor,profile,geometry),tensor.name,tensor.layer_index,profile.mainLayerCount(),
-        profile.flash_next ? std::optional{profile.flash_next->residual_branches} : std::nullopt,
-        profile.flash_next_predictor);
+        qfn ? std::optional{qfn->residual_branches} : std::nullopt,
+        qwen4exp::predictorMetadata(profile));
 }
 /** @brief Preserve legacy model pricing while requiring explicit QFN shard/replica policy. */
 bool predictorIsReplicated(const ModelMemoryProfile &profile,const WorkspaceMemoryGeometry &geometry)
 {
-    if (!profile.flash_next) return true;
-    if (!profile.flash_next_predictor || !profile.flash_next_predictor->validForMainLayers(profile.mainLayerCount()))
+    if (!qwen4exp::memoryGeometry(profile)) return true;
+    const auto &predictor = qwen4exp::predictorMetadata(profile);
+    if (!predictor || !predictor->validForMainLayers(profile.mainLayerCount()))
         throw std::invalid_argument("Active QFN predictor workspace requires its exact source/attention/norm policy");
     return Qwen4ExpPredictorProjectionGeometry::requireLayout(geometry.mtp_dense_layout)==
         MTPShiftedKVHeadLayout::FullModelPerParticipant;
@@ -1117,7 +1123,7 @@ WorkspaceMatrixShape localWorkspaceMatrixShape(
 size_t metadataCUDAQFNResidualWorkspaceBytes(
     const ModelMemoryProfile& profile, const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema)
 {
-    if (!geometry.device.is_cuda() || !profile.flash_next ||
+    if (!geometry.device.is_cuda() || !qwen4exp::memoryGeometry(profile) ||
         (geometry.qfn_hc_up_activation == QuantizedActivationOperandPrecision::SingleQ8 &&
          geometry.qfn_gdn_output_activation == QuantizedActivationOperandPrecision::SingleQ8 &&
          geometry.qfn_fa_output_activation == QuantizedActivationOperandPrecision::SingleQ8 &&
@@ -1244,7 +1250,7 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
             const int execution_rows=qwenPredictorProjectionRows(tensor,profile,geometry,ordinary_rows,projectionRows);
             const auto serial_shape = localWorkspaceMatrixShape(tensor, profile, geometry, *sharding, false);
             requirements.merge(Qwen4ExpProjectionWorkspace::requirements(geometry.device,
-                geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
+                geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,qwen4exp::memoryGeometry(profile) != nullptr,workspaceSourceRole(tensor,profile,geometry),
                 tensor.name,tensor.quant_type,execution_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile));
             requirements.merge(CPUProjectionWorkspaceContract::sourceNative(tensor.quant_type,
                 {.rows = isRoutedExpertWeight(tensor.name)
@@ -1293,7 +1299,7 @@ WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryP
              .n = shape.output_columns, .k = shape.input_columns, .serial_n = serial_shape.output_columns,
              .workers = geometry.device_compute_units, .execution = geometry.cpu_execution}));
     }
-    if (profile.flash_next && groupedRows == 0)
+    if (qwen4exp::memoryGeometry(profile) && groupedRows == 0)
     {
         // Retained Qwen4Exp M=1 CPU megakernels (GDN, QSA, FFN, MTP0) declare
         // cpu_megakernel_rounded_a and cpu_megakernel_ffn_routed_scratch inside
@@ -1345,7 +1351,7 @@ size_t cpuTerminalWorkspaceBytes(const ModelMemoryProfile &profile, const Worksp
         geometry.mtp_terminal_logits_layout == MTPTerminalLogitsLayout::FullVocabularyPerParticipant);
     if (!shape.valid()) throw std::runtime_error("CPU output admission requires complete projection geometry");
     // Only the predictor of Qwen4exp screens a draft shortlist, and not in a server: Qwen4ExpPredictorGraph.cpp.
-    const bool drafts = profile.flash_next.has_value() && !geometry.paged_serving_state && geometry.mtp_target_query_rows > 0 &&
+    const bool drafts = qwen4exp::memoryGeometry(profile) != nullptr && !geometry.paged_serving_state && geometry.mtp_target_query_rows > 0 &&
         shape.output_columns >= kLMHeadShadowMinVocabShard;
     return cpu::lm_head_shadow::terminalWorkspaceRequirements(shape.output_columns, drafts, drafts).total_bytes_with_alignment();
 }
@@ -1480,7 +1486,7 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
         has_explicit_terminal = has_explicit_terminal || terminal;
         if (profile.architecture == "nemochonk" && !terminal)
             continue;
-        if (geometry.rocm_qfn_persistent_megakernels && profile.flash_next &&
+        if (geometry.rocm_qfn_persistent_megakernels && qwen4exp::memoryGeometry(profile) &&
             isRoutedExpertWeight(tensor.name))
         {
             continue;
@@ -1510,7 +1516,7 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
                 std::to_string(shape.input_columns) +
                 " terminal=" + (terminal ? "true" : "false"));
         requirements.merge(Qwen4ExpProjectionWorkspace::requirements(geometry.device,
-            geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
+            geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,qwen4exp::memoryGeometry(profile) != nullptr,workspaceSourceRole(tensor,profile,geometry),
             tensor.name,tensor.quant_type,projection_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile));
         requirements.merge(
             rocm::quantized_gemm_workspace::projectionRequirements(
@@ -1767,7 +1773,8 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         // scratch bank, never instantiating standalone CUDAQuantisedGemmKernel
         // scratch for those layers.
         const bool ffn_only = mtp_sidecar || geometry.paged_serving_state;
-        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+        const bool has_qfn = qwen4exp::memoryGeometry(profile) != nullptr;
+        if (geometry.cuda_qfn_persistent_megakernels && has_qfn &&
             !terminal && tensor.layer_index >= 0 &&
             tensor.name.find("ple") == std::string::npos &&
             (!ffn_only || isRoutedExpertWeight(tensor.name) ||
@@ -1807,7 +1814,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
                 std::to_string(shape.input_columns) +
                 " terminal=" + (terminal ? "true" : "false"));
         const bool allow_concurrent_prefill =
-            !(geometry.cuda_qfn_persistent_megakernels && profile.flash_next && !geometry.paged_serving_state);
+            !(geometry.cuda_qfn_persistent_megakernels && has_qfn && !geometry.paged_serving_state);
         if (!mtp_sidecar ||
             (geometry.cuda_qfn_persistent_megakernels &&
              prefill_proj_rows > terminal_rows))
@@ -1815,7 +1822,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
             mergeFilteredRegime(
                 prefill_requirements,
                 Qwen4ExpProjectionWorkspace::requirements(geometry.device,
-                    geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
+                    geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,has_qfn,workspaceSourceRole(tensor,profile,geometry),
                     tensor.name,tensor.quant_type,prefill_proj_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile),
                 WorkspaceExecutionRegime::CompactDecodeOnly);
             mergeFilteredRegime(
@@ -1832,7 +1839,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
         mergeFilteredRegime(
             decode_requirements,
             Qwen4ExpProjectionWorkspace::requirements(geometry.device,
-                geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),
+                geometry.qfn_hc_up_activation,geometry.qfn_gdn_output_activation,has_qfn,workspaceSourceRole(tensor,profile,geometry),
                 tensor.name,tensor.quant_type,decode_proj_rows,shape.output_columns,shape.input_columns, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile),
             WorkspaceExecutionRegime::PrefillOnly);
         mergeFilteredRegime(
@@ -1880,7 +1887,7 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
             break;
         if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(anchor, profile, geometry))
             continue;
-        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+        if (geometry.cuda_qfn_persistent_megakernels && qwen4exp::memoryGeometry(profile) &&
             (!(isRetainedMTPSidecarLayer(anchor, profile, geometry) || geometry.paged_serving_state) ||
              isRoutedExpertWeight(anchor.name) ||
              anchor.name.find(".ffn_") != std::string::npos))
@@ -2141,7 +2148,7 @@ size_t maximumFloatingProjectionColumns(
     for (const auto& tensor : profile.tensors)
     {
         const bool routed = isRoutedExpertWeight(tensor.name);
-        if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+        if (geometry.cuda_qfn_persistent_megakernels && qwen4exp::memoryGeometry(profile) &&
             tensor.layer_index >= 0 &&
             tensor.name.find("ple") == std::string::npos &&
             (!(isRetainedMTPSidecarLayer(tensor, profile, geometry) || geometry.paged_serving_state) ||
@@ -2218,7 +2225,7 @@ size_t gpuFloatingPointWorkspaceBytes(
         for (const auto &tensor : profile.tensors)
         {
             if (!WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry)) continue;
-            if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+            if (geometry.cuda_qfn_persistent_megakernels && qwen4exp::memoryGeometry(profile) &&
                 !geometry.paged_serving_state &&
                 tensor.layer_index >= 0 &&
                 !isRetainedMTPSidecarLayer(tensor, profile, geometry))
@@ -2371,7 +2378,7 @@ WorkspaceRequirements exactAttentionMemberRequirements(
     // DeepSeek-V4 builds no AttentionComputeStage: its sparse MQA kernel owns
     // arena-declared scratch (DeepSeekV4BufferLayout), so no FA2/split-decode
     // workspace exists to admit.
-    if (profile.deepseek_v4)
+    if (deepseek4::memoryGeometry(profile))
         return {};
     const bool has_exact_local_query_heads =
         geometry.local_query_heads > 0;
@@ -2574,7 +2581,7 @@ size_t exactAttentionWorkspaceBytes(
     // generic dense FA2 context-parallel family. Dense predictor ownership is
     // independent and remains in the exact sidecar union below, including PP
     // scopes that contain only that predictor. KV conversion/RoPE are separate.
-    const auto main_consumer = profile.flash_next
+    const auto main_consumer = qwen4exp::memoryGeometry(profile)
         ? GraphAttentionConsumer::Selected : GraphAttentionConsumer::Dense;
     if (main_consumer == GraphAttentionConsumer::Dense &&
         hasFullAttentionLayer(profile, geometry.first_layer, geometry.last_layer))
@@ -2609,7 +2616,7 @@ size_t exactKVConversionWorkspaceBytes(
     // DeepSeek-V4's model-owned attention banks publish no KV precision-
     // conversion scratch; every other model keeps the canonical pair, even
     // when its full-attention evidence is carried by a single layer marker.
-    const bool main_converts = !profile.deepseek_v4;
+    const bool main_converts = !deepseek4::memoryGeometry(profile);
 
     const int local_kv_heads =
         geometry.local_kv_heads > 0
@@ -2813,10 +2820,12 @@ size_t WorkspaceMemoryEstimator::estimate(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    const auto *dsv4 = deepseek4::memoryGeometry(profile);
+    const bool has_qfn = qwen4exp::memoryGeometry(profile) != nullptr;
     const bool native_routed_projection_owner = geometry.routed_projection_workspace ==
         RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
     if (native_routed_projection_owner &&
-        (!profile.deepseek_v4 || !geometry.device.is_cuda() || geometry.total_shards < 2 ||
+        (!dsv4 || !geometry.device.is_cuda() || geometry.total_shards < 2 ||
          !geometry.runtime_device_policy_available || geometry.mtp_target_query_rows != 0))
         throw std::invalid_argument("Native DeepSeek-V4 routed projection quote requires its admitted ordinary CUDA shard");
     if(geometry.source_tensor_index)geometry.source_tensor_index->requireProfile(profile);
@@ -2826,7 +2835,7 @@ size_t WorkspaceMemoryEstimator::estimate(
     // Validate the selected source contract before adding any BOM contributions,
     // including floating selected weights that ordinary quantized loops do not visit.
     (void)Qwen4ExpProjectionWorkspace::selected(geometry.qfn_hc_up_activation, geometry.qfn_gdn_output_activation,
-        profile.flash_next.has_value(),WeightRole::Other,{}, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile);
+        has_qfn,WeightRole::Other,{}, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile);
     // All selected tensors share one source schema. Keep construction lazy so
     // an empty correction scope neither resolves a factory nor changes errors.
     LazyWorkspaceSharding schema(profile);
@@ -2834,7 +2843,7 @@ size_t WorkspaceMemoryEstimator::estimate(
     {
         if(!WorkspaceMemoryEstimator::ownsProjectionSource(tensor,profile,geometry)||
             !Qwen4ExpProjectionWorkspace::selected(geometry.qfn_hc_up_activation, geometry.qfn_gdn_output_activation,
-                profile.flash_next.has_value(),workspaceSourceRole(tensor,profile,geometry),tensor.name, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile))continue;
+                has_qfn,workspaceSourceRole(tensor,profile,geometry),tensor.name, geometry.qfn_fa_output_activation, profile.mainLayerCount(), geometry.qfn_gdn_qkv_activation, &profile))continue;
         if(!tensor.K||tensor.elements%tensor.K)
             throw std::invalid_argument("QFN correction workspace requires an exact native matrix extent");
         const auto shape = localWorkspaceMatrixShape(tensor, profile, geometry, schema.get(),
@@ -2844,24 +2853,24 @@ size_t WorkspaceMemoryEstimator::estimate(
             .row_count = static_cast<std::size_t>(shape.output_columns),
             .col_count = static_cast<std::size_t>(shape.input_columns)};
         Qwen4ExpProjectionWorkspace::validateGDNOutputInvocation(
-            geometry.qfn_gdn_output_activation, profile.flash_next.has_value(),
+            geometry.qfn_gdn_output_activation, has_qfn,
             workspaceSourceRole(tensor,profile,geometry), tensor.name, geometry.batch_size, prepared_slice);
         Qwen4ExpProjectionWorkspace::validateFAOutputInvocation(
-            geometry.qfn_fa_output_activation, profile.flash_next.has_value(),
+            geometry.qfn_fa_output_activation, has_qfn,
             workspaceSourceRole(tensor,profile,geometry), tensor.name, profile.mainLayerCount(),
             geometry.batch_size, prepared_slice);
         Qwen4ExpProjectionWorkspace::validateGDNQKVProfileInvocation(
-            geometry.qfn_gdn_qkv_activation, profile.flash_next.has_value(),
+            geometry.qfn_gdn_qkv_activation, has_qfn,
             workspaceSourceRole(tensor,profile,geometry), tensor.name, &profile,
             geometry.batch_size, prepared_slice);
         // Correction consumes the unchanged original Q8 decoder on both GDN
         // projection boundaries. A floating derivative is a different typed
         // implementation and must reject before admitting residual banks.
         if ((Qwen4ExpProjectionWorkspace::gdnQKVProfilePrecision(geometry.qfn_gdn_qkv_activation,
-                 profile.flash_next.has_value(), workspaceSourceRole(tensor,profile,geometry), tensor.name, &profile) ==
+                 has_qfn, workspaceSourceRole(tensor,profile,geometry), tensor.name, &profile) ==
                  QuantizedActivationOperandPrecision::TwoTermQ8 ||
              Qwen4ExpProjectionWorkspace::gdnOutputPrecision(geometry.qfn_gdn_output_activation,
-                 profile.flash_next.has_value(), workspaceSourceRole(tensor,profile,geometry), tensor.name) ==
+                 has_qfn, workspaceSourceRole(tensor,profile,geometry), tensor.name) ==
                  QuantizedActivationOperandPrecision::TwoTermQ8) &&
             PreparedWeightRepresentationContract::resolve(workspaceSourceRole(tensor,profile,geometry), tensor.quant_type,
                 tensor.name, profile.architecture, geometry.planning_policy.gdn_projection_arithmetic,
@@ -2870,7 +2879,7 @@ size_t WorkspaceMemoryEstimator::estimate(
                 tensor.name + " requested_gdn_arithmetic=" +
                 std::string(gdnProjectionArithmeticName(geometry.planning_policy.gdn_projection_arithmetic)));
         if (Qwen4ExpProjectionWorkspace::faOutputPrecision(geometry.qfn_fa_output_activation,
-                profile.flash_next.has_value(), workspaceSourceRole(tensor,profile,geometry), tensor.name,
+                has_qfn, workspaceSourceRole(tensor,profile,geometry), tensor.name,
                 profile.mainLayerCount()) == QuantizedActivationOperandPrecision::TwoTermQ8 &&
             (tensor.elements / tensor.K != static_cast<std::size_t>(profile.d_model) ||
              tensor.K != checkedMultiply(static_cast<std::size_t>(profile.n_heads),
@@ -2885,7 +2894,7 @@ size_t WorkspaceMemoryEstimator::estimate(
     // constructing or validating a terminal predictor graph.
     (void)weightScopeOwnsEmbedding(geometry.weight_components);
     (void)weightScopeOwnsTerminal(geometry.weight_components);
-    if (profile.flash_next && ownsRetainedPredictor(profile,geometry))
+    if (has_qfn && ownsRetainedPredictor(profile,geometry))
         (void)predictorIsReplicated(profile,geometry);
     const size_t legacy_dense_baseline_bytes = estimate(
         geometry.batch_size,
@@ -2933,19 +2942,19 @@ size_t WorkspaceMemoryEstimator::estimate(
     // below; the region-aware total overlays them on the existing MoE gate
     // anchor (rule 15, proven disjoint [write,last-read] intervals, one stream).
     WorkspaceRequirements dsv4_launch_scratch;
-    const bool denseCUDA = profile.deepseek_v4 && geometry.device.is_cuda() &&
+    const bool denseCUDA = dsv4 && geometry.device.is_cuda() &&
         geometry.total_shards > 1 && geometry.resident_graph_rows > 0;
     // The automatic planner runs on discovery root. A selected rank's CUDA
     // ordinal must never index the root's process-local hardware publication.
     auto hardware = geometry.observed_cuda;
     if (denseCUDA && hardware) hardware->require(geometry.device);
     if (denseCUDA && !hardware && geometry.runtime_device_policy_available &&
-        (profile.deepseek_v4->csa_layers || deepseek4::kDeepSeekV4HopperSplitCompiled))
+        (dsv4->csa_layers || deepseek4::kDeepSeekV4HopperSplitCompiled))
     {
         const auto &local = cudaHardwareMetadata().at(geometry.device.ordinal);
         hardware = ObservedCUDAArchitecture{geometry.device, local.sm_major, local.sm_minor, local.sm_count};
     }
-    if (denseCUDA && profile.deepseek_v4->csa_layers)
+    if (denseCUDA && dsv4->csa_layers)
     {
         // Both scorer modes use the same persistent layout; only CTA-local scratch differs.
         (void)deepseek4::resolveCountedIndexerArithmetic(
@@ -2968,7 +2977,7 @@ size_t WorkspaceMemoryEstimator::estimate(
         }();
         if (outputMember == deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput)
         {
-            const auto &m = *profile.deepseek_v4;
+            const auto &m = *dsv4;
             const auto shards = DeepSeekV4TensorParallelGeometry::partition(m, geometry.total_shards);
             const auto &local = shards.shard(geometry.shard_index);
             const auto groupWidth = checkedMultiply(m.heads / m.o_groups, m.head_dim, "DeepSeek-V4 wo_a K");
@@ -3061,7 +3070,7 @@ size_t WorkspaceMemoryEstimator::estimate(
                     deepseek4::kIngressSplitAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
             }
         }
-        const auto &m = *profile.deepseek_v4;
+        const auto &m = *dsv4;
         if (!hardware || deepseek4::reservesDecodeFlowBanks(hardware->sm_major, hardware->sm_minor))
         {
             // Persistent banks of the two decode dataflow kernels, one each for all layers. Which layers use them depends on shard, SM count and
@@ -3171,7 +3180,7 @@ size_t WorkspaceMemoryEstimator::estimate(
     size_t hybrid_row_scratch_bytes = 0u;
     if (geometry.device.is_gpu() &&
         !(((geometry.cuda_qfn_persistent_megakernels && !geometry.paged_serving_state) ||
-           geometry.rocm_qfn_persistent_megakernels) && profile.flash_next) &&
+           geometry.rocm_qfn_persistent_megakernels) && has_qfn) &&
         hasHybridRecurrentLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {
@@ -3340,7 +3349,7 @@ size_t WorkspaceMemoryEstimator::estimate(
              * + CompactDecodeOnly persistent_hybrid_snapshot_bytes) with the
              * PrefillOnly blk.1.ple_key floating_projection_bytes bank.
              */
-            if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
+            if (geometry.cuda_qfn_persistent_megakernels && has_qfn &&
                 !geometry.paged_serving_state &&
                 floating_projection_bytes > 0u)
             {

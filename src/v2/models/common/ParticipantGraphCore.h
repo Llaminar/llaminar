@@ -24,6 +24,7 @@
 #pragma once
 
 #include "../GraphTypes.h"
+#include "../qwen4exp/Qwen4ExpWeights.h"
 #include "../../backends/DeviceId.h"
 #include "../../config/TPDomain.h"
 #include "../../config/TensorParallelConfig.h"
@@ -139,7 +140,7 @@ namespace llaminar2
             const int32_t *absolute_position_ids_device)>
             build_ffn;
 
-        /// Optional: override compute-width embedding destination (e.g., QFN_EMBEDDING_ROWS).
+        /// Optional: override compute-width embedding destination (e.g., EMBEDDING_ROWS).
         std::function<TensorBase *(TensorBase *ordinary_trunk)> embedding_destination;
         /// Optional: override Arena BufferId for embedding output (defaults to HIDDEN_STATE).
         std::function<BufferId()> embedding_buffer_id;

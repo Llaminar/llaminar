@@ -217,7 +217,7 @@ namespace llaminar2
                 effective_layer = extractLayerFromName(stage_name);
             }
 
-            return cfg.shouldDump(computeStageTypeName(stage->type()), stage_name, effective_layer, iteration, rank);
+            return cfg.shouldDump(stage->stageTypeName(), stage_name, effective_layer, iteration, rank);
         }
 
         /**
@@ -332,7 +332,7 @@ namespace llaminar2
             int rank)
         {
             StageDumpContext ctx;
-            ctx.type_name = computeStageTypeName(stage->type());
+            ctx.type_name = stage->stageTypeName();
             ctx.stage_name = stage_name;
             ctx.layer_idx = layer_idx;
             ctx.iteration = iteration;

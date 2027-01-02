@@ -29,6 +29,7 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 /** @brief Preserve the exact infrastructure failure at this diagnostic boundary. */
@@ -71,11 +72,11 @@ void provePrimitive(DeviceId device){
  auto*backend=getBackendFor(device);if(!backend||backend->deviceCount()<=device.ordinal)GTEST_SKIP()<<"Requested backend unavailable";
  auto context=IDeviceContext::create(device,1);auto&worker=GPUDeviceContextPool::instance().getContext(device);
  worker.submitAsync([&]{constexpr int m=3,h=7;test::GraphArenaTestHarness arena;
-  auto*input=arena.createPersistentTensor<FP32Tensor>(BufferId::QFN_EMBEDDING_ROWS,std::vector<std::size_t>{m,h});
+  auto*input=arena.createPersistentTensor<FP32Tensor>(BufferId::EMBEDDING_ROWS,std::vector<std::size_t>{m,h});
   auto*output=arena.createPersistentTensor<FP32Tensor>(BufferId::HIDDEN_STATE,std::vector<std::size_t>{m,4*h});
   for(int i=0;i<m*h;++i)input->mutable_data()[i]=float(i-9);std::fill_n(output->mutable_data(),output->numel(),-777.f);
   auto stage=std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{.device_id=device,.rows={m,{}},
-   .operation=Qwen4ExpPrimitiveStage::ResidualExpand{h,{*input,BufferId::QFN_EMBEDDING_ROWS},{*output,BufferId::HIDDEN_STATE}}});
+   .operation=Qwen4ExpPrimitiveStage::ResidualExpand{h,{*input,BufferId::EMBEDDING_ROWS},{*output,BufferId::HIDDEN_STATE}}});
   coldGraph(device,*context,worker,arena,std::move(stage),{input,output},[&](void*stream){const auto actual=observe<float>(*backend,device,stream,*output);
    for(int row=0;row<m;++row)for(int branch=0;branch<4;++branch)EXPECT_EQ(std::memcmp(actual.data()+(row*4+branch)*h,input->data()+row*h,h*4),0);});
  }).get();
@@ -106,9 +107,9 @@ void proveHash(DeviceId device)
             return arena.createPersistentTensor<INT32Tensor>(id, std::vector<std::size_t>{count});
         };
         auto *tokens = integer(BufferId::REQUEST_TOKEN_IDS, capacity);
-        auto *history = integer(BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY, 2);
-        auto *count = integer(BufferId::QFN_PLE_TRANSACTION_LIVE, 1);
-        auto *ids = integer(BufferId::QFN_NGRAM_ROW_IDS, capacity * 32);
+        auto *history = integer(qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY, 2);
+        auto *count = integer(qwen4exp::QFN_PLE_TRANSACTION_LIVE, 1);
+        auto *ids = integer(qwen4exp::QFN_NGRAM_ROW_IDS, capacity * 32);
         qwen4exp::NgramHashPolicy policy;
         policy.multipliers = {3, 5, 7};
         for (unsigned head = 0; head < 16; ++head) {
@@ -131,11 +132,11 @@ void proveHash(DeviceId device)
         using Int = Qwen4ExpIntBinding;
         auto stage = std::make_unique<Stage>(Stage::Params{
             .device_id = device,
-            .rows = {capacity, Int(*count, BufferId::QFN_PLE_TRANSACTION_LIVE)},
+            .rows = {capacity, Int(*count, qwen4exp::QFN_PLE_TRANSACTION_LIVE)},
             .operation = Stage::NgramHash{
                 Int(*tokens, BufferId::REQUEST_TOKEN_IDS),
-                Int(*history, BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY),
-                Int(*ids, BufferId::QFN_NGRAM_ROW_IDS), policy}});
+                Int(*history, qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY),
+                Int(*ids, qwen4exp::QFN_NGRAM_ROW_IDS), policy}});
         ASSERT_NE(stage->graphCaptureVariantSignature(), 0u);
         EXPECT_EQ(stage->graphLaunchPreparationPolicy(), GraphLaunchPreparationPolicy::CaptureOnly);
         std::size_t replay = 0;
@@ -173,8 +174,8 @@ void proveNextWindowHash(DeviceId device)
         auto* total=integer(BufferId::REQUEST_BATCH_GEOMETRY,1);
         auto* current=integer(BufferId::PREFILL_CHUNK_POSITION_IDS,bucket);
         auto* count=integer(BufferId::PREFILL_CHUNK_GEOMETRY,1);
-        auto* history=integer(BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY,2);
-        auto* ids=integer(BufferId::QFN_NGRAM_ROW_IDS,bucket*32);
+        auto* history=integer(qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY,2);
+        auto* ids=integer(qwen4exp::QFN_NGRAM_ROW_IDS,bucket*32);
         const auto stream=ExplicitGPUStream(worker.defaultStream()).get();
         std::array<std::int32_t,capacity> hostTokens{},hostPositions{};
         std::iota(hostPositions.begin(),hostPositions.end(),100);
@@ -205,7 +206,7 @@ void proveNextWindowHash(DeviceId device)
         for(unsigned head=0;head<16;++head){policy.moduli[head]=17;policy.offsets[head]=(std::uint64_t{1}<<33)+head*64;}
         auto stage=std::make_unique<Stage>(Stage::Params{.device_id=device,.rows={bucket,{}},
             .operation=Stage::NgramHash{Qwen4ExpNativeIntInput{device,static_cast<const int*>(tokens->gpu_data_ptr()),capacity},
-                Int(*history,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY),Int(*ids,BufferId::QFN_NGRAM_ROW_IDS),policy,window}});
+                Int(*history,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY),Int(*ids,qwen4exp::QFN_NGRAM_ROW_IDS),policy,window}});
         auto* raw=stage.get();const auto identity=raw->graphCaptureVariantSignature();
         ComputeGraph graph;graph.addNode("actual_next_window_hash",std::move(stage),device);
         GraphExecutorConfig config;config.enable_validation=false;DeviceGraphExecutor executor(config);arena.bindExecutor(executor);
@@ -247,22 +248,22 @@ void provePLE(DeviceId device,Qwen4ExpPLERetainedStage::Operation operation){
  worker.submitAsync([&]{constexpr int m=3,c=7;test::GraphArenaTestHarness arena;
   const auto integer=[&](BufferId id,int n){return arena.createPersistentTensor<INT32Tensor>(id,std::vector<std::size_t>{std::size_t(n)});};
   const auto floating=[&](BufferId id,int rows){return arena.createPersistentTensor<FP32Tensor>(id,std::vector<std::size_t>{std::size_t(rows),c});};
-  auto*live=integer(BufferId::QFN_PLE_TRANSACTION_LIVE,1);auto*acceptedT=integer(BufferId::QFN_PLE_TOKEN_HISTORY,2);
-  auto*priorT=integer(BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY,2);auto*tokens=integer(BufferId::REQUEST_TOKEN_IDS,m);
-  auto*retainedT=integer(BufferId::QFN_PLE_RETAINED_TOKENS,m);auto*bytes=integer(BufferId::QFN_PLE_TRANSACTION_COPY_BYTES,2);
-  auto*acceptedC=floating(BufferId::QFN_PLE_CONV_HISTORY,9);auto*priorC=floating(BufferId::QFN_PLE_PRIOR_CONV_HISTORY,9);
-  auto*normalized=floating(BufferId::QFN_PLE_NORMALIZED,m);auto*retainedC=floating(BufferId::QFN_PLE_RETAINED_NORMALIZED,m);
+  auto*live=integer(qwen4exp::QFN_PLE_TRANSACTION_LIVE,1);auto*acceptedT=integer(qwen4exp::QFN_PLE_TOKEN_HISTORY,2);
+  auto*priorT=integer(qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY,2);auto*tokens=integer(BufferId::REQUEST_TOKEN_IDS,m);
+  auto*retainedT=integer(qwen4exp::QFN_PLE_RETAINED_TOKENS,m);auto*bytes=integer(qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES,2);
+  auto*acceptedC=floating(qwen4exp::QFN_PLE_CONV_HISTORY,9);auto*priorC=floating(qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY,9);
+  auto*normalized=floating(qwen4exp::QFN_PLE_NORMALIZED,m);auto*retainedC=floating(qwen4exp::QFN_PLE_RETAINED_NORMALIZED,m);
   *static_cast<int*>(live->raw_mutable_data())=m;auto*accepted=static_cast<int*>(acceptedT->raw_mutable_data());accepted[0]=17;accepted[1]=19;
   for(int i=0;i<m;++i)static_cast<int*>(tokens->raw_mutable_data())[i]=100+i;
   for(int i=0;i<9*c;++i){acceptedC->mutable_data()[i]=float(-1000-i);priorC->mutable_data()[i]=float(-2000-i);}
   for(int i=0;i<m*c;++i)normalized->mutable_data()[i]=float(1000+i);
   using Stage=Qwen4ExpPLERetainedStage;
   auto stage=std::make_unique<Stage>(Stage::Params{.device_id=device,.operation=operation,.requests=1,.requestIndex=0,.rowCapacity=m,.channels=c,
-   .transactionLiveCounts={*live,BufferId::QFN_PLE_TRANSACTION_LIVE},.acceptedTokens={*acceptedT,BufferId::QFN_PLE_TOKEN_HISTORY},
-   .priorTokens={*priorT,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY},.retainedTokens={*retainedT,BufferId::QFN_PLE_RETAINED_TOKENS},
-   .tokens={*tokens,BufferId::REQUEST_TOKEN_IDS},.acceptedConvolution={*acceptedC,BufferId::QFN_PLE_CONV_HISTORY},
-   .priorConvolution={*priorC,BufferId::QFN_PLE_PRIOR_CONV_HISTORY},.normalized={*normalized,BufferId::QFN_PLE_NORMALIZED},
-   .retainedNormalized={*retainedC,BufferId::QFN_PLE_RETAINED_NORMALIZED},.copiedBytes={*bytes,BufferId::QFN_PLE_TRANSACTION_COPY_BYTES},
+   .transactionLiveCounts={*live,qwen4exp::QFN_PLE_TRANSACTION_LIVE},.acceptedTokens={*acceptedT,qwen4exp::QFN_PLE_TOKEN_HISTORY},
+   .priorTokens={*priorT,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY},.retainedTokens={*retainedT,qwen4exp::QFN_PLE_RETAINED_TOKENS},
+   .tokens={*tokens,BufferId::REQUEST_TOKEN_IDS},.acceptedConvolution={*acceptedC,qwen4exp::QFN_PLE_CONV_HISTORY},
+   .priorConvolution={*priorC,qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY},.normalized={*normalized,qwen4exp::QFN_PLE_NORMALIZED},
+   .retainedNormalized={*retainedC,qwen4exp::QFN_PLE_RETAINED_NORMALIZED},.copiedBytes={*bytes,qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES},
    .verifierOrigins=RequestRowOrigins::fixedStride(0,m)});
   std::vector<TensorBase*>roots;
   const auto appendRoot=[&](const ITensor*tensor){auto*root=dynamic_cast<const TensorBase*>(tensor);

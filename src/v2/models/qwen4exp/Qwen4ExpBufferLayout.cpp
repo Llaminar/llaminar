@@ -10,8 +10,10 @@
  * computing extension deltas, so widened roots retain one allocation authority.
  */
 #include "Qwen4ExpBufferLayout.h"
+#include "Qwen4ExpBufferId.h"
 #include "../../tensors/AlignedVector.h"
 #include "Qwen4ExpConfig.h"
+#include "Qwen4ExpGraphExtension.h"
 #include "../../loaders/ResolvedImmutableRowTablePlacement.h"
 #include "../GraphTypes.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
@@ -34,51 +36,51 @@ std::size_t product(std::size_t a, std::size_t b)
 }
 /** @brief The registry is immutable and created once outside graph capture. */
 const std::vector<Qwen4ExpBufferDeclaration> declarations{
-    {BufferId::QFN_EMBEDDING_ROWS, {"qfn_embedding_rows", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::QFN_HC_NORMALIZED, {"qfn_hc_normalized", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::QFN_HC_DOWN, {"qfn_hc_down", {"seq_len", "qfn_hc_rank"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::QFN_HC_READ_LOGITS, {"qfn_hc_read_logits", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::QFN_HC_WRITE_LOGITS, {"qfn_hc_write_logits", {"seq_len", "4"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::QFN_NGRAM_ROW_IDS, {"qfn_ngram_row_ids", {"seq_len", "32"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_NGRAM_NATIVE_ROWS, {"qfn_ngram_native_rows", {"seq_len", "qfn_native_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEHostStorage},
-    {BufferId::QFN_NGRAM_LOOKUP_STATE, {"qfn_ngram_lookup_state", {"16"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEGPUHostStorage},
-    {BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER, {"qfn_ngram_shard_local_header", {"2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
-    {BufferId::QFN_NGRAM_SHARD_HEADERS, {"qfn_ngram_shard_headers", {"qfn_fixed_head_participants", "2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
-    {BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS, {"qfn_ngram_shard_transport_rows", {"1"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
-    {BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE, {"qfn_ngram_shard_local_native", {"qfn_fixed_local_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
-    {BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE, {"qfn_ngram_shard_gathered_native", {"qfn_fixed_gathered_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
-    {BufferId::QFN_NGRAM_SHARD_PIPELINE_NATIVE, {"qfn_ngram_shard_pipeline_native", {"qfn_fixed_pipeline_wire_words"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::FixedHeadPipelineWire},
-    {BufferId::QFN_PLE_EMBEDDING, {"qfn_ple_embedding", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_KEY, {"qfn_ple_key", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_VALUE, {"qfn_ple_value", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_QUERY, {"qfn_ple_query", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_GATED, {"qfn_ple_gated", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_NORMALIZED, {"qfn_ple_normalized", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_TOKEN_HISTORY, {"qfn_ple_token_history", {"qfn_requests", "4"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_CONV_HISTORY, {"qfn_ple_conv_history", {"qfn_requests", "18", "qfn_trunk"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLE},
-    {BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY, {"qfn_ple_prior_token_history", {"qfn_requests", "2"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
-    {BufferId::QFN_PLE_PRIOR_CONV_HISTORY, {"qfn_ple_prior_conv_history", {"qfn_requests", "9", "qfn_trunk"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
-    {BufferId::QFN_PLE_TRANSACTION_LIVE, {"qfn_ple_transaction_live", {"qfn_requests"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
-    {BufferId::QFN_PLE_RETAINED_TOKENS, {"qfn_ple_retained_tokens", {"qfn_mtp_candidate_rows"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
-    {BufferId::QFN_PLE_RETAINED_NORMALIZED, {"qfn_ple_retained_normalized", {"qfn_mtp_candidate_rows", "qfn_trunk"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
-    {BufferId::QFN_PLE_TRANSACTION_COPY_BYTES, {"qfn_ple_transaction_copy_bytes", {"qfn_requests", "4"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
-    {BufferId::QFN_QSA_QUERY, {"qfn_qsa_query", {"seq_len", "512"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_CANDIDATE_RAW_KEYS, {"qfn_qsa_candidate_raw_keys", {"qfn_qsa_layers", "qfn_mtp_candidate_rows", "128"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
-    {BufferId::QFN_QSA_CANDIDATE_COPY_BYTES, {"qfn_qsa_candidate_copy_bytes", {"qfn_qsa_layers", "qfn_requests", "2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
-    {BufferId::QFN_QSA_TRANSACTION_PRIOR, {"qfn_qsa_transaction_prior", {"qfn_qsa_layers", "qfn_requests", "qfn_qsa_prior_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
-    {BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC, {"qfn_qsa_transaction_prior_traffic", {"qfn_qsa_layers", "qfn_requests", "2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
-    {BufferId::QFN_QSA_RAW_KEY, {"qfn_qsa_raw_key", {"seq_len", "128"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_PREPARED_QUERY, {"qfn_qsa_prepared_query", {"seq_len", "512"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_SCORES, {"qfn_qsa_scores", {"seq_len", "qfn_pools"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_SELECTED, {"qfn_qsa_selected", {"seq_len", "2051"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_SELECTED_COUNT, {"qfn_qsa_selected_count", {"seq_len", "1"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_PARTIALS, {"qfn_qsa_partials", {"qfn_partial_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseGPU},
-    {BufferId::QFN_QSA_OBSERVATIONS, {"qfn_qsa_observations", {"seq_len", "qfn_observation_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_REPLAY, {"qfn_qsa_replay", {"qfn_replay_words"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_POOLED_KEYS, {"qfn_qsa_pooled_keys", {"qfn_qsa_requests", "qfn_banked_pools", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_PARTIAL_KEYS, {"qfn_qsa_partial_keys", {"qfn_qsa_requests", "4", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
-    {BufferId::QFN_QSA_POOLED_KEYS_Q8, {"qfn_qsa_pooled_keys_q8", {"qfn_qsa_requests", "qfn_pools", "34"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::SparseQ8},
-    {BufferId::QFN_QSA_QUERY_Q8_META, {"qfn_qsa_query_q8_meta", {"seq_len", "224"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseQ8},
+    {BufferId::EMBEDDING_ROWS, {"qfn_embedding_rows", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
+    {qwen4exp::QFN_HC_NORMALIZED, {"qfn_hc_normalized", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}},
+    {qwen4exp::QFN_HC_DOWN, {"qfn_hc_down", {"seq_len", "qfn_hc_rank"}, "fp32", BufferSemantic::Scratch}},
+    {qwen4exp::QFN_HC_READ_LOGITS, {"qfn_hc_read_logits", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}},
+    {qwen4exp::QFN_HC_WRITE_LOGITS, {"qfn_hc_write_logits", {"seq_len", "4"}, "fp32", BufferSemantic::Scratch}},
+    {qwen4exp::QFN_NGRAM_ROW_IDS, {"qfn_ngram_row_ids", {"seq_len", "32"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_NGRAM_NATIVE_ROWS, {"qfn_ngram_native_rows", {"seq_len", "qfn_native_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEHostStorage},
+    {qwen4exp::QFN_NGRAM_LOOKUP_STATE, {"qfn_ngram_lookup_state", {"16"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEGPUHostStorage},
+    {qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER, {"qfn_ngram_shard_local_header", {"2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
+    {qwen4exp::QFN_NGRAM_SHARD_HEADERS, {"qfn_ngram_shard_headers", {"qfn_fixed_head_participants", "2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
+    {qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS, {"qfn_ngram_shard_transport_rows", {"1"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
+    {qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE, {"qfn_ngram_shard_local_native", {"qfn_fixed_local_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
+    {qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE, {"qfn_ngram_shard_gathered_native", {"qfn_fixed_gathered_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLEFixedHeadStorage},
+    {qwen4exp::QFN_NGRAM_SHARD_PIPELINE_NATIVE, {"qfn_ngram_shard_pipeline_native", {"qfn_fixed_pipeline_wire_words"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::FixedHeadPipelineWire},
+    {qwen4exp::QFN_PLE_EMBEDDING, {"qfn_ple_embedding", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_KEY, {"qfn_ple_key", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_VALUE, {"qfn_ple_value", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_QUERY, {"qfn_ple_query", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_GATED, {"qfn_ple_gated", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_NORMALIZED, {"qfn_ple_normalized", {"seq_len", "qfn_trunk"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_TOKEN_HISTORY, {"qfn_ple_token_history", {"qfn_requests", "4"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_CONV_HISTORY, {"qfn_ple_conv_history", {"qfn_requests", "18", "qfn_trunk"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLE},
+    {qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY, {"qfn_ple_prior_token_history", {"qfn_requests", "2"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
+    {qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY, {"qfn_ple_prior_conv_history", {"qfn_requests", "9", "qfn_trunk"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
+    {qwen4exp::QFN_PLE_TRANSACTION_LIVE, {"qfn_ple_transaction_live", {"qfn_requests"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
+    {qwen4exp::QFN_PLE_RETAINED_TOKENS, {"qfn_ple_retained_tokens", {"qfn_mtp_candidate_rows"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
+    {qwen4exp::QFN_PLE_RETAINED_NORMALIZED, {"qfn_ple_retained_normalized", {"qfn_mtp_candidate_rows", "qfn_trunk"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
+    {qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES, {"qfn_ple_transaction_copy_bytes", {"qfn_requests", "4"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::PLEMTP},
+    {qwen4exp::QFN_QSA_QUERY, {"qfn_qsa_query", {"seq_len", "512"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS, {"qfn_qsa_candidate_raw_keys", {"qfn_qsa_layers", "qfn_mtp_candidate_rows", "128"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
+    {qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES, {"qfn_qsa_candidate_copy_bytes", {"qfn_qsa_layers", "qfn_requests", "2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
+    {qwen4exp::QFN_QSA_TRANSACTION_PRIOR, {"qfn_qsa_transaction_prior", {"qfn_qsa_layers", "qfn_requests", "qfn_qsa_prior_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
+    {qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC, {"qfn_qsa_transaction_prior_traffic", {"qfn_qsa_layers", "qfn_requests", "2"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseMTP},
+    {qwen4exp::QFN_QSA_RAW_KEY, {"qfn_qsa_raw_key", {"seq_len", "128"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_PREPARED_QUERY, {"qfn_qsa_prepared_query", {"seq_len", "512"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_SCORES, {"qfn_qsa_scores", {"seq_len", "qfn_pools"}, "fp32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_SELECTED, {"qfn_qsa_selected", {"seq_len", "2051"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_SELECTED_COUNT, {"qfn_qsa_selected_count", {"seq_len", "1"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_PARTIALS, {"qfn_qsa_partials", {"qfn_partial_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseGPU},
+    {qwen4exp::QFN_QSA_OBSERVATIONS, {"qfn_qsa_observations", {"seq_len", "qfn_observation_words"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_REPLAY, {"qfn_qsa_replay", {"qfn_replay_words"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_POOLED_KEYS, {"qfn_qsa_pooled_keys", {"qfn_qsa_requests", "qfn_banked_pools", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_PARTIAL_KEYS, {"qfn_qsa_partial_keys", {"qfn_qsa_requests", "4", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
+    {qwen4exp::QFN_QSA_POOLED_KEYS_Q8, {"qfn_qsa_pooled_keys_q8", {"qfn_qsa_requests", "qfn_pools", "34"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::SparseQ8},
+    {qwen4exp::QFN_QSA_QUERY_Q8_META, {"qfn_qsa_query_q8_meta", {"seq_len", "224"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseQ8},
 };
 static_assert(sizeof(qwen4exp::QwenSparsePoolQ8Record) == 34 * sizeof(std::int32_t));
 static_assert(sizeof(qwen4exp::QwenSparseQueryQ8Meta) == 224 * sizeof(std::int32_t));
@@ -150,8 +152,9 @@ void validate(const Qwen4ExpMemoryGeometry &geometry, const Qwen4ExpBufferDimens
 /** @brief Resolve a graph's already-admitted envelope, without deriving request slots from rows. */
 Qwen4ExpBufferDimensions dimensionsFor(const GraphConfig &model, int flattened_rows)
 {
-    if (!model.flash_next) throw std::invalid_argument("Flash Next graph lacks immutable metadata");
-    const int ple = static_cast<int>(model.flash_next->ngrams().decoder_layer);
+    const auto &ext = qwen4exp::graphExtensionOrDefault(model);
+    if (!ext.config) throw std::invalid_argument("Flash Next graph lacks immutable metadata");
+    const int ple = static_cast<int>(ext.config->ngrams().decoder_layer);
     const bool owns_ple = model.pp_layer_offset <= ple && ple < model.pp_layer_offset + model.n_layers;
     std::optional<ImmutableRowLookupExecution> storage;
     int pipeline_heads = 0;
@@ -175,18 +178,18 @@ Qwen4ExpBufferDimensions dimensionsFor(const GraphConfig &model, int flattened_r
                 pipeline_heads = pipeline->assembledHeadCount(owner.consumer_index);
                 pipeline_gathered_heads = pipeline->gatheredHeadCount(owner.consumer_index);
             }
-            pipeline_words = pipeline->scratchBytes(id, pipeline->maximumRows(), model.flash_next->ngrams().row_bytes) /
+            pipeline_words = pipeline->scratchBytes(id, pipeline->maximumRows(), ext.config->ngrams().row_bytes) /
                 sizeof(std::int32_t);
         }
     }
-    return {.main_layers = static_cast<int>(model.flash_next->mainLayers()),
+    return {.main_layers = static_cast<int>(ext.config->mainLayers()),
         .first_layer = model.pp_layer_offset, .layer_count = model.n_layers, .compute_width = model.d_model,
         .context_tokens = model.max_seq_len, .request_capacity = model.max_request_count,
         .paged_serving_state = model.paged_serving_state,
         .flattened_rows = flattened_rows, .local_query_heads = model.local_n_heads,
         .retained_mtp_candidate_rows = retainsMTPGraphCapacity(model.mtp)
             ? resolveMTPRetainedTargetQueryRows(model.mtp) : 0,
-        .device = model.default_device, .attention_phase_schedule=model.attention_phase_schedule, .ngram_lookup = storage,
+        .device = model.default_device, .attention_phase_schedule=ext.attention_phase_schedule, .ngram_lookup = storage,
         .ngram_fixed_head_participants = storage==ImmutableRowLookupExecution::FixedHeadShardGPU
             ? static_cast<int>(model.ngram_table_placement->consumers().size()) : 0,
         .ngram_fixed_pipeline_local_heads = pipeline_heads,
@@ -226,8 +229,9 @@ std::size_t add(std::size_t left, std::size_t right)
 
 void applyQwen4ExpBufferLayout(GraphSchema &schema, const GraphConfig &model)
 {
-    const auto exact = model.flash_next
-        ? Qwen4ExpMemoryGeometry::fromConfig(*model.flash_next)
+    const auto &qfn_cfg = qwen4exp::config(model);
+    const auto exact = qfn_cfg
+        ? Qwen4ExpMemoryGeometry::fromConfig(*qfn_cfg)
         : throw std::invalid_argument("Flash Next schema lacks immutable metadata");
     applyQwen4ExpBufferLayout(schema, exact, dimensionsFor(model, model.max_activation_rows));
 }
@@ -285,7 +289,7 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
     {
         if (!selected(entry.placement)) continue;
         if (dimensions.ngram_fixed_pipeline_local_heads && dimensions.ngram_fixed_head_participants == 1 &&
-            (entry.id == BufferId::QFN_NGRAM_SHARD_HEADERS || entry.id == BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE)) continue;
+            (entry.id == qwen4exp::QFN_NGRAM_SHARD_HEADERS || entry.id == qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE)) continue;
         const auto duplicate = [&entry](const BufferSpec &spec) { return spec.name == entry.spec.name; };
         if (std::any_of(schema.layer_buffers.begin(), schema.layer_buffers.end(), duplicate) ||
             std::any_of(schema.model_buffers.begin(), schema.model_buffers.end(), duplicate))
@@ -296,10 +300,11 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
 
 void applyQwen4ExpBufferGeometry(GraphResolverConfig &resolver, const GraphConfig &model)
 {
-    if (!model.flash_next) throw std::invalid_argument("Flash Next resolver lacks immutable metadata");
+    const auto &qfn_cfg = qwen4exp::config(model);
+    if (!qfn_cfg) throw std::invalid_argument("Flash Next resolver lacks immutable metadata");
     auto dimensions = dimensionsFor(model, resolver.seq_len);
     dimensions.local_query_heads = resolver.local_n_heads;
-    applyQwen4ExpBufferGeometry(resolver, Qwen4ExpMemoryGeometry::fromConfig(*model.flash_next), dimensions);
+    applyQwen4ExpBufferGeometry(resolver, Qwen4ExpMemoryGeometry::fromConfig(*qfn_cfg), dimensions);
 }
 
 void applyQwen4ExpBufferGeometry(GraphResolverConfig &resolver, const Qwen4ExpMemoryGeometry &geometry,
