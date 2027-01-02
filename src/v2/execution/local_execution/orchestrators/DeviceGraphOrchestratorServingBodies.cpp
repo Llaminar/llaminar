@@ -8,6 +8,8 @@
 #include "DeviceGraphOrchestrator.h"
 
 #include "backends/GPUDeviceContextPool.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
+#include "utils/PerfStatsCollector.h"
 #include "execution/serving/GPUServingCodecTables.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
@@ -409,8 +411,20 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
         graph_builder_->architectureName() == "qwen4exp" &&
         argmax_partial_vals_dev_ != nullptr && argmax_partial_idxs_dev_ != nullptr &&
         argmax_partial_capacity_ >= 1;
-    return ServingBody{capture, at(output.logits), hidden ? at(hidden) : nullptr, compact_argmax, nullptr, hosted,
-        hosted ? forward_engine_->retainedDecodeKernelCount(*signature) : 0u};
+    std::size_t kernels = 0;
+    if (hosted)
+    {
+        const auto counted = forward_engine_->retainedDecodeKernelCount(*signature);
+        kernels = counted.all;
+        const std::string what = request.piece ? "prompt piece" : "decode rows";
+        const auto layers = static_cast<std::size_t>(graph_builder_->config().n_layers);
+        PerfStatsCollector::addCounter("serving", "body_kernels", static_cast<double>(counted.all), "setup", state_.device_id.toString(),
+            {{"body", what}, {"rows", std::to_string(request.rows)}, {"layers", std::to_string(layers)},
+             {"most_per_layer", std::to_string(counted.units.size() > 2u ? *std::max_element(counted.units.begin() + 1, counted.units.end() - 1) : 0u)}});
+        // For each layer, not only for all together: a check on a few layers must fail if the complete model would not start.
+        enforceEachModelLayerComputeNodeBudget(counted.all, counted.units, layers, "CUDA", "serving body of " + std::to_string(request.rows) + " " + what);
+    }
+    return ServingBody{capture, at(output.logits), hidden ? at(hidden) : nullptr, compact_argmax, nullptr, hosted, kernels};
 }
 
 bool DeviceGraphOrchestrator::launchHostedBody(const HostedServingLaunch &launch, std::string &error)

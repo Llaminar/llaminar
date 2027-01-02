@@ -24,6 +24,7 @@
 #include "MoEOverlayActivationPayloadLayout.h"
 #include "DeviceMoEOverlayEpochABI.h"
 #include "MoEOverlayNativeInvocationABI.h"
+#include "MoEOverlayNodeLocalRouteExchangeABI.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -313,6 +314,7 @@ namespace llaminar2
     {
         OriginalProtocol,         ///< Fixed or contributor-completion transport without a mutable work node.
         RetainedLiveCanonicalRows, ///< Capture-owned exact active route extent; one native mutable handle.
+        SessionDecodeRows,         ///< One CUDA CTA for the decode rows of several requests: acquire, payload and acknowledgement.
     };
 
     /** Largest canonical ticket handled by one CUDA CTA including its bounded acquire and acknowledgement. */
@@ -356,7 +358,9 @@ namespace llaminar2
             return control && route_capacity > 0u && d_model > 0 &&
                 (work == MoEOverlayCanonicalRouteTicketWork::OriginalProtocol ||
                     (work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows && !metadataOnly() &&
-                        route_capacity > kCUDACanonicalTicketBoundedSlots)) &&
+                        route_capacity > kCUDACanonicalTicketBoundedSlots) ||
+                    (work == MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows && !metadataOnly() &&
+                        route_capacity <= kCUDASessionDecodeRouteSlots)) &&
                 (metadataOnly() ?
                     !original_route_slots && !compact_route_slots &&
                     !compact_preweighted_contributions_fp32 && !canonical_route_contributions_fp32 :

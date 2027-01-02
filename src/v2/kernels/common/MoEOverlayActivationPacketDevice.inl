@@ -4140,17 +4140,19 @@ namespace llaminar2::moe_activation_packet_device
      * indices and immutable payload are read only after acquisition. A block
      * barrier joins the copies before system-release acknowledgement. HIP
      * retains the existing separate exact-stream acquire node.
+     * @tparam Slots Most route slots of a launch, at most the threads of the block.
      */
-    static __global__ void materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel(
-        MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    template<std::uint32_t Slots>
+    static __device__ __forceinline__ void materializeAndAcknowledgeCanonicalRouteTicket(
+        const MoEOverlayCanonicalRouteTicketConsumeLaunch &launch)
     {
         __shared__ std::uint64_t block_live_entries;
         __shared__ std::uint64_t block_published_sequence;
         __shared__ std::uint32_t block_ticket_valid;
         __shared__ std::uint32_t block_ack_valid;
         __shared__ std::uint32_t block_fixed_point;
-        __shared__ std::int32_t shared_original_slots[32];
-        __shared__ std::int32_t shared_compact_slots[32];
+        __shared__ std::int32_t shared_original_slots[Slots];
+        __shared__ std::int32_t shared_compact_slots[Slots];
 
 #if defined(__CUDA_ARCH__)
         // No resident payload grid polls on the CPU. The only required
@@ -4372,6 +4374,22 @@ namespace llaminar2::moe_activation_packet_device
                 });
         }
     }
+
+    /** @brief The one-row ticket (`route_capacity <= 32`). */
+    static __global__ void materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel(
+        MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    {
+        materializeAndAcknowledgeCanonicalRouteTicket<32u>(launch);
+    }
+
+#if defined(__CUDACC__)
+    /** @brief The ticket of a serving session, see MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows. */
+    static __global__ void materializeAndAcknowledgeSessionCanonicalRouteTicketKernel(
+        MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    {
+        materializeAndAcknowledgeCanonicalRouteTicket<std::uint32_t(kCUDASessionDecodeRouteSlots)>(launch);
+    }
+#endif
 
     /**
      * @brief Release-acknowledge a completely materialized CPU route payload.

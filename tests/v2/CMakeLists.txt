@@ -48390,6 +48390,7 @@ if((HAVE_CUDA OR HAVE_ROCM) AND TARGET v2_integration_captured_transfer_channel)
         "V2_Integration_CanonicalRouteTicketAckRace_ROCm_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnROCm|ROCm|1"
         "V2_Integration_CUDARetainedHostedDispatchLivePayloadReplay|CUDARetainedHostedDispatchPublishesOnlyDemandedRows|CUDA|1"
         "V2_Integration_CUDACountedCanonicalReturnReplay|CUDACountedCanonicalReturnReplay|CUDA|1"
+        "V2_Integration_CUDASessionDecodeCanonicalReturnReplay|CUDASessionDecodeCanonicalReturnReplay|CUDA|1"
         "V2_Integration_CanonicalRoutes_CUDA2_Async|SparseCanonicalRoutesAcrossTwoCUDADevicesAreExactAndAsync|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_OrnithPrefill|SparseCanonicalRoutesAcrossTwoCUDADevicesMatchOrnithQ4KPrefillGeometry|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_ModelEpochs|SparseCanonicalRoutesAcrossTwoCUDADevicesSurviveOrnithModelEpochCount|CUDA|2"

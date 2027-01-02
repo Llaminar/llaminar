@@ -2716,6 +2716,7 @@ namespace llaminar2
                 .payload_precision = params_.node_local_route_precision,
                 .counted_rows = cohort_rows_,
                 .counted_top_k = cohort_rows_ ? static_cast<unsigned>(params_.top_k) : 0u,
+                .session_decode = params_.node_local_session_decode,
             };
             if (!kernel->publishNodeLocalCanonicalRoutes(
                     launch, publication))
@@ -2763,6 +2764,7 @@ namespace llaminar2
     {
         const auto policy = static_cast<uint64_t>(params_.node_local_route_ownership) |
                (params_.gated_shared_residual ? (uint64_t{1} << 8) : 0u) |
+               (params_.node_local_session_decode ? (uint64_t{1} << 9) : 0u) |
                (static_cast<uint64_t>(params_.node_local_sparse_phase) << 16) |
                (static_cast<uint64_t>(params_.node_local_route_precision) << 24);
         if (!cohort_rows_) return policy;

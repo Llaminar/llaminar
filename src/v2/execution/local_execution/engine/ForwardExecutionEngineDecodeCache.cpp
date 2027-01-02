@@ -3,6 +3,7 @@
  * @brief ForwardExecutionEngine construction, cache management, decode graph cache, and cache-hit replay.
  */
 #include "ForwardExecutionEngineInternal.h"
+#include <numeric>
 #include <chrono>
 #include <iomanip>
 #include "utils/DebugEnv.h"
@@ -1894,14 +1895,15 @@ namespace llaminar2
         return view;
     }
 
-    std::size_t ForwardExecutionEngine::retainedDecodeKernelCount(const ForwardGraphSignature &signature) const
+    ForwardExecutionEngine::RetainedKernelCount ForwardExecutionEngine::retainedDecodeKernelCount(const ForwardGraphSignature &signature) const
     {
-        if (!retainedDecodeGraph(signature)) return 0u;
+        RetainedKernelCount kernels;
+        if (!retainedDecodeGraph(signature)) return kernels;
         const auto &native = cache_.at(signature).segment_cache;
-        if (native.retained_parent_capture) return native.retained_parent_capture->computeNodeCount();
-        std::size_t kernels = 0;
         for (const auto &segment : native.segments)
-            if (segment.capture) kernels += segment.capture->computeNodeCount();
+            if (segment.capture) kernels.units.push_back(segment.capture->computeNodeCount());
+        kernels.all = native.retained_parent_capture ? native.retained_parent_capture->computeNodeCount()
+                                                     : std::accumulate(kernels.units.begin(), kernels.units.end(), std::size_t{0});
         return kernels;
     }
 

@@ -1128,8 +1128,14 @@ namespace llaminar2
             const ForwardGraphSignature &signature,
             std::string *error = nullptr) const;
 
-        /** @return Kernels of one replay of a retained graph; zero if there is none. It reads the native graph, so use it at setup only. */
-        std::size_t retainedDecodeKernelCount(const ForwardGraphSignature &signature) const;
+        /** @brief Kernels of one replay of a retained graph. */
+        struct RetainedKernelCount
+        {
+            std::size_t all = 0u;           ///< Of the complete graph, with what its composition added.
+            std::vector<std::size_t> units; ///< Of each captured part between two boundaries of the host, in their order.
+        };
+        /** @return The kernels of a retained graph, or zeros if there is none. It reads the native graphs, so use it at setup only. */
+        RetainedKernelCount retainedDecodeKernelCount(const ForwardGraphSignature &signature) const;
 
 
         /**

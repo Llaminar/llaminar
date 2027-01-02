@@ -719,7 +719,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         bool fuse_peer_shared_reduce;
         bool cohort = false;
     };
-    const std::array<R2Case, 13> cases = {{
+    const std::array<R2Case, 14> cases = {{
         {"M1_Peer1_FP32_SharedGate",                 1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
         {"M1_Peer1_FP32_FusedPeerSharedGate",        1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
         {"M8_Peer1_FP32_SharedGate",                 8,  8,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
@@ -732,6 +732,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         {"M1_RawCohort", 1, 1, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
         {"M2_RawCohort", 2, 2, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
         {"M6_RawCohort", 6, 6, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true}, // More than 32 slots.
+        {"M8_RawCohort", 8, 8, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
         {"M257_RawCohort", 257, 257, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
     }};
 
@@ -1200,13 +1201,18 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             d_peer_ctrl.uploadOne(prior, s.stream);
         }
 
-        if (M <= 6)
+        // The rows of a serving session have one launch on the sending side, also beyond 32 slots.
+        for (const bool session : {false, true})
         {
+            if (M > 8) break;
+            SCOPED_TRACE(session ? "session" : "fixed rows");
             // Fixed decode and a fixed verifier width have no live-row selector. The sole peer
             // progress block must cover every tile of every owned slot, or just the epoch.
             auto fixed = publish;
             fixed.counted_rows = nullptr;
             fixed.counted_top_k = 0;
+            fixed.session_decode = session;
+            ASSERT_TRUE(fixed.valid());
             inv.live_rows = nullptr;
             ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
             ScopedCUDAGraphExec decode;
@@ -1214,8 +1220,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&fixed, ordinal, s.stream));
             ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
             requireCUDA(cudaStreamEndCapture(s.stream, &decode.graph), "end fixed cohort");
-            // Beyond 32 slots the sender opens and closes its epoch in kernels of their own.
-            ASSERT_EQ(countCapturedKernelNodes(decode.graph), total_slots <= 32u ? 2u : 4u);
+            // Otherwise the sender opens and closes its epoch in kernels of their own beyond 32 slots.
+            ASSERT_EQ(countCapturedKernelNodes(decode.graph), session || total_slots <= 32u ? 2u : 4u);
             std::size_t count = 0;
             requireCUDA(cudaGraphGetNodes(decode.graph, nullptr, &count), "count fixed nodes");
             std::vector<cudaGraphNode_t> nodes(count);
@@ -1230,32 +1236,34 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                 cudaKernelNodeAttrValue cooperative{};
                 requireCUDA(cudaGraphKernelNodeGetParams(node, &work), "fixed work");
                 requireCUDA(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeCooperative, &cooperative), "fixed role");
-                if (cooperative.cooperative || total_slots <= 32u) EXPECT_EQ(work.gridDim.x, 1u);
+                if (cooperative.cooperative || session || total_slots <= 32u) EXPECT_EQ(work.gridDim.x, 1u);
                 else EXPECT_LE(work.gridDim.x, total_slots);
                 cooperatives += cooperative.cooperative != 0;
             }
             EXPECT_EQ(cooperatives, 1u);
             requireCUDA(cudaGraphInstantiate(&decode.exec, decode.graph, nullptr, nullptr, 0), "instantiate fixed cohort");
-            for (int owner : {0, -1, 1})
+            constexpr int kMixed = 2; // As placed at the start: some slots belong to CPUs.
+            for (int owner : {0, -1, 1, kMixed})
             {
-                std::fill(h_parts.begin(), h_parts.end(), owner);
+                if (owner == kMixed) h_parts = placement; else std::fill(h_parts.begin(), h_parts.end(), owner);
                 d_parts.upload(h_parts, s.stream);
                 d_peer_mapped.upload(dirty, s.stream);
                 d_root_slots.upload(h_root_slots, s.stream);
                 requireCUDA(cudaGraphLaunch(decode.exec, s.stream), "launch fixed cohort");
                 requireCUDA(cudaStreamSynchronize(s.stream), "finish fixed cohort");
                 ++epoch;
-                auto expected = h_root_slots;
-                if (owner >= 0)
+                auto expected = h_root_slots, wire = dirty;
+                for (std::size_t slot = 0; slot < h_parts.size(); ++slot)
                 {
-                    std::fill(h_slot_epochs.begin(), h_slot_epochs.end(), epoch);
-                    for (std::size_t i = 0; i < expected.size(); ++i) expected[i] += h_peer_fp32[i];
+                    if (h_parts[slot] < 0) continue;
+                    h_slot_epochs[slot] = epoch;
+                    std::copy_n(h_peer_fp32.begin() + slot * kH, kH, wire.begin() + slot * kH);
+                    for (std::size_t i = slot * kH; i < (slot + 1) * kH; ++i) expected[i] += h_peer_fp32[i];
                 }
                 EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).consumed_epoch, epoch);
                 EXPECT_EQ(d_slot_epochs.download(s.stream), h_slot_epochs);
                 EXPECT_EQ(d_val_status.downloadOne(s.stream), static_cast<int>(MoENodeLocalRouteExchangeCode::Success));
                 const auto sent = d_peer_mapped.download(s.stream);
-                const auto &wire = owner >= 0 ? h_peer_fp32 : dirty;
                 EXPECT_EQ(std::memcmp(wire.data(), sent.data(), wire.size() * sizeof(float)), 0);
                 const auto actual = d_root_slots.download(s.stream);
                 EXPECT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);

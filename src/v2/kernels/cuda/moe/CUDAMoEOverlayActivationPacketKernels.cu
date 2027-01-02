@@ -750,6 +750,12 @@ extern "C" bool cudaMoEOverlayConsumeCanonicalRouteTicket(
             <<<1u, 1024u, 0u, cuda_stream>>>(*launch);
         return launchAccepted();
     }
+    if (launch->work == MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows)
+    {
+        moe_activation_packet_device::materializeAndAcknowledgeSessionCanonicalRouteTicketKernel
+            <<<1u, 1024u, 0u, cuda_stream>>>(*launch);
+        return launchAccepted();
+    }
     if (launch->work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows)
     {
 #if CUDART_VERSION >= 13000
@@ -960,6 +966,12 @@ extern "C" bool cudaMoEOverlayPublishNodeLocalCanonicalRoutes(
     if (launch->live_route_slots <= 32u)
     {
         llaminar2::moe_node_local_route_device::publishSingleRowSparseRouteKernel
+            <<<1u, 512u, 0u, cuda_stream>>>(*launch);
+        return launchAccepted();
+    }
+    if (launch->session_decode)
+    {
+        llaminar2::moe_node_local_route_device::publishSessionSparseRoutesKernel
             <<<1u, 512u, 0u, cuda_stream>>>(*launch);
         return launchAccepted();
     }
