@@ -11,7 +11,7 @@
 #include <array>
 #include <optional>
 namespace llaminar2::test {
-/** @test Authenticate either a versioned module or the complete loaded GNU note and source version. */
+/** @test Authenticate versioned, srcversion-less in-tree, and GNU build-ID amdgpu module identities. */
 TEST(NativeRuntimePolicyPortability, LoadedAMDGPUModuleRetainsOriginalIdentity) {
     std::string pattern = (::testing::TempDir() + "/amdgpu-module-XXXXXX");
     ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
@@ -21,11 +21,13 @@ TEST(NativeRuntimePolicyPortability, LoadedAMDGPUModuleRetainsOriginalIdentity) 
         ~Cleanup() { std::error_code error; std::filesystem::remove_all(directory, error); }
     } cleanup{module};
     std::filesystem::create_directory(module / "notes");
+    std::ofstream(module / "initstate") << "live\n";
     std::ofstream(module / "srcversion") << "source\n";
     std::ofstream(module / "version") << "dkms\n";
     const auto versioned = AMDGPUModuleIdentity::observe(module, "release");
     EXPECT_EQ(versioned.version, "dkms\n:release");
     EXPECT_EQ(versioned.source, "source\n");
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, ""), std::runtime_error);
 
     std::filesystem::remove(module / "version");
     EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release"), std::runtime_error);
@@ -49,7 +51,96 @@ TEST(NativeRuntimePolicyPortability, LoadedAMDGPUModuleRetainsOriginalIdentity) 
     EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release"), std::runtime_error);
     std::ofstream(module / "version") << "dkms";
     std::filesystem::remove(module / "srcversion");
+    // Malformed build-ID note must still reject when srcversion is absent.
     EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release"), std::runtime_error);
+
+    // Valid build-ID note supplies source when srcversion is absent (e.g. CONFIG_MODULE_SRCVERSION_ALL=n).
+    writeNote("\x00\xff\x08\x10");
+    const auto versionedNoSrc = AMDGPUModuleIdentity::observe(module, "release");
+    EXPECT_EQ(versionedNoSrc.version, "dkms:release");
+    EXPECT_EQ(versionedNoSrc.source, "amdgpu-build-id-00ff0810");
+
+    // Stock Debian 13 in-tree amdgpu omits both version and srcversion, retaining build-ID identity.
+    std::filesystem::remove(module / "version");
+    const auto debianInTree = AMDGPUModuleIdentity::observe(module, "release");
+    EXPECT_EQ(debianInTree.version, "amdgpu-build-id-00ff0810:release");
+    EXPECT_EQ(debianInTree.source, "amdgpu-build-id-00ff0810");
+    writeNote("next");
+    const auto debianNext = AMDGPUModuleIdentity::observe(module, "release");
+    EXPECT_NE(debianNext.version, debianInTree.version);
+    EXPECT_NE(debianNext.source, debianInTree.source);
+
+    // An existing but empty srcversion file must still fail closed.
+    std::ofstream(module / "srcversion");
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release"), std::runtime_error);
+
+    // Removing both srcversion and the build-ID note leaves no module identity source.
+    std::filesystem::remove(module / "srcversion");
+    std::filesystem::remove(note);
+    std::ofstream(module / "version") << "dkms";
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release"), std::runtime_error);
+}
+/** @test Built-in CONFIG_DRM_AMDGPU=y falls back to /sys/kernel/notes without masking loadable-module failures. */
+TEST(NativeRuntimePolicyPortability, BuiltInAMDGPUModuleUsesKernelBuildId) {
+    std::string pattern = (::testing::TempDir() + "/amdgpu-builtin-XXXXXX");
+    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+    const std::filesystem::path root(pattern);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() { std::error_code error; std::filesystem::remove_all(directory, error); }
+    } cleanup{root};
+    const auto module = root / "amdgpu";
+    const auto kernelNotes = root / "kernel-notes";
+    std::filesystem::create_directory(module);
+    std::filesystem::create_directory(module / "parameters");
+
+    const auto appendNote = [](std::ofstream& out, std::string_view name, std::string_view desc, Elf32_Word type) {
+        const Elf32_Nhdr header{
+            static_cast<Elf32_Word>(name.size()),
+            static_cast<Elf32_Word>(desc.size()),
+            type,
+        };
+        out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        out.write(name.data(), static_cast<std::streamsize>(name.size()));
+        const char zero[4]{};
+        if (const auto pad = (4 - (name.size() % 4)) % 4; pad != 0)
+            out.write(zero, static_cast<std::streamsize>(pad));
+        out.write(desc.data(), static_cast<std::streamsize>(desc.size()));
+        if (const auto pad = (4 - (desc.size() % 4)) % 4; pad != 0)
+            out.write(zero, static_cast<std::streamsize>(pad));
+    };
+    const auto writeKernelNotes = [&](std::string_view buildId, bool includeBuildId = true) {
+        std::ofstream out(kernelNotes, std::ios::binary | std::ios::trunc);
+        appendNote(out, std::string_view("Linux\0", 6), std::string_view("6.12.124+deb13-amd64\0", 21), 256);
+        if (includeBuildId) appendNote(out, std::string_view("GNU\0", 4), buildId, NT_GNU_BUILD_ID);
+    };
+
+    writeKernelNotes(std::string_view("\xaa\xbb\xcc\xdd", 4));
+    // Without explicit kernelNotes path, built-in sysfs dir with no note still fails closed.
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release"), std::runtime_error);
+    // Nonexistent module dir must never resolve via kernelNotes.
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(root / "absent", "release", kernelNotes), std::runtime_error);
+
+    const auto builtIn = AMDGPUModuleIdentity::observe(module, "release", kernelNotes);
+    EXPECT_EQ(builtIn.version, "amdgpu-kernel-build-id-aabbccdd:release");
+    EXPECT_EQ(builtIn.source, "amdgpu-kernel-build-id-aabbccdd");
+
+    // Kernel notes lacking a GNU build ID or truncated must reject.
+    writeKernelNotes("", false);
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release", kernelNotes), std::runtime_error);
+    writeKernelNotes(std::string_view("\xaa\xbb\xcc\xdd", 4));
+    std::filesystem::resize_file(kernelNotes, std::filesystem::file_size(kernelNotes) - 2);
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release", kernelNotes), std::runtime_error);
+    writeKernelNotes(std::string_view("\xaa\xbb\xcc\xdd", 4));
+
+    // A loadable module (initstate present) missing its own build-ID note must never fall back to vmlinux notes.
+    std::ofstream(module / "initstate") << "live\n";
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release", kernelNotes), std::runtime_error);
+    std::filesystem::remove(module / "initstate");
+
+    // A module with a notes directory missing .note.gnu.build-id must also fail closed.
+    std::filesystem::create_directory(module / "notes");
+    EXPECT_THROW(AMDGPUModuleIdentity::observe(module, "release", kernelNotes), std::runtime_error);
 }
 /** @test Identical hardware geometry and queue policy do not become a physical-UUID catalog allowlist. */
 TEST(NativeRuntimePolicyPortability, PhysicalSelectorsDoNotChangeResourceClass){

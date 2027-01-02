@@ -53,7 +53,8 @@ namespace llaminar2
             throw std::runtime_error("Selected ROCm worker lacks its actual runtime identity");
         struct utsname kernel{};
         if (uname(&kernel) != 0) throw std::runtime_error("Selected ROCm worker lacks kernel release identity");
-        const auto driver = AMDGPUModuleIdentity::observe("/sys/module/amdgpu", kernel.release);
+        const auto driver = AMDGPUModuleIdentity::observe(
+            "/sys/module/amdgpu", kernel.release, "/sys/kernel/notes");
         key.runtime_version = std::to_string(runtime);
         key.driver_version = driver.version;
         key.driver_sha256 = digestIdentity(driver.version + ":" + driver.source);
