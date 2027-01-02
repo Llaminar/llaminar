@@ -2752,7 +2752,9 @@ namespace llaminar2
                     // serial-row execution. The device controller remains the
                     // inference/state authority for each complete retained-graph
                     // window, and its resident continuation joins adjacent windows.
-                    const int step_budget = thinking_budget_active
+                    // The prompt has the first token ready; where a window may be that short, the client gets it at once.
+                    const bool first_alone = total_completion_tokens == 0 && lane->servesFirstTokenAlone();
+                    const int step_budget = thinking_budget_active || first_alone
                         ? 1
                         : std::min(
                               remaining,

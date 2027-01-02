@@ -707,6 +707,13 @@ namespace llaminar2
             return false;
         }
 
+        /**
+         * @brief Whether a stream should ask for its first token alone. Valid while a serving session is open.
+         * @details The prompt has that token ready, so it can go out at once instead of after a whole window of decode steps. True only for a
+         * session whose windows are as long as the caller asks, and whose tokens, transactions and expert placement do not depend on that length.
+         */
+        virtual bool servesFirstTokenAlone() const { return false; }
+
         /** @brief Queue one immutable prepared request for admission. */
         virtual bool submitServingRequest(ServingBatchRequest request)
         {

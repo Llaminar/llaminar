@@ -2926,6 +2926,14 @@ namespace llaminar2
         return openServingSession(*serving_rows_adapter_, capacity, std::move(decision_storage));
     }
 
+    bool OrchestrationRunner::servesFirstTokenAlone() const
+    {
+        // For a model that always holds one request. It has no drafts, which a window of one token would leave unverified, and no moving experts,
+        // whose maintenance follows the windows. A CPU returns every token by itself anyway.
+        const auto caps = modelCapabilitiesOf(architecture());
+        return serving_session_ && primaryDeviceId().is_gpu() && !caps.several_requests && !caps.learned_mtp && !caps.moving_routed_experts;
+    }
+
     bool OrchestrationRunner::openServingSession(IServingRowExecutor &rows, int capacity,
         std::shared_ptr<PhysicalMemorySuballocationLease> decision_storage)
     {

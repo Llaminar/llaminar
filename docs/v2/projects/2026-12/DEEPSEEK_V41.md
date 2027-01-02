@@ -146,6 +146,11 @@ timed with requests for one token. For the disk and the page cache the same grou
 | 8,083 tokens, varied text | 3.06 s | 2.95 s | 2.90 s |
 | Decode per token, all six | 16.6 to 18.8 ms | 16.5 to 18.7 ms | 16.7 to 18.6 ms |
 
+**First token of a stream.** The server asks the cards for 16 tokens at a time. These times were measured before a stream asked for its first token alone, so its
+first text came 15 decode steps late. Now it comes at once, then groups of 16 as before. First 10 layers, old and new server asked in turns, 120 pairs of
+130 tokens, greedy and sampled: first text 76 to 134 ms earlier, equal texts, no new graph captures, and +0.005 ms per token with a standard error of 0.03.
+The machine was loaded. It was not measured on the complete model.
+
 A prompt of 8,000 varied tokens reads 1.3 GiB. With the mapped windows it took 46 s from the disk and 14 s from the page cache. The server holds 131 GiB of host memory with the table on
 the disk and 325 GiB with the table in RAM. Over NFS a row takes 17 us with the same reader, so a chunk waits longer for its rows than it computes.
 

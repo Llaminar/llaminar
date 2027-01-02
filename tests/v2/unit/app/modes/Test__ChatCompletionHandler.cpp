@@ -3722,6 +3722,42 @@ TEST_F(Test__ChatCompletionHandler, Streaming_BoundsDeviceGenerationPublicationW
     EXPECT_EQ(nonempty_content_observation[32], 3);
 }
 
+/** @test The first token does not wait for a window where the runner allows it: one token, then the usual windows. Answers in one piece are not split. */
+TEST_F(Test__ChatCompletionHandler, Streaming_AsksForTheFirstTokenAlone)
+{
+    ON_CALL(*runner_, servesFirstTokenAlone()).WillByDefault(Return(true));
+    ON_CALL(*tokenizer_, encodeChat(_, _, _)).WillByDefault(Return(std::vector<int>{1}));
+    ON_CALL(*runner_, prefill(_)).WillByDefault(Return(true));
+    ON_CALL(*tokenizer_, is_stop_token(_)).WillByDefault(Return(false));
+    ON_CALL(*tokenizer_, decode_token(_)).WillByDefault(Return("x"));
+    std::vector<int> windows;
+    ON_CALL(*runner_, setDecodeStepTokenBudget(_)).WillByDefault(Invoke([&](int budget) { if (budget > 0) windows.push_back(budget); }));
+    ON_CALL(*runner_, decodeStep()).WillByDefault(Invoke([&] {
+        GenerationResult result;
+        result.tokens.assign(static_cast<size_t>(windows.back()), 10);
+        return result;
+    }));
+    ChatCompletionRequest request;
+    request.messages = {ChatMessage("user", "stream")};
+    request.max_tokens = 40;
+    request.enable_thinking = false;
+    ASSERT_TRUE(makeHandler()->handleRequest(request).ok);
+    EXPECT_EQ(windows, (std::vector<int>{40}));
+    windows.clear();
+    request.stream = true;
+    std::vector<size_t> windows_before_content;
+    ASSERT_TRUE(makeHandler()->handleStreamingRequest(request, [&](const std::string &line) {
+        if (line.starts_with("data: ") && !line.starts_with("data: [DONE]") &&
+            !json::parse(line.substr(6))["choices"][0]["delta"].value("content", "").empty())
+            windows_before_content.push_back(windows.size());
+        return true;
+    }).ok);
+    EXPECT_EQ(windows, (std::vector<int>{1, 16, 16, 7}));
+    ASSERT_EQ(windows_before_content.size(), 40u);
+    EXPECT_EQ(windows_before_content[0], 1u);
+    EXPECT_EQ(windows_before_content[1], 2u);
+}
+
 TEST_F(Test__ChatCompletionHandler, Streaming_ReplacesInvalidUtf8InContentDelta)
 {
     auto handler = makeHandler();

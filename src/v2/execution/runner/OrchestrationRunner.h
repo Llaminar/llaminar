@@ -352,6 +352,7 @@ namespace llaminar2
         {
             return serving_session_ ? serving_session_->failure() : std::string{};
         }
+        bool servesFirstTokenAlone() const override;
         ServingBatchOccupancy servingBatchOccupancy() const override
         {
             return serving_session_ ? serving_session_->occupancy() : ServingBatchOccupancy{};

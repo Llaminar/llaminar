@@ -219,6 +219,7 @@ namespace llaminar2::test
             ON_CALL(*this, config()).WillByDefault(testing::ReturnRef(config_));
         }
 
+        MOCK_METHOD(bool, servesFirstTokenAlone, (), (const, override));
         // Serving: this runner holds one request at a time, so the production
         // session for such runners drives the mocked calls.
         using IOrchestrationRunner::beginServingBatch;

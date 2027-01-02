@@ -206,6 +206,7 @@ namespace llaminar2
                     // An empty command makes the loop look again for runnable work.
                     if (!runner_.beginServingBatch(capacity_, decision_storage_, [this] { (void)post([] {}); }))
                         refusal = runner_.lastError().empty() ? "serving batch rejected" : runner_.lastError();
+                    first_token_alone_ = refusal.empty() && runner_.servesFirstTokenAlone();
                 }
                 catch (const std::exception &failure)
                 {
@@ -385,6 +386,9 @@ namespace llaminar2
 
         int capacity() const { return capacity_; }
 
+        /** @brief See IOrchestrationRunner::servesFirstTokenAlone(); fixed when the session opens. */
+        bool servesFirstTokenAlone() const { return first_token_alone_; }
+
         /** @brief Why serving failed (sealed); empty while healthy or after an orderly stop. */
         std::string failure() const
         {
@@ -556,6 +560,7 @@ namespace llaminar2
         /** @brief Submitted, not yet applied by the driver thread (mutex_). */
         std::map<std::uint64_t, std::shared_ptr<ServingMailbox>> unadmitted_;
         bool runnable_ = false; ///< Driver-thread only.
+        bool first_token_alone_ = false; ///< Written before start() returns.
         /** @brief Admitted requests (driver thread; read by stop() after join). */
         std::map<std::uint64_t, std::shared_ptr<ServingMailbox>> mailboxes_;
         std::atomic<std::uint64_t> next_id_{0};
@@ -698,6 +703,8 @@ namespace llaminar2
             waitForOutput(lock);
             return drain(max_tokens, result);
         }
+
+        bool servesFirstTokenAlone() const override { return driver_.servesFirstTokenAlone(); }
 
         GenerationResult forceDecodeToken(int32_t token) override
         {
