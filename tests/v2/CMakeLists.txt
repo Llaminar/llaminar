@@ -11886,15 +11886,15 @@ function(add_dsv4_drafter_test name environment)
     set_property(TEST ${name} APPEND PROPERTY FIXTURES_REQUIRED ${name})
 endfunction()
 # The public commands against ordinary decoding on two cards: `serve` complete and streamed, with pictures, and `oneshot` with `plan`.
+# A server with experts on CPUs does not draft, see V2_Integration_DeepSeekV4ServePlacementContract.
 # One more argument: --automatic-depth, if a cost was measured for this drafter on these cards, so that it turns on without an option.
-function(add_dsv4_public_command_tests name target mmproj gpu_experts timeout)
+function(add_dsv4_public_command_tests name target mmproj timeout)
     set(_script ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_speculative_serve.py $<TARGET_FILE:llaminar2> ${target} ${ARGN})
     set(_common LABELS "V2;Integration;CUDA;MultiGPU;DeepSeekV4;MTP;Streaming;Regression"
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS CUDA_DEVICES 2 RESOURCE_LOCK cuda_gpu_0 cuda_gpu_1 TIMEOUT ${timeout})
     add_v2_test(${name}_cuda_tp2_Serve COMMAND ${_script} --placement cuda_tp2 ${_common})
     add_v2_test(${name}_cuda_tp2_Commands COMMAND ${_script} --placement cuda_tp2 --commands ${_common})
-    add_v2_test(${name}_cuda_tp2_cpu2_Serve COMMAND ${_script} --placement cuda_tp2_cpu2 --gpu-experts ${gpu_experts} ${_common})
     if(mmproj)
         add_v2_test(${name}_cuda_tp2_ServeImages COMMAND ${_script} --placement cuda_tp2 --mmproj ${mmproj} ${_common})
     endif()
@@ -11940,8 +11940,8 @@ if(LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY)
     if(HAVE_CUDA)
         set(_public ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/public)
         add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4TinyPublic_dspark ${_public}/dspark/target.gguf
-            ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/mmproj.gguf 8 900)
-        add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4TinyPublic_nextn ${_public}/nextn/target.gguf "" 8 900)
+            ${LLAMINAR_DSV4_DRAFTER_FIXTURE_DIRECTORY}/mmproj.gguf 900)
+        add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4TinyPublic_nextn ${_public}/nextn/target.gguf "" 900)
     endif()
 endif()
 if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
@@ -12004,7 +12004,7 @@ if(LLAMINAR_DSV4_REAL_DSPARK_DIRECTORY OR LLAMINAR_DSV4_REAL_NEXTN_DIRECTORY)
                     set(_depth --automatic-depth)
                 endif()
                 cmake_path(ABSOLUTE_PATH _target BASE_DIRECTORY "${LLAMINAR_DSV4_REAL_${_method}_DIRECTORY}" NORMALIZE)
-                add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4RealPublic_${_method} "${_target}" "${_mmproj}" 192 7200 ${_depth})
+                add_dsv4_public_command_tests(V2_Integration_CUDA_DeepSeekV4RealPublic_${_method} "${_target}" "${_mmproj}" 7200 ${_depth})
             endif()
         endforeach()
         foreach(case IN ITEMS DSPARK_Text DSPARK_Vision NEXTN_Text)
@@ -21828,9 +21828,26 @@ target_link_libraries(v2_serving_logit_panel llaminar2_core v2_test_utils MPI::M
 
 # Replays requests of a session alone and together and compares tokens and logits by their bytes, on any placement that serves.
 # It needs a model and the devices of the placement: the files of scripts/deepseek4/slice_gguf_layers.py are enough.
-add_executable(v2_serving_batch_replay EXCLUDE_FROM_ALL integration/serving/ServingBatchReplay.cpp)
+set(LLAMINAR_DSV4_SERVING_SLICE "" CACHE FILEPATH
+    "First layers of DeepSeek-V4-Flash-Vision-Exp UD-Q8_K_XL, six are enough (scripts/deepseek4/slice_gguf_layers.py), for the serving replay on two CUDA cards and two CPU sockets")
+add_executable(v2_serving_batch_replay integration/serving/ServingBatchReplay.cpp)
+if(NOT LLAMINAR_DSV4_SERVING_SLICE)
+    set_target_properties(v2_serving_batch_replay PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
 target_include_directories(v2_serving_batch_replay PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_serving_batch_replay llaminar2_core v2_test_utils MPI::MPI_CXX)
+if(HAVE_CUDA AND LLAMINAR_DSV4_SERVING_SLICE)
+    # The real bodies with a second rank: one to four requests, one that leaves, and a new session. The program starts its own ranks.
+    foreach(_movement IN ITEMS off dynamic)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4ServingCPUExpertsReplay_${_movement}
+            COMMAND /bin/bash ${CMAKE_CURRENT_SOURCE_DIR}/integration/serving/run_cpu_experts_replay.sh
+                $<TARGET_FILE:v2_serving_batch_replay> ${LLAMINAR_DSV4_SERVING_SLICE} ${_movement}
+            LABELS "V2;Integration;CUDA;MultiGPU;MPI;DeepSeekV4;Serving;MoE;RealModel;Replay;Regression"
+            SKIP_REGULAR_EXPRESSION "REPLAY SKIPPED"
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS 1 NO_MPI NO_MODELS CUDA_DEVICES 2 RESOURCE_LOCK cuda_gpu_0 cuda_gpu_1 TIMEOUT 300)
+    endforeach()
+endif()
 
 
 # Models that keep attention state of their own on the paged pool. The test
@@ -28358,6 +28375,21 @@ add_v2_test(V2_Integration_MPIClearCacheCleanSkip
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIClearCacheCleanSkip)
 message(STATUS "V2 Tests: Added MPI coordinated mode unit tests")
+
+# The order in which the expert ranks hear of a serving window with CPU experts.
+add_executable(v2_unit_serving_overlay_steps unit/execution/runner/Test__ServingOverlaySteps.cpp)
+target_include_directories(v2_unit_serving_overlay_steps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_unit_serving_overlay_steps PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_ServingOverlaySteps
+    COMMAND $<TARGET_FILE:v2_unit_serving_overlay_steps>
+    LABELS "V2;Unit;Orchestration;MPI;Serving;MoE"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+add_v2_test(V2_Integration_ServingOverlayStepsLifecycle
+    COMMAND $<TARGET_FILE:v2_unit_serving_overlay_steps>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Orchestration;MPI;Serving;MoE;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ServingOverlayStepsLifecycle)
 
 # Exact request payload extents use the real MPI profiling ABI. The three-rank
 # case proves a proper consumer subset, not a production topology requirement.
