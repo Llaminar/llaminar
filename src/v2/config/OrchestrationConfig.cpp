@@ -1658,6 +1658,7 @@ namespace llaminar2
         oss << "  prefix_cache:\n";
         oss << "    enabled: " << (prefix_cache.enabled ? "true" : "false") << "\n";
         oss << "    storage: " << prefixCacheStorageModeToString(prefix_cache.storage_mode) << "\n";
+        if (prefix_cache.slots) oss << "    slots: " << *prefix_cache.slots << "\n";
         oss << "    block_size: " << prefix_cache.block_size << "\n";
         oss << "    ram_budget_bytes: " << prefix_cache.ram_budget_bytes << "\n";
         oss << "    device_budget_bytes: " << prefix_cache.device_budget_bytes << "\n";

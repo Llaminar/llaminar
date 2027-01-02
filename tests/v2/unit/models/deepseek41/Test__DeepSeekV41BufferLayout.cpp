@@ -40,12 +40,13 @@ DeepSeekV41MemoryGeometry release()
 }
 
 /** @return Bytes of every model-owned root plus the three additional streams of the trunk, written out from the design. */
-std::size_t arenaExtensionBytes(const DeepSeekV41MemoryGeometry &g, int rows, int context)
+std::size_t arenaExtensionBytes(const DeepSeekV41MemoryGeometry &g, int rows, int context, int slots)
 {
     const DeepSeekV41StateLayout layout(g, context);
     const std::size_t mixer = 4 + 4 + 4 * 4, selection = g.index_topk + g.candidate_blocks;
     return 4 * (static_cast<std::size_t>(rows) * (3 * g.hidden + mixer + selection) + layout.ringBankWords() + layout.kvPoolBankWords() +
                 layout.indexPoolBankWords() + 2 * layout.carryBankElements() + (g.engram_order - 1) +
+                std::max<std::size_t>(1, static_cast<std::size_t>(slots) * DeepSeekV41PrefixSlotLayout(layout).words) +
                 DeepSeekV41PreAttentionScratch::resolve(layout, rows).words);
 }
 } // namespace
@@ -162,10 +163,36 @@ TEST(DeepSeekV41BufferLayout, OnlyAGPUArenaHoldsTheExchange)
         EXPECT_EQ(std::ranges::count(gpu, id, &DeepSeekV41BufferDeclaration::id), 1);
     }
     GraphResolverConfig resolver;
-    applyDeepSeekV41BufferGeometry(resolver, release(), 2048, 1 << 20, DeepSeekV41ArenaProgram::GPUGrids);
+    applyDeepSeekV41BufferGeometry(resolver, release(), 2048, 1 << 20, 0, DeepSeekV41ArenaProgram::GPUGrids);
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_vocab"), 129280u);
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_native_words") * 4, 2048u * 48u * 272u);
     EXPECT_EQ(resolver.custom_formulas.at("dsv41_engram_lookup_words") * 4, 64u);
+}
+
+/** @brief What one saved conversation costs on a card: the pools of the whole context, the rings of 40 layers, and one row of logits. */
+TEST(DeepSeekV41BufferLayout, PrefixSlotHoldsTheStateOfOneConversation)
+{
+    constexpr int context = 32704;
+    const DeepSeekV41StateLayout state(release(), context);
+    const DeepSeekV41PrefixSlotLayout slot(state);
+    EXPECT_LE(slot.ring + state.ringBankWords(), slot.kvPool);
+    EXPECT_LE(slot.kvPool + state.kvPoolBankWords(), slot.indexPool);
+    EXPECT_LE(slot.indexPool + state.indexPoolBankWords(), slot.carryKV);
+    EXPECT_LE(slot.carryKV + state.carryBankElements(), slot.carryScore);
+    EXPECT_LE(slot.carryScore + state.carryBankElements(), slot.tokenHistory);
+    EXPECT_LE(slot.tokenHistory + 3, slot.logits);
+    EXPECT_LE(slot.logits + 129280, slot.words);
+    const std::size_t rings = std::size_t{40} * 128 * 528, pools = std::size_t{890} * context, open = 2 * 3 * 2 * 512 * 4, logits = std::size_t{129280} * 4;
+    EXPECT_GE(slot.words * 4, rings + pools + open + logits + 12);
+    EXPECT_LE(slot.words * 4, rings + pools + open + logits + 12 + 7 * 64);
+    const auto words = [&](int slots) {
+        GraphResolverConfig resolver;
+        applyDeepSeekV41BufferGeometry(resolver, release(), 512, context, slots, DeepSeekV41ArenaProgram::GPUGrids);
+        return resolver.custom_formulas.at("dsv41_prefix_slot_words");
+    };
+    EXPECT_EQ(words(4), 4 * slot.words);
+    EXPECT_EQ(words(0), 1u);
+    EXPECT_THROW((void)words(-1), std::invalid_argument);
 }
 
 /** @brief Times of the grids take memory only while LLAMINAR_DEEPSEEK41_GRID_RECORDS asks for them. */
@@ -180,7 +207,7 @@ TEST(DeepSeekV41BufferLayout, GridRecordsCostNothingWhenTheyAreOff)
     const auto words = [&](bool records) {
         records_switch.value = records;
         GraphResolverConfig resolver;
-        applyDeepSeekV41BufferGeometry(resolver, release(), 512, 4096, DeepSeekV41ArenaProgram::GPUGrids);
+        applyDeepSeekV41BufferGeometry(resolver, release(), 512, 4096, 0, DeepSeekV41ArenaProgram::GPUGrids);
         return resolver.custom_formulas.at("dsv41_chunk_word_count");
     };
     EXPECT_EQ(words(false), DeepSeekV41ChunkWords::kWords);
@@ -211,18 +238,22 @@ TEST(DeepSeekV41BufferLayout, AdmissionPricesTheDeclaredArena)
     geometry.local_d_ff = profile.d_ff;
     geometry.local_n_heads = profile.n_heads;
     geometry.local_n_kv_heads = profile.n_kv_heads;
-    const auto layout = ActivationMemoryEstimator::declareCPUStorage(profile, geometry, DeviceId::cpu());
-    std::size_t bytes = 0;
-    for (const auto &declared : deepSeekV41BufferDeclarations())
+    for (const int slots : {0, 3})
     {
-        const auto found = std::ranges::find(layout.entries(), declared.id, &GraphArenaStorageEntry::id);
-        ASSERT_NE(found, layout.entries().end()) << declared.spec.name;
-        bytes += found->descriptor.sizeBytes();
+        geometry.prefix_slots = slots;
+        const auto layout = ActivationMemoryEstimator::declareCPUStorage(profile, geometry, DeviceId::cpu());
+        std::size_t bytes = 0;
+        for (const auto &declared : deepSeekV41BufferDeclarations())
+        {
+            const auto found = std::ranges::find(layout.entries(), declared.id, &GraphArenaStorageEntry::id);
+            ASSERT_NE(found, layout.entries().end()) << declared.spec.name;
+            bytes += found->descriptor.sizeBytes();
+        }
+        const auto trunk = std::ranges::find(layout.entries(), BufferId::HIDDEN_STATE, &GraphArenaStorageEntry::id);
+        ASSERT_NE(trunk, layout.entries().end());
+        EXPECT_EQ(trunk->descriptor.sizeBytes(), std::size_t{rows} * 4 * 64 * sizeof(float));
+        EXPECT_EQ(bytes + trunk->descriptor.sizeBytes() * 3 / 4, arenaExtensionBytes(tiny(), rows, context, slots)) << slots << " slots";
     }
-    const auto trunk = std::ranges::find(layout.entries(), BufferId::HIDDEN_STATE, &GraphArenaStorageEntry::id);
-    ASSERT_NE(trunk, layout.entries().end());
-    EXPECT_EQ(trunk->descriptor.sizeBytes(), std::size_t{rows} * 4 * 64 * sizeof(float));
-    EXPECT_EQ(bytes + trunk->descriptor.sizeBytes() * 3 / 4, arenaExtensionBytes(tiny(), rows, context));
     // A card is priced from the roots of its own program, for any number of rows.
     for (const int chunk : {rows, 64 * rows})
     {

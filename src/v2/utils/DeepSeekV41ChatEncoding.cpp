@@ -21,7 +21,7 @@ namespace llaminar2::deepseek41
     {
         using ojson = nlohmann::ordered_json;
 
-        constexpr const char *kBos = "<｜begin▁of▁sentence｜>", *kEos = "<｜end▁of▁sentence｜>", *kSystem = "<｜System｜>", *kUser = "<｜User｜>",
+        constexpr const char *kBos = "<｜begin▁of▁sentence｜>", *kEos = "<｜end▁of▁sentence｜>", *kSystem = "<｜System｜>", *kUser = kUserToken,
                              *kAssistant = "<｜Assistant｜>", *kLatestReminder = "<｜latest_reminder｜>", *kDsml = kDsmlToken;
 
         [[noreturn]] void reject(const std::string &why) { throw std::invalid_argument("DeepSeek-V4.1 encoder: " + why); }

@@ -72,6 +72,7 @@ private:
                               g.batch_size,
                               g.resident_graph_rows,
                               g.context_tokens,
+                              g.prefix_slots,
                               g.local_d_ff,
                               g.local_n_heads,
                               g.local_n_kv_heads,

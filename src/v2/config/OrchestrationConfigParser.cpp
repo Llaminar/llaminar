@@ -789,6 +789,16 @@ namespace llaminar2
             else throw std::invalid_argument("unknown ngram storage field '" + key + "'");
         }
 
+        /** @brief Read a number of slots; none of them means no prefix cache. */
+        void setPrefixCacheSlots(PrefixCacheRuntimeConfig &prefix, const std::string &value, const char *option)
+        {
+            const auto slots = parseNonNegativeUint32Value(value, option);
+            if (slots > kMaximumPrefixCacheSlots)
+                throw std::invalid_argument(std::string(option) + " must be at most " + std::to_string(kMaximumPrefixCacheSlots));
+            prefix.slots = static_cast<int>(slots);
+            if (slots == 0) prefix.enabled = false;
+        }
+
         void applyPrefixCacheYamlKey(OrchestrationConfig &config,
                                      const std::string &key,
                                      const std::string &value)
@@ -803,6 +813,11 @@ namespace llaminar2
                 if (!parsed)
                     throw std::invalid_argument("Invalid prefix_cache storage: '" + value + "'");
                 config.prefix_cache.storage_mode = *parsed;
+                config.prefix_cache.storage_authored = true;
+            }
+            else if (key == "slots")
+            {
+                setPrefixCacheSlots(config.prefix_cache, value, "prefix_cache.slots");
             }
             else if (key == "block_size")
             {
@@ -3332,6 +3347,18 @@ namespace llaminar2
                             "' (valid: device, ram, disk, tiered)");
                     }
                     c.prefix_cache.storage_mode = *parsed;
+                    c.prefix_cache.storage_authored = true;
+                }),
+        });
+        spec.add({
+            .long_name = "--prefix-cache-slots",
+            .category = "Prefix Cache",
+            .value_label = "<n>",
+            .description = "DeepSeek V4.1: conversations kept on the cards; from 3 on, one may hold a shared system prompt (default: 5; 0 disables caching)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    setPrefixCacheSlots(c.prefix_cache, v, "--prefix-cache-slots");
                 }),
         });
         spec.add({

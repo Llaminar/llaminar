@@ -90,6 +90,7 @@ namespace llaminar2::test
         MOCK_METHOD(void, shutdown, (), (override));
 
         // Inference
+        MOCK_METHOD(void, saveSharedBeginningBefore, (int32_t token, int minimumTokens), (override));
         MOCK_METHOD(bool, prefill, (const std::vector<int32_t> &tokens), (override));
         MOCK_METHOD(bool, setNextPromptEmbeddingRows, (std::shared_ptr<const PromptEmbeddingRows> rows), (override));
         MOCK_METHOD(bool, supportsPrefillBatch, (int request_batch), (const, override));

@@ -5,6 +5,8 @@
  * The model file comes from scripts/deepseek41/write_tiny_model_gguf.py, the expected logits from the Python reference
  * (make_tiny_model_golden.py). Both use the weights of tiny_model.py.
  */
+#include "DeepSeekV41Conversations.h"
+
 #include "backends/BackendManager.h"
 #include "execution/local_execution/graph/IGraphExecutor.h"
 #include "execution/runner/OrchestrationRunner.h"
@@ -273,6 +275,30 @@ TEST(DeepSeekV41Engine, AllPositionLogitsWithinOneChunk)
     EXPECT_FALSE(run(kChunk + 1));
     EXPECT_NE(runner->lastError().find("does not support prefill chunk scheduling"), std::string::npos) << runner->lastError();
     expectRowsOf(*runner, kChunk + 1, expected, "after all-position logits");
+}
+
+/** @brief A conversation that is continued from its slot gives the bytes of a full read, wherever the prompt before it ended. */
+TEST(DeepSeekV41Engine, ContinuedConversationsGiveTheBytesOfAFullRead)
+{
+    const ChunkRows chunk(8);
+    const auto runner = makeRunner(DEEPSEEK41_TINY_MODEL_BF16, [](auto &config) {
+        config.prefix_cache.enabled = true;
+        config.prefix_cache.slots = 4;
+    });
+    DeepSeekV41Conversations conversations(*runner, [&] { return lastRow(*runner); }, prompt(kLength), kVocab);
+    conversations.continueEvery({1, 2, 3, 4, 7, 8, 9, 16, 21}, {1, 2, 3, 4, 7, 8, 9, 10, 11, 17, 30}, 3);
+    conversations.expectOnlyWholePrompts(13, 6);
+    conversations.expectConversationsToShare(4, 9, 6);
+    conversations.expectAnyOrderToGiveTheSameBytes({1, 5, 8, 9, 14, 22, 31, 44}, 3, 60, 1);
+    for (const int shared : {7, 8, 13}) conversations.expectConversationsToShareTheirBeginning(shared, 11);
+    std::cout << conversations.compared << " requests compared" << std::endl;
+    // The saved conversations outlive a request that fails.
+    conversations.forget();
+    (void)conversations.ask(prompt(9), 1);
+    runner->clearCache();
+    EXPECT_FALSE(runner->prefill(std::vector<std::int32_t>(kContext + 1, 1)));
+    (void)conversations.ask(prompt(20), 0);
+    EXPECT_EQ(conversations.reused(), 9);
 }
 
 /** @brief The prompt runs its experts as prefill. No expert work counts as MTP, which the model refuses. */

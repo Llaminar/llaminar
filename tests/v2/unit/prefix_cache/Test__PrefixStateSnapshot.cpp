@@ -186,6 +186,22 @@ TEST(Test__PrefixStateSnapshot, HarvestScheduleSealsCanonicalFrontiers)
     EXPECT_THROW(PrefixHarvestSchedule::forPrefill(hit, 365, 0, -1), std::invalid_argument);
 }
 
+/** @test The beginning that conversations share is saved where it ends, beside the checkpoints of the policy or alone. */
+TEST(Test__PrefixStateSnapshot, HarvestScheduleTakesTheSharedBeginning)
+{
+    PrefixLookupResult hit;
+    hit.supported = hit.cache_enabled = true;
+    hit.block_size = 64;
+    const auto alone = PrefixHarvestSchedule::forPrefill(hit, 9000, 0, 0, 2050);
+    EXPECT_EQ(alone.reusableCheckpoints(), std::vector<int>({2050}));
+    EXPECT_EQ(alone.sharedTokens(), 2050);
+    EXPECT_EQ(PrefixHarvestSchedule::forPrefill(hit, 9000, 0).sharedTokens(), 0);
+    hit.checkpoint_policy = PrefixCheckpointPolicy::ReusableBoundary;
+    EXPECT_EQ(PrefixHarvestSchedule::forPrefill(hit, 9000, 0, 0, 5000).reusableCheckpoints(), std::vector<int>({4096, 5000, 8192, 8960}));
+    EXPECT_EQ(PrefixHarvestSchedule::forPrefill(hit, 9000, 0, 0, 4096).reusableCheckpoints(), std::vector<int>({4096, 8192, 8960}));
+    for (const int shared : {-1, 100, 300, 9000, 9001}) EXPECT_THROW(PrefixHarvestSchedule::forPrefill(hit, 9000, 300, 0, shared), std::invalid_argument) << shared;
+}
+
 /** @test A rewritten history can restore an earlier state without linear snapshot growth. */
 TEST(Test__PrefixStateSnapshot, SparseCheckpointsPreserveLeadingHistoryWithinLogarithmicBound)
 {

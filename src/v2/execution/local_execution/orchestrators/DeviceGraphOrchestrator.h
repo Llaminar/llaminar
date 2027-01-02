@@ -305,6 +305,7 @@ namespace llaminar2
     class PreparedWeightStore;
     class FrozenModelWeightSet;
     class PrefixStateCache;
+    class PrefixSlotIndex;
     class RamPrefixStorageBackend;
     class DiskPrefixStorageBackend;
     class DeviceHotPrefixStorageBackend;
@@ -7184,6 +7185,9 @@ namespace llaminar2
         std::unique_ptr<PrefixArchiveDeviceStaging> prefix_archive_device_staging_;
         PrefixPayloadLayout prefix_layout_;
         PrefixCacheStats prefix_cache_stats_;
+        /** Conversations in the whole-sequence slots of a model that keeps them (ICacheSequenceSlots); then no tier above exists. */
+        std::unique_ptr<PrefixSlotIndex> prefix_slots_;
+        int prefix_slot_shared_tokens_ = 0; ///< Beginning of the running prompt that goes into the slot of a shared one (PrefixHarvestSchedule::sharedTokens()).
         /// Immutable cache namespace and its observed epoch, never a live placement mirror.
         PrefixCacheFingerprintResult prefix_identity_;
         bool prefix_cache_bypassed_ = false;
@@ -7245,6 +7249,17 @@ namespace llaminar2
             live_device_sequence_state_storage_pool_;
         bool live_checkpoint_storage_pool_initialized_ = false;
         bool ensurePrefixCacheReady();
+        /** @name Prefix cache of whole conversations on the device
+         * The model copies its state between the live banks and its slots; nothing passes through the host.
+         * @{ */
+        /** @return Whether the model keeps slots; the index of them exists from then on. */
+        bool openPrefixSlots();
+        PrefixLookupResult lookupPrefixSlot(const std::vector<int32_t> &tokens);
+        /** @brief Import the slot of @p hit, behind the reset and the joins of populatePrefix(). */
+        bool restorePrefixSlot(const PrefixLookupResult &hit, int seq_idx, void *stream);
+        /** @brief Save the state behind a prompt, or behind the beginning that it shares with others, before a later row changes it. */
+        bool savePrefixSlot(const PrefixLookupResult &admission, const std::vector<int32_t> &tokens, int prompt_token_count);
+        /** @} */
         /**
          * @brief Allocate and arena-register persistent GPU archive staging.
          *

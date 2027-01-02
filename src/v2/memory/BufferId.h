@@ -341,6 +341,7 @@ namespace llaminar2
         DSV41_CARRY_KV, ///< KV projections of open compressor groups.
         DSV41_CARRY_SCORE, ///< Gate projections of open compressor groups.
         DSV41_TOKEN_HISTORY, ///< Compressed ids of the last n-gram order - 1 tokens (INT32).
+        DSV41_PREFIX_SLOTS, ///< Saved copies of the request state above, one per conversation (INT32).
         DSV41_SCRATCH, ///< Overlaid regions of one pre-attention stage, or of one GPU grid.
         DSV41_FFN_OUTPUT, ///< GPU: route outputs, shared output, route weights and ids of one FFN, folded by the next grid.
         DSV41_TOKEN_MAP, ///< GPU: compressed id of every vocabulary id (INT32), constant after setup.
@@ -802,6 +803,7 @@ namespace llaminar2
         case BufferId::DSV41_CARRY_KV: return "DSV41_CARRY_KV";
         case BufferId::DSV41_CARRY_SCORE: return "DSV41_CARRY_SCORE";
         case BufferId::DSV41_TOKEN_HISTORY: return "DSV41_TOKEN_HISTORY";
+        case BufferId::DSV41_PREFIX_SLOTS: return "DSV41_PREFIX_SLOTS";
         case BufferId::DSV41_SCRATCH: return "DSV41_SCRATCH";
         case BufferId::DSV41_FFN_OUTPUT: return "DSV41_FFN_OUTPUT";
         case BufferId::DSV41_TOKEN_MAP: return "DSV41_TOKEN_MAP";

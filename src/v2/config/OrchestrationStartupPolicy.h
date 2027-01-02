@@ -36,7 +36,8 @@ namespace llaminar2
      */
     void resolveModelCollectiveStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);
     /**
-     * @brief Resolve automatic placement choices that a model's graph narrows: experts whole and in place, and the n-gram table in RAM.
+     * @brief Resolve automatic placement choices that a model's graph narrows: experts whole and in place, the n-gram table in RAM, and the
+     * prefix cache as slots on the devices.
      * @throws std::invalid_argument when an explicit choice contradicts it.
      */
     void resolveModelPlacementStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model);

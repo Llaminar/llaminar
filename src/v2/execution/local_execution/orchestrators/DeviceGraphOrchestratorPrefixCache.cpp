@@ -3206,10 +3206,10 @@ namespace llaminar2
         snapshot.prefix_cache_bypass_reason =
             snapshot.prefix_cache_bypassed ? prefix_cache_bypass_reason_ : "";
         snapshot.prefix_cache_ready =
-            static_cast<bool>(prefix_cache_) && !snapshot.prefix_cache_bypassed;
-        if (prefix_cache_)
+            (prefix_cache_ || prefix_slots_) && !snapshot.prefix_cache_bypassed;
+        if (prefix_cache_ || prefix_slots_)
         {
-            const auto &stats = prefix_cache_->stats();
+            const auto &stats = prefix_cache_ ? prefix_cache_->stats() : prefix_cache_stats_;
             snapshot.prefix_cache_lookups = stats.lookups;
             snapshot.prefix_cache_hits = stats.hits;
             snapshot.prefix_cache_partial_hits = stats.partial_hits;
@@ -4359,6 +4359,11 @@ namespace llaminar2
          * producer safe. The operation intentionally does not touch live KV,
          * graph captures, prepared weights, or placement state.
          */
+        if (prefix_slots_)
+        {
+            prefix_slots_->clear();
+            prefix_cache_stats_ = {};
+        }
         if (!prefix_cache_)
             return true;
         if (!prefix_cache_->clear())

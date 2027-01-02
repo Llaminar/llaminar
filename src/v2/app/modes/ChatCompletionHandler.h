@@ -421,14 +421,7 @@ namespace llaminar2
          * @param serializer Runs a function on the thread that owns the runner: reads of live runner
          *        state, and image encoding, which computes with the same worker team.
          */
-        void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer)
-        {
-            // Snapshot before any concurrent request runs: handler threads then
-            // never read the runner while the serving thread mutates it.
-            metadata_ = ChatRunnerMetadata::snapshot(runner_);
-            lane_factory_ = std::move(factory);
-            runner_reads_ = std::move(serializer);
-        }
+        void setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer);
 
         /// Generate a unique chat completion ID (e.g., "chatcmpl-a1b2c3d4e5f6")
         static std::string generateRequestId();

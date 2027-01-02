@@ -596,10 +596,25 @@ struct ServingGeometry
         }
     };
 
+    /** @brief Upper bound of --prefix-cache-slots; the lookup compares a prompt with every slot. */
+    inline constexpr int kMaximumPrefixCacheSlots = 64;
+    /** @brief From this number of slots on, one of them may hold the beginning that several conversations share. Fewer leave no second conversation beside it. */
+    inline constexpr int kPrefixCacheSlotsWithSharedBeginning = 3;
+    /**
+     * @brief Shortest shared beginning that is saved.
+     * @details Saving inside a prompt computes late layers for rows that the rest of the prompt does not need. For DeepSeek V4.1 that is the work of
+     * about 600 rows, once, and every later conversation saves the beginning. Below about 1,000 tokens one reuse does not pay for it.
+     */
+    inline constexpr int kMinimumSharedPromptTokens = 2048;
+
     struct PrefixCacheRuntimeConfig
     {
         bool enabled = true;
         PrefixCacheStorageMode storage_mode = PrefixCacheStorageMode::Tiered;
+        /** Whether --prefix-cache-storage was given. A model with one storage only takes it unless another one was asked for. */
+        bool storage_authored = false;
+        /** Conversations whose whole state a model keeps on its devices (--prefix-cache-slots), the beginning that they share included; absent for its own default. */
+        std::optional<int> slots;
         int block_size = 64;
         size_t ram_budget_bytes = kDefaultPrefixCacheRamBudgetBytes;
         /** Whether --prefix-cache-ram-budget-mb was given. An authored budget

@@ -136,7 +136,7 @@ Dynamic residency maintenance & LLEP:
   ```
 - **Precision, Prefix Cache & MTP Defaults**:
   - Production model activations are FP32 only (other requests fail as unimplemented). Leave KV precision, allreduce wire precision, and expert weight format at defaults for initial auto baselines.
-  - Prefix caching is enabled by default.
+  - Prefix caching is enabled by default. DeepSeek-V4.1 keeps whole conversations on its cards instead of blocks in storage tiers: size it with `--prefix-cache-slots` (default 5), not with the budgets.
   - Complete GGUF MTP heads automatically enable MTP with dynamic depth (`--mtp` requires heads; `--no-mtp` explicitly disables; YAML `mtp.enabled: auto` preserves automatic intent; `--mtp-depth-policy fixed` requests fixed depth).
   - MTP verification defaults to `speculative-sampling` (which specializes greedy requests without changing depth economics); explicit `--mtp-verify-mode greedy` restricts to greedy requests only.
   - Hardware MTP profiles resolve once in `ExecutionPlanBuilder` from `execution/config/MTPDepthDefaults.h` using the continuation domain.

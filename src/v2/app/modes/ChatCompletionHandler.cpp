@@ -503,6 +503,20 @@ namespace llaminar2
             return prefix.enabled && !prefix.bypassed ? prefix.matched_tokens : 0;
         }
 
+        /** @return The one token of a marker of the DeepSeek-V4.1 chat format. @throws std::runtime_error when the vocabulary spells it with several. */
+        int32_t deepSeekV41Token(const ITokenizer &tokenizer, const char *spelling)
+        {
+            const auto tokens = tokenizer.encode(spelling, /*add_bos=*/false, /*add_eos=*/false);
+            if (tokens.size() != 1)
+                throw std::runtime_error(std::string("The vocabulary has no token ") + spelling + ", which structures the chat format of this model");
+            return tokens.front();
+        }
+
+        bool usesDeepSeekV41Format(const ITokenizer &tokenizer)
+        {
+            return tokenizer.hasChatTemplate() && tokenizer.getChatTemplate().type() == ChatTemplateType::DEEPSEEK_V41;
+        }
+
         /**
          * @brief Tokens that structure an answer, for a model that quotes their spelling with ordinary tokens.
          *
@@ -520,19 +534,12 @@ namespace llaminar2
              */
             static AnswerTokens of(const ITokenizer &tokenizer, ToolCallFormat tool_format)
             {
-                if (!tokenizer.hasChatTemplate() || tokenizer.getChatTemplate().type() != ChatTemplateType::DEEPSEEK_V41)
-                    return {};
+                if (!usesDeepSeekV41Format(tokenizer)) return {};
                 const bool tools = tool_format != ToolCallFormat::NONE;
                 if (tools && tool_format != ToolCallFormat::DEEPSEEK_V41_DSML)
                     throw std::runtime_error(std::string("The DeepSeek-V4.1 chat format needs its own tool format, not ") + toolCallFormatName(tool_format));
-                const auto token = [&](const char *spelling) {
-                    const auto tokens = tokenizer.encode(spelling, /*add_bos=*/false, /*add_eos=*/false);
-                    if (tokens.size() != 1)
-                        throw std::runtime_error(std::string("The vocabulary has no token ") + spelling + ", which structures the answers of this model");
-                    return tokens.front();
-                };
-                return {.reasoning_close = token(deepseek41::kThinkEnd),
-                        .tool_tag = tools ? std::optional(token(deepseek41::kDsmlToken)) : std::nullopt};
+                return {.reasoning_close = deepSeekV41Token(tokenizer, deepseek41::kThinkEnd),
+                        .tool_tag = tools ? std::optional(deepSeekV41Token(tokenizer, deepseek41::kDsmlToken)) : std::nullopt};
             }
         };
 
@@ -818,6 +825,16 @@ namespace llaminar2
         json err = {{"error", {{"message", std::string("Request failed: ") + detail}, {"type", "server_error"}}}};
         response.json_body = dumpJsonForHttp(err);
         return response;
+    }
+
+    void ChatCompletionHandler::setGenerationLaneFactory(GenerationLaneFactory factory, RunnerReadSerializer serializer)
+    {
+        // Snapshot before any concurrent request runs: handler threads then
+        // never read the runner while the serving thread mutates it.
+        metadata_ = ChatRunnerMetadata::snapshot(runner_);
+        if (usesDeepSeekV41Format(tokenizer_)) runner_.saveSharedBeginningBefore(deepSeekV41Token(tokenizer_, deepseek41::kUserToken));
+        lane_factory_ = std::move(factory);
+        runner_reads_ = std::move(serializer);
     }
 
     std::string ChatCompletionHandler::generateRequestId()

@@ -25,8 +25,9 @@ namespace llaminar2
 namespace
 {
     // v21 adds per-GPU owner graph-object sizes after the GPU resources; a v20
-    // frame lacks them and is rejected rather than reinterpreted.
-    constexpr std::uint32_t Magic = 0x4e475231u, Version = 22;
+    // frame lacks them and is rejected rather than reinterpreted. v23 adds the
+    // conversations that an arena keeps (ActivationGraphMemoryGeometry::prefix_slots).
+    constexpr std::uint32_t Magic = 0x4e475231u, Version = 23;
     /** @brief Which source geometry a frame carries for its execution provision. */
     enum class ProvisionArm : std::uint32_t { Absent = 0, GPULayout = 1, HostTable = 2 };
     /** @brief Exact typed QFN layout words carried by this schema, without native padding. */
@@ -329,7 +330,8 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
                                         static_cast<int>(a.attention_phase_schedule),
                                         static_cast<int>(a.attention_arithmetic),
                                         static_cast<int>(a.mtp_shifted_kv_head_layout),
-                                        static_cast<int>(a.gpu_expert_intermediate_tiling)})
+                                        static_cast<int>(a.gpu_expert_intermediate_tiling),
+                                        a.prefix_slots})
                 {
                     if(value<0)throw std::invalid_argument("Ngram common activation geometry must be nonnegative");
                     append(out,static_cast<std::uint32_t>(value));
@@ -571,7 +573,7 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     kvStart > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
                     assignedKVHeads > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
                     throw std::invalid_argument("Ngram wire head coordinate exceeds native range");
-                int common[11];
+                int common[12];
                 for(int &field:common)
                 {
                     const auto value=in.read<std::uint32_t>();
@@ -638,6 +640,7 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     .batch_size = fields[1],
                     .resident_graph_rows = fields[0],
                     .context_tokens = fields[2],
+                    .prefix_slots = common[11],
                     .local_d_ff = common[0],
                     .local_n_heads = common[1],
                     .local_n_kv_heads = common[2],

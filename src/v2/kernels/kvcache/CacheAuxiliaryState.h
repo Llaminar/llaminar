@@ -36,6 +36,26 @@ struct CacheAuxiliaryResetRange
 {
     int firstLayer, layerCount, firstSequence, sequenceCount;
 };
+/**
+ * @brief Whole copies of one sequence that a model keeps beside its live state, in the memory of the same participant.
+ * @details For state that can be continued only where a prompt ended. A copy never leaves the participant and moves live rows only. The
+ * caller decides which conversation a slot holds and publishes the frontier of the cache itself.
+ */
+class ICacheSequenceSlots
+{
+public:
+    virtual ~ICacheSequenceSlots() = default;
+    /** @return Number of slots, positive. */
+    virtual int count() const noexcept = 0;
+    /** @return Bytes that a copy of @p tokens tokens moves. */
+    virtual std::size_t liveBytes(int tokens) const = 0;
+    /** @brief Copy the live state of @p tokens tokens into @p slot, behind earlier work of @p exactStream. */
+    virtual void save(int slot, int tokens, void *exactStream) = 0;
+    /** @brief Replace the live state by the copy in @p slot, which was saved with @p tokens tokens. */
+    virtual void restore(int slot, int tokens, void *exactStream) = 0;
+    /** @return Room for the logits behind the last saved token. */
+    virtual CacheAuxiliaryMemory terminalLogits(int slot) const = 0;
+};
 /** @brief Model extension owned by one canonical cache and sealed before capture. */
 class ICacheAuxiliaryState
 {
@@ -44,6 +64,8 @@ public:
     virtual ~ICacheAuxiliaryState() = default;
     /** @brief Exact canonical cache that owns this extension's frontiers. */
     virtual const IKVCache &cache() const noexcept = 0;
+    /** @return The whole-sequence copies of this model, or nullptr when it keeps none. */
+    virtual ICacheSequenceSlots *sequenceSlots() noexcept { return nullptr; }
     /** @brief Initialize admitted state once and publish exact producer ordering before capture. */
     virtual void initialize(void *exactStream) = 0;
     /** @brief Join setup/reset/import publications on an exact future execution stream. */

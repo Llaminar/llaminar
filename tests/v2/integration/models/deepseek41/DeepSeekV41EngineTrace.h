@@ -98,6 +98,28 @@ struct DeviceGraphOrchestratorModelStateTestAccess
         if (auto *const rank = dynamic_cast<RankOrchestrator *>(&inference)) return dynamic_cast<DeviceGraphOrchestrator &>(*rank->deviceRunner(0));
         return dynamic_cast<DeviceGraphOrchestrator &>(inference);
     }
+    static const DeepSeekV41Config &model(IOrchestrationRunner &runner) { return *of(runner).graph_builder_->config().deepseek_v41; }
+    /**
+     * @return The current row of logits as the sampler finds it: the columns of every card in turn. Waits for the cards.
+     * @details The host copy of several cards is made behind a forward only. A prompt that is saved as a whole runs none, and no host copy of it exists.
+     */
+    static std::vector<float> cardLogits(IOrchestrationRunner &runner, int vocab)
+    {
+        std::vector<float> row;
+        auto *const rank = dynamic_cast<RankOrchestrator *>(&OrchestrationRunnerResolvedAdmissionTestAccess::inference(runner));
+        for (int card = 0; row.size() < static_cast<std::size_t>(vocab); ++card)
+        {
+            auto &o = rank ? dynamic_cast<DeviceGraphOrchestrator &>(*rank->deviceRunner(card)) : of(runner);
+            auto &tensor = o.activeMainLogitsAreColumnParallel() ? *o.state_.logits_local : *o.state_.logits;
+            const auto columns = tensor.shape().back(), at = row.size();
+            if (at + columns > static_cast<std::size_t>(vocab)) throw std::runtime_error("the cards hold more columns than the vocabulary");
+            row.resize(at + columns);
+            check(cudaSetDevice(o.state_.device_id.cuda_ordinal()));
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(row.data() + at, tensor.gpu_data_ptr(), columns * 4, cudaMemcpyDeviceToHost));
+        }
+        return row;
+    }
     static DeepSeekV41RequestState take(IOrchestrationRunner &runner, int frontier)
     {
         auto &o = of(runner);

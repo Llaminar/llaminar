@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash: two megakernels per layer
 
 Design for GGUF architecture `deepseek41`, target `2xCUDA + 2xCPU`. ROCm is out of scope for now, but shared
-contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model, with `--no-prefix-cache`. One card may leave routed experts to the CPUs of its own and of other ranks. Two cards of one rank compute the dense layers together and share the experts that they hold, also with CPUs beside them. The complete model runs with 2 cards and 2 CPUs, agrees with the oracle and writes sensible text. No prefix archive exists yet.**
+contracts stay backend neutral. **Status: one CPU participant runs one request through the production graph, shown with a tiny model and with the first 10 layers of the real weights. One CUDA card runs both, prefill and decode, with two grids per layer, and is open to users when it holds the whole model. One card may leave routed experts to the CPUs of its own and of other ranks. Two cards of one rank compute the dense layers together and share the experts that they hold, also with CPUs beside them. The complete model runs with 2 cards and 2 CPUs, agrees with the oracle and writes sensible text. Conversations continue from saved states on the cards.**
 
 Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`. Test model:
 `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `Q8_0`. Oracle: `python/reference/deepseek41.py`.
@@ -174,9 +174,7 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
 
 - Each chunk carries two device-owned extents, one for layers 0-19 and one that shrinks per layer behind 20.
   Grids are sized to the live extent; an empty suffix launches no compute grid.
-- Raw rings of layers 21-39 are valid only at the end of the prompt. A prefix entry may be *resumed* only at a
-  frontier that archived its rings. Resuming elsewhere replays a tail, which itself needs the rings of layers 0-19
-  there. The archive must store this explicitly and refuse otherwise.
+- Raw rings of layers 21-39 are valid only at the end of the prompt. A prefix may be *resumed* only where its rings were saved, see "Prefix cache".
 - All-position logits (KLD panel) disable it: every layer computes every row. They exist only for a prompt of one chunk (512 tokens by
   default); a longer prompt is refused, because the logits of earlier chunks are not kept. The panel then does not cover the shipped
   path, so a separate terminal-row comparison is a mandatory gate.
@@ -239,6 +237,25 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
   not told. When the output limit cuts a second call, `finish_reason` is `tool_calls`.
 - Not implemented: images, `task` tokens, a thinking budget. `stop` and a `response_format` other than text are refused with HTTP 400.
 
+## Prefix cache
+
+**A prompt that continues a saved one gives the logits of the same prompt read from the start, byte for byte.**
+
+- **A slot is one whole copy of the state behind a prompt:** the live rows of both pools (890 B per token), the 40 rings (2.6 MiB), the open compressor
+  groups, the last tokens for the n-grams, and one row of logits. It lies in the arena of every participant that computes dense layers
+  (`DSV41_PREFIX_SLOTS`), so the plan prices it. Copies run on the card, on the stream of the request, and move live rows only.
+- **The place is the end of a prompt, never the end of an answer.** Decode computes BF16 dense rows with other instructions than prefill, so the state behind an
+  answer is not the one that a full read gives. The next round reads the answer again, as prompt. A single new row runs as a prompt chunk, too.
+- **A slot serves the prompts that begin with all of its tokens.** They are compared one by one; there is no hash (`PrefixSlotIndex`).
+- **Which slot is given up:** an empty one, then an earlier state of a conversation that went on, then the conversation used longest ago. The choice depends on
+  the requests only, so two cards agree without asking each other.
+- **The system message is the one place inside a prompt that is saved**, when it has at least 2,048 tokens and there are three or more slots. The server names the token that
+  ends it, `<｜User｜>`. The prompt is then read in two parts, and layers 21-39 compute up to 2,414 more rows at the border: the work of about 600 rows,
+  once per system message. One slot keeps it, and only another system message takes its place.
+- Options: `--prefix-cache-slots` (default 5) and `--no-prefix-cache`. The storage tiers of the other models are refused: they find a prompt by its blocks and
+  pass every entry through the host, and here no block can be resumed.
+- Limits: the slots end with the process, and a format without tools drops old reasoning, which changes the last token of the saved prompt.
+
 ## Reuse
 
 | Shared as is | New |
@@ -258,7 +275,7 @@ Each step ends with its own proof; later steps do not start on a red one.
 3. CPU graph on a layer slice, then the CPU expert tier. This is the second oracle for CUDA.
 4. CUDA tiles for the V4.1 geometry in `kernels/cuda/deepseek41/`, replayed one by one against the CPU primitives.
 5. Decode and prefill grids (four kinds + post) with the bounded suffix: done for one card.
-6. Experts on CPUs beside one card, two cards, and mixed `2xCUDA + 2xCPU`: done. Then prefix archive.
+6. Experts on CPUs beside one card, two cards, and mixed `2xCUDA + 2xCPU`, and the prefix cache on the cards: done.
 7. Verification on the full model: KLD panel, terminal-row comparison, grid census (exactly 40 pre + 40 post per
    forward on each card), reset replay, zero spills, then Release timing against a measured roofline.
 

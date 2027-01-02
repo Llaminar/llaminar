@@ -293,7 +293,7 @@ TEST(GPUCacheSourceVectorPlanner, AdmissionWireCarriesOwnerGraphObjects)
     const auto& received=restored.front().input.graphObjects();
     // The previous schema (v20) had no owner sizes and is rejected, not reinterpreted.
     auto previous=serializeImmutableRowTableAdmissionRequests(std::array{*request});
-    ASSERT_EQ(previous[4],22u);previous[4]=20;
+    ASSERT_EQ(previous[4],23u);previous[4]=20;
     EXPECT_THROW((void)ImmutableRowTableAdmissionWireReplayAccess::parse(
         previous,0,&profile,cfg.native_ordering_events,request->retained_host_services),std::invalid_argument);
     EXPECT_EQ(received.bytes({0,local}),5003u);

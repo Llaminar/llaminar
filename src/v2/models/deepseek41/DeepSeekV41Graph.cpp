@@ -93,6 +93,12 @@ std::optional<DeepSeekV41DenseShare> DeepSeekV41Graph::denseShare() const
     return deepSeekV41DenseShare(DeepSeekV41MemoryGeometry::fromConfig(*c.deepseek_v41), c.tp_config->forRank(c.tp_device_idx), c.tp_config->worldSize());
 }
 
+int DeepSeekV41Graph::prefixSlots() const
+{
+    const auto &prefix = core_.config().prefix_cache;
+    return prefix.enabled ? prefix.slots.value_or(0) : 0;
+}
+
 std::unique_ptr<DeepSeekV41GridStage> DeepSeekV41Graph::gridStage(DeviceId device, DeepSeekV41GridStage::Operation operation) const
 {
     const auto &c = core_.config();
@@ -115,7 +121,7 @@ GraphResolverConfig DeepSeekV41Graph::getResolverConfig(int seq_len) const
     auto resolver = core_.getResolverConfig(seq_len);
     moe_.applyMoEResolverConfig(resolver, seq_len);
     applyDeepSeekV41BufferGeometry(resolver, DeepSeekV41MemoryGeometry::fromConfig(*core_.config().deepseek_v41),
-                                   std::max(resolver.seq_len, core_.config().max_activation_rows), core_.config().max_seq_len, arenaProgram(), denseShare());
+                                   std::max(resolver.seq_len, core_.config().max_activation_rows), core_.config().max_seq_len, prefixSlots(), arenaProgram(), denseShare());
     if (arenaProgram() == DeepSeekV41ArenaProgram::GPUGrids)
     {
         // Only the card writes and reads these roots, so they have no host copy, and each is claimed from the admitted arena. The token map is uploaded.
@@ -601,8 +607,15 @@ void DeepSeekV41Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publ
              {BufferId::DSV41_RING, layout.ringBankWords()}, {BufferId::DSV41_KV_POOL, layout.kvPoolBankWords()},
              {BufferId::DSV41_INDEX_POOL, layout.indexPoolBankWords()}, {BufferId::DSV41_CARRY_KV, layout.carryBankElements()},
              {BufferId::DSV41_CARRY_SCORE, layout.carryBankElements()},
-             {BufferId::DSV41_TOKEN_HISTORY, static_cast<std::size_t>(c.deepseek_v41->engram.maximumOrder) - 1}})
+             {BufferId::DSV41_TOKEN_HISTORY, layout.tokenHistoryWords()}})
         banks.push_back({dynamic_cast<TensorBase *>(core_.arena()->getTensor(id)), id, words * 4});
+    std::optional<DeepSeekV41AuxiliaryState::Slots> slots;
+    if (prefixSlots() > 0)
+    {
+        slots.emplace(layout, prefixSlots());
+        banks.push_back({dynamic_cast<TensorBase *>(core_.arena()->getTensor(BufferId::DSV41_PREFIX_SLOTS)), BufferId::DSV41_PREFIX_SLOTS,
+                         static_cast<std::size_t>(prefixSlots()) * DeepSeekV41PrefixSlotLayout(layout).words * 4});
+    }
     if (c.default_device.is_gpu())
     {
         const auto map = core_.arena()->getSharedTensor(BufferId::DSV41_TOKEN_MAP);
@@ -620,6 +633,6 @@ void DeepSeekV41Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publ
             TransferEngine::publishDeviceWrite(words.get(), c.default_device, publicationStream);
         }
     }
-    cache.attachAuxiliaryState(std::make_unique<DeepSeekV41AuxiliaryState>(cache, c.default_device, std::move(banks)), publicationStream);
+    cache.attachAuxiliaryState(std::make_unique<DeepSeekV41AuxiliaryState>(cache, c.default_device, std::move(banks), std::move(slots)), publicationStream);
 }
 } // namespace llaminar2

@@ -494,6 +494,7 @@ The prefix-cache flags size the pool:
 | `--prefix-cache-disk-budget-mb`, `--prefix-cache-disk-dir` | Upper limit and directory of the disk tier (default 32768). Each model, codec and page geometry gets its own subdirectory. |
 | `--prefix-cache-storage` | Which tiers keep cached prefixes (table below) |
 | `--prefix-cache-terminal-state on\|off` | On (default) retains one unsampled FP32 vocabulary row per pooled prefix record, and with MTP the hidden state of the last token. An exact hit samples with the new request’s settings without running prefill. Off leaves the final prompt token to compute. |
+| `--prefix-cache-slots` | DeepSeek-V4.1 only: conversations kept on the cards (default 5). From 3 on, one of them may hold a system prompt that several conversations share. `0` turns prefix reuse off. |
 | `--no-prefix-cache` | Turns prefix reuse off; every request starts fresh |
 
 | `--prefix-cache-storage` | Discrete GPU | Unified memory | CPU |
@@ -509,6 +510,15 @@ the cache off, and `disk` is refused. To disable prefix caching, use
 `--no-prefix-cache`; `disabled` is not a storage mode. The shared CPU pool keeps
 the encoding of `--kv-cache-precision` in RAM and on disk; nothing is converted
 when a prefix moves. Choose `ram` to keep all retained prefixes in memory.
+
+DeepSeek-V4.1 keeps whole conversations on its cards instead, each in a slot, and
+its only storage is `device`, which is also its default. A prompt continues a slot
+when it begins with every token of the prompt saved there; the answer behind that
+prompt is read again. Of two conversations with the same beginning, only a shared system
+prompt with its tools is reused, in `serve` and from 2,048 tokens on: the first
+conversation saves it, and one slot keeps it until another system prompt comes.
+A slot takes 890 bytes per token of the context and 3 MiB on every card, so five
+slots cost 154 MiB at 32,704 tokens.
 
 A page covers `--prefix-cache-block-size` tokens. DeepSeek-V4 stores one row for up
 to 128 tokens, so its pages cover the next multiple of 128. DeepSeek-V4 and

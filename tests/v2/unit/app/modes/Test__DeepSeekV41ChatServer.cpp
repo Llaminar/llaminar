@@ -80,6 +80,7 @@ protected:
         });
         ON_CALL(tokenizer_, encode("</think>", false, false)).WillByDefault(Return(std::vector<int>{kThinkEnd}));
         ON_CALL(tokenizer_, encode("｜DSML｜", false, false)).WillByDefault(Return(std::vector<int>{kDsml}));
+        ON_CALL(tokenizer_, encode("<｜User｜>", false, false)).WillByDefault(Return(std::vector<int>{kUser}));
         std::string error;
         ASSERT_TRUE(driver_.start(error)) << error;
         attach();
@@ -191,6 +192,7 @@ protected:
         return answer;
     }
 
+    static constexpr int kUser = 900002;
     static constexpr int kThinkEnd = 900000;          ///< Token of the vocabulary; its spelling in other pieces is text.
     static constexpr int kDsml = 900001;
     static constexpr const char *kClose = "\x01close", *kTag = "\x02"; ///< Stand for these tokens in pieces_.
@@ -624,6 +626,13 @@ TEST_F(DeepSeekV41ChatServer, EffortAndRefusals)
     answer = ask(body, false);
     EXPECT_EQ(answer.status, 400);
     EXPECT_NE(answer.error.find("unknown role 'critic'"), std::string::npos) << answer.error;
+}
+
+/** @test The runner learns which token ends the system message, before the first request. */
+TEST_F(DeepSeekV41ChatServer, NamesTheEndOfTheSharedBeginning)
+{
+    EXPECT_CALL(runner_, saveSharedBeginningBefore(kUser, 2048));
+    attach();
 }
 
 /** @test A model without a tool format answers in text on both paths, also when it writes the token of a tag. */

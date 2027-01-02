@@ -613,6 +613,7 @@ namespace llaminar2
                     {"min_depth", runtime.mtp.depth_policy.min_depth},
                     {"max_depth", resolveMTPMaximumExecutionDraftDepth(runtime.mtp)}}},
                 {"prefix_cache", {{"enabled", runtime.prefix_cache.enabled},
+                    {"slots", runtime.prefix_cache.enabled && runtime.prefix_cache.slots ? nlohmann::json(*runtime.prefix_cache.slots) : nlohmann::json(nullptr)},
                     {"ram_budget_bytes_per_participant", runtime.prefix_cache.ram_budget_bytes},
                     {"disk_budget_bytes", runtime.prefix_cache.disk_budget_bytes}}}}}};
     }

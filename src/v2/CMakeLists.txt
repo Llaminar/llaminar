@@ -2071,6 +2071,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/PrefixStateCache.cpp
     execution/prefix_cache/PrefixCacheShutdown.cpp
     execution/prefix_cache/PrefixStorageBackend.cpp
+    execution/prefix_cache/PrefixSlotIndex.cpp
     execution/prefix_cache/PrefixHostArena.cpp
     execution/prefix_cache/RamPrefixStorageBackend.cpp
     execution/mtp/MTPDecodeCatchup.cpp
@@ -2133,6 +2134,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorLiveState.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixRestore.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixSlots.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorOverlay.cpp

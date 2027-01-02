@@ -105,4 +105,20 @@ std::size_t DeepSeekV41StateLayout::carryOffset(std::size_t source) const
 }
 
 std::size_t DeepSeekV41StateLayout::carryBankElements() const { return std::max<std::size_t>(1, carryOffset(sources())); }
+
+DeepSeekV41PrefixSlotLayout::DeepSeekV41PrefixSlotLayout(const DeepSeekV41StateLayout &state)
+{
+    constexpr std::size_t kLine = 16;
+    const auto place = [&](std::size_t &offset, std::size_t extent) {
+        offset = words;
+        words = sum(words, product((extent + kLine - 1) / kLine, kLine));
+    };
+    place(ring, state.ringBankWords());
+    place(kvPool, state.kvPoolBankWords());
+    place(indexPool, state.indexPoolBankWords());
+    place(carryKV, state.carryBankElements());
+    place(carryScore, state.carryBankElements());
+    place(tokenHistory, state.tokenHistoryWords());
+    place(logits, state.geometry().vocab);
+}
 } // namespace llaminar2

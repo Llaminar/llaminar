@@ -9,6 +9,7 @@
  *   rows/<case>.f32  logits of the last prompt row and of the decoded rows, in the form that scripts/deepseek41/frozen_history_panel.py scores,
  *   <case>.trace     every stage value of the last prompt chunk (side 0) and of every decoded row (sides 1, 2, ...).
  */
+#include "DeepSeekV41Conversations.h"
 #include "DeepSeekV41EngineTrace.h"
 
 #include "backends/BackendManager.h"
@@ -53,6 +54,7 @@ struct Case
     int decoded = 0;
 };
 
+/** @brief The runner of the placement, without a prefix cache unless the placement names --prefix-cache. */
 std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, int context, std::vector<int> buckets)
 {
     const auto numa = NUMATopology::detectLocalNUMANode();
@@ -262,6 +264,28 @@ TEST(CUDADeepSeekV41Slice, EveryWayToARowGivesItsBytes)
         same(logitsOf(*runner, work.vocab).data(), kRows - 1, "a prompt behind " + std::to_string(first) + " rows");
     }
     std::cout << compared << " rows compared" << std::endl;
+}
+
+/**
+ * @brief A prompt that continues a saved conversation has the bytes of the same prompt read from the start, as have the rows decoded behind it.
+ * @details The numbers of new rows lie around the window of 128 rows and around the 2,414 rows that layer 21 of the complete model reads.
+ */
+TEST(CUDADeepSeekV41Slice, SavedConversationsGiveTheBytesOfAFullRead)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    const char *const placement = std::getenv("DEEPSEEK41_PLACEMENT");
+    if (!placement || std::string_view(placement).find("--prefix-cache ") == std::string_view::npos) GTEST_SKIP() << "the placement has no --prefix-cache";
+    const auto runner = makeRunner(work.model, 8704, prefillGraphBucketSizes(work.chunk));
+    if (servedOtherRank(*runner)) return;
+    DeepSeekV41Conversations conversations(*runner, [&] { return DeviceGraphOrchestratorModelStateTestAccess::cardLogits(*runner, work.vocab); }, work.longPrompt(5600), work.vocab);
+    conversations.continueEvery({1, 100, 127, 128, 2047, 2048, 2049, 3001}, {1, 127, 128, 129, 2413, 2414}, 5);
+    conversations.expectOnlyWholePrompts(301, 130);
+    conversations.expectConversationsToShare(runner->executionPlan().runtime.prefix_cache.slots.value(), 500, 129);
+    conversations.expectAnyOrderToGiveTheSameBytes({64, 127, 301, 700, 2048, 2600}, 4, 80, 1);
+    for (const int shared : {127, 2049, 2501}) conversations.expectConversationsToShareTheirBeginning(shared, 130);
+    std::cout << conversations.compared << " requests compared" << std::endl;
+    runner->shutdownMPIWorkers();
 }
 
 /**
@@ -680,6 +704,7 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
         std::vector<double> times;
         for (int repeat = 0; repeat < repeats; ++repeat)
         {
+            if (!runner->purgePrefixCache()) throw std::runtime_error(runner->lastError());
             runner->clearCache();
             const auto start = now();
             if (!runner->prefill(tokens)) throw std::runtime_error(runner->lastError());
@@ -704,8 +729,37 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
                   << static_cast<double>(tokens.size()) / times[times.size() / 2] * 1000 << " tokens/s; decode behind it: median " << steps[steps.size() / 2] << " ms, 10% " << steps[steps.size() / 10]
                   << ", 90% " << steps[steps.size() * 9 / 10] << std::endl;
     };
+    // With a prefix cache: the next round of a conversation, which reads the answer and 300 more tokens, and a prompt that is saved as a whole.
+    const auto measureRounds = [&](std::size_t rows) {
+        const auto tokens = work.longPrompt(rows), longer = work.longPrompt(rows + 300);
+        const auto ask = [&](const std::vector<std::int32_t> &prompt) {
+            runner->clearCache();
+            const auto start = now();
+            if (!runner->prefill(prompt)) throw std::runtime_error(runner->lastError());
+            (void)logitsOf(*runner, work.vocab);
+            return milliseconds(start, now());
+        };
+        std::vector<double> whole, round, full;
+        for (int repeat = 0; repeat < 5; ++repeat)
+        {
+            (void)runner->purgePrefixCache();
+            full.push_back(ask(longer));
+            (void)runner->purgePrefixCache();
+            (void)ask(tokens);
+            whole.push_back(ask(tokens));
+            round.push_back(ask(longer));
+            if (runner->requestRuntimeSummary().prefix_request.matched_tokens != static_cast<int>(rows)) return;
+        }
+        for (auto *const times : {&whole, &round, &full}) std::ranges::sort(*times);
+        std::cout << "chunk " << work.chunk << ", conversation of " << rows << " saved tokens: median " << whole[2] << " ms for the same prompt again, " << round[2] << " ms with 300 more tokens, " << full[2]
+                  << " ms for that prompt from the start" << std::endl;
+    };
     for (const std::size_t rows : {16u, 300u, 1399u, 1600u, 8000u, 32000u})
-        if (rows <= limit) measure(std::to_string(rows), work.longPrompt(rows), rows > 8000 ? 3 : 7);
+    {
+        if (rows > limit) continue;
+        measure(std::to_string(rows), work.longPrompt(rows), rows > 8000 ? 3 : 7);
+        measureRounds(rows);
+    }
     // Other texts: one prompt that mixes them, and under `--moe-residency-maintenance observe` the routes of each.
     nlohmann::json routing;
     for (const auto &[name, tokens] : namedTexts())

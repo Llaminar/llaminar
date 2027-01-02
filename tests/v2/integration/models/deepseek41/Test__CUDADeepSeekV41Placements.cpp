@@ -5,6 +5,7 @@
  * Every placement runs in a process (or a set of MPI ranks) of its own, because a process owns a card once. It writes its logits to a file;
  * CTest runs the placement with every expert on the cards first, and the others compare with its file.
  */
+#include "DeepSeekV41Conversations.h"
 #include "DeepSeekV41EngineTrace.h"
 
 #include "backends/BackendManager.h"
@@ -111,7 +112,8 @@ const char *modelFile(const std::string &encoding)
 OrchestrationConfig configOf(const Placement &p, const std::string &encoding, const std::vector<std::string> &more = {"--moe-residency-maintenance", "off"})
 {
     std::vector<std::string> arguments{"llaminar2", "-m", modelFile(encoding),
-                                       "-c", std::to_string(kContext), "--no-prefix-cache"};
+                                       "-c", std::to_string(kContext)};
+    if (std::ranges::find(more, "--prefix-cache-slots") == more.end()) arguments.push_back("--no-prefix-cache");
     arguments.insert(arguments.end(), more.begin(), more.end());
     if (p.cards == 1 && !*p.cpus) arguments.insert(arguments.end(), {"--device", "cuda:0"});
     else
@@ -161,7 +163,7 @@ void expectTheLogitsOfTheCards(const std::vector<float> &values, const std::stri
 }
 
 /** @brief Logits behind every prompt and every forced token: prompts of one and of several chunks, a short one behind a long one, and a repeat. */
-std::vector<float> logits(IOrchestrationRunner &runner, const std::function<void(const float *)> &onRow = {})
+std::vector<float> logits(IOrchestrationRunner &runner, const std::function<void(const float *)> &onRow = {}, const std::function<void()> &beforeRequest = {})
 {
     std::vector<float> all;
     runner.setSkipLogitsGatherDecode(false);
@@ -174,6 +176,7 @@ std::vector<float> logits(IOrchestrationRunner &runner, const std::function<void
     };
     for (const int length : {21, 8, 45, 1, 21})
     {
+        if (beforeRequest) beforeRequest();
         runner.clearCache();
         EXPECT_TRUE(runner.prefill({kTokens, kTokens + length})) << runner.lastError();
         keep();
@@ -260,6 +263,53 @@ TEST_P(CUDADeepSeekV41Placement, KeepsEveryByte)
         return;
     }
     expectTheLogitsOfTheCards(values, encoding, placement.cards);
+}
+
+/**
+ * @brief Conversations continue from the slots of every card with the bytes of a full read, also while CPUs of two ranks hold experts.
+ * @details With a prefix cache and without reuse the requests give the logits of the placement tests, which run without one.
+ */
+class CUDADeepSeekV41SavedConversations : public ::testing::TestWithParam<Placement>
+{
+};
+TEST_P(CUDADeepSeekV41SavedConversations, GiveTheBytesOfAFullRead)
+{
+    const auto &placement = GetParam();
+    ASSERT_EQ(world(MPI_Comm_size), placement.ranks);
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {8};
+    const auto numa = NUMATopology::detectLocalNUMANode();
+    if (!hasCPUBackend()) initCPUBackend(numa.detection_succeeded ? numa.local_numa_node : 0);
+    auto runner = TestOrchestrationHelper::create(configOf(placement, "BF16", {"--moe-residency-maintenance", *placement.cpus ? "observe" : "off", "--prefix-cache-slots", "4"}));
+    ASSERT_TRUE(runner && runner->initialize()) << (runner ? runner->lastError() : "");
+    if (placement.ranks > 1) runner->setMPICoordinatedMode(true);
+    if (world(MPI_Comm_rank) != runner->coordinatedRootRank()) return runner->runMPIWorkerLoop();
+    runner->setSkipLogitsGatherDecode(false);
+    runner->setSkipLogitsGatherPrefill(false);
+    const auto row = [&] { return DeviceGraphOrchestratorModelStateTestAccess::cardLogits(*runner, kVocab); };
+    const auto values = logits(*runner, [&](const float *host) { EXPECT_EQ(std::memcmp(row().data(), host, kVocab * sizeof(float)), 0) << "the cards hold another row than the host"; }, [&] { ASSERT_TRUE(runner->purgePrefixCache()); });
+    expectTheLogitsOfTheCards(values, "BF16", placement.cards);
+
+    DeepSeekV41Conversations conversations(*runner, row, {std::begin(kTokens), std::end(kTokens)}, kVocab);
+    conversations.continueEvery({1, 2, 4, 7, 8, 9, 16, 21}, {1, 2, 3, 4, 7, 8, 9, 10, 11, 17, 30}, 3);
+    conversations.expectOnlyWholePrompts(13, 6);
+    conversations.expectConversationsToShare(4, 9, 6);
+    conversations.expectAnyOrderToGiveTheSameBytes({1, 5, 8, 9, 14, 22, 31, 44}, 4, 120, 1);
+    for (const int shared : {7, 8, 13}) conversations.expectConversationsToShareTheirBeginning(shared, 11);
+    std::cout << conversations.compared << " requests compared" << std::endl;
+
+    // Only computed rows are routes.
+    using Access = OrchestrationRunnerResolvedAdmissionTestAccess;
+    conversations.forget();
+    (void)conversations.ask({kTokens, kTokens + 20}, 0);
+    (void)Access::takeRoutes(*runner);
+    (void)conversations.ask({kTokens, kTokens + 31}, 0);
+    EXPECT_EQ(conversations.reused(), 20);
+    if (const auto routes = Access::takeRoutes(*runner); *placement.cpus)
+    {
+        ASSERT_FALSE(routes[1].empty());
+        EXPECT_EQ(std::accumulate(routes[1][0].begin(), routes[1][0].end(), std::uint64_t{0}), 2u * 11u) << "two routes for each of 11 new rows";
+    }
+    if (placement.ranks > 1) runner->shutdownMPIWorkers();
 }
 
 /**
@@ -576,6 +626,10 @@ TEST_P(CUDADeepSeekV41RouteObservation, ItsPriorPlacesTheMostUsedExperts)
 }
 INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41RouteObservation,
                          ::testing::Values(placementOf("OneCardHalfOnCPU0"), placementOf("OneCardHalfOnCPU1"), placementOf("TwoCards"), placementOf("TwoCardsHalfOnTwoCPUs")),
+                         [](const auto &info) { return std::string(info.param.name); });
+
+INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41SavedConversations,
+                         ::testing::Values(placementOf("OneCardHalfOnCPU0"), placementOf("OneCardHalfOnTwoCPUs"), placementOf("TwoCards"), placementOf("TwoCardsUnevenTwoCPUs")),
                          [](const auto &info) { return std::string(info.param.name); });
 
 INSTANTIATE_TEST_SUITE_P(Tiny, CUDADeepSeekV41Placement, ::testing::Combine(::testing::ValuesIn(kPlacements), ::testing::Values("BF16", "Q8_0", "Clamped")),

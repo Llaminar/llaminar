@@ -73,6 +73,8 @@ namespace llaminar2::deepseek41
      */
     RenderedPrompt encodeChatMessages(const nlohmann::ordered_json &messages, ChatPromptPolicy policy, bool add_generation_prompt = true);
 
+    /// Opens the first message of a user. What stands before it, the system message with its tools, is often the same in many conversations.
+    inline constexpr const char *kUserToken = "<｜User｜>";
     inline constexpr const char *kThinkStart = "<think>";
     inline constexpr const char *kThinkEnd = "</think>";
     inline constexpr const char *kDsmlToken = "｜DSML｜";

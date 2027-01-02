@@ -888,6 +888,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .batch_size = cfg.batch_size,
             .resident_graph_rows = ngramActivationRows(profile, cfg),
             .context_tokens = cfg.max_seq_len > 0 ? cfg.max_seq_len : profile.max_seq_len,
+            .prefix_slots = cfg.prefix_cache.enabled ? cfg.prefix_cache.slots.value_or(0) : 0,
             .paged_serving_state = cfg.packed_cpu_serving_request.has_value() || (cfg.gpu_serving_request && (profile.deepseek_v4 || profile.flash_next)),
             .local_d_ff = dff,
             .local_n_heads = heads,
@@ -2700,6 +2701,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
             else if (
                 cfg.device.is_cpu() && cfg.prefix_cache.enabled &&
+                !cfg.prefix_cache.slots && // Slots are a root of the arena.
                 has_prefix_main_state)
             {
                 /*

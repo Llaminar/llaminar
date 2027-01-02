@@ -6,6 +6,7 @@
 
 #include "kernels/deepseek41/DeepSeekV41KVFormat.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -77,10 +78,24 @@ public:
     std::size_t kvPoolBankWords() const { return kvPoolOffset(sources()); }
     std::size_t indexPoolBankWords() const { return indexPoolOffset(sources()); }
     std::size_t carryBankElements() const;
+    /** @return Compressed ids of earlier tokens that the n-grams of the next token need. */
+    std::size_t tokenHistoryWords() const noexcept { return std::max<std::size_t>(1, geometry_.engram_order - 1u); }
 
 private:
     DeepSeekV41MemoryGeometry geometry_;
     int context_ = 0;
     std::size_t ring_words_ = 0;
+};
+
+/**
+ * @brief One saved copy of the state of a request, in INT32 words: every bank at its full extent, then the logits of the last prompt row.
+ * @details The pools only fill up to the saved length, so a copy moves their live rows and the fixed banks. Rings and open groups are valid at
+ * the saved length only, therefore a slot is continued at its end or not at all.
+ */
+struct DeepSeekV41PrefixSlotLayout
+{
+    explicit DeepSeekV41PrefixSlotLayout(const DeepSeekV41StateLayout &state);
+    std::size_t ring = 0, kvPool = 0, indexPool = 0, carryKV = 0, carryScore = 0, tokenHistory = 0, logits = 0;
+    std::size_t words = 0; ///< Extent of one slot.
 };
 } // namespace llaminar2

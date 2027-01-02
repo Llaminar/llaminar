@@ -443,6 +443,14 @@ namespace llaminar2
         return true;
     }
 
+    int OrchestrationRunner::sharedBeginningToSave(const std::vector<int32_t> &prompt_tokens, int restored) const
+    {
+        if (!shared_beginning_.end_token || plan_.runtime.prefix_cache.slots.value_or(0) < kPrefixCacheSlotsWithSharedBeginning) return 0;
+        const auto end = std::ranges::find(prompt_tokens, *shared_beginning_.end_token);
+        const auto tokens = static_cast<int>(end - prompt_tokens.begin());
+        return end != prompt_tokens.end() && tokens >= shared_beginning_.minimum_tokens && tokens > restored ? tokens : 0;
+    }
+
     bool OrchestrationRunner::prefill(const std::vector<int32_t> &prompt_tokens)
     {
         request_state_clean_ = false;
@@ -1159,7 +1167,8 @@ namespace llaminar2
 
                 const auto harvest_schedule = PrefixHarvestSchedule::forPrefill(
                     coordinated_hit, static_cast<int>(prompt_tokens.size()),
-                    matched_tokens, stable_prefix_prefill_segment_tokens);
+                    matched_tokens, stable_prefix_prefill_segment_tokens,
+                    sharedBeginningToSave(prefix_key_tokens, matched_tokens));
                 // Preserve only diagnostic values from the consumed restore
                 // chain. The later harvest witness deliberately owns fewer
                 // blocks and must not redefine what this request restored.
@@ -1199,7 +1208,8 @@ namespace llaminar2
                     // Paired CPU prefill owns the HC capture and committed
                     // draft append even for one exact row; ordinary decode
                     // would advance only the restored target's banks.
-                    if (suffix_start > 0 && suffix_len == 1 && !plan_.speculation)
+                    if (suffix_start > 0 && suffix_len == 1 && !plan_.speculation &&
+                        !(model_ctx_ && modelCapabilitiesOf(model_ctx_->architecture()).single_suffix_row_is_prompt))
                     {
                         /*
                          * A one-row suffix after a restored prefix is a serial

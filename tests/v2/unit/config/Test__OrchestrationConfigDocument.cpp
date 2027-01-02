@@ -334,9 +334,9 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
 {
     const Json document = Json::parse(serializeOrchestrationConfig(example(DeviceType::CUDA)));
     // Sweep the entire nested document, including every field in MTP, prefix,
-    // domains and movement. Only the explicitly additive local-cache and
-    // pipeline-width hints may be absent and normalize to null; all other
-    // fields retain their strict required-field contract.
+    // domains and movement. Only the explicitly additive local-cache,
+    // pipeline-width and prefix-slot hints may be absent and normalize to
+    // their default; all other fields retain their strict required-field contract.
     const auto visit = [&](const auto &self, const Json &node, const Json::json_pointer &path) -> void
     {
         if (node.is_object())
@@ -352,14 +352,18 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
                 if (field == "/configuration/ngram_table_policy/gpu_adaptive/local_hot_cache" ||
                     field == "/configuration/automatic_planning/pipeline_stage_widths" ||
                     field == "/configuration/moe_startup_seeding" ||
-                    field == "/configuration/mtp_draft_diet")
+                    field == "/configuration/mtp_draft_diet" ||
+                    field == "/configuration/prefix_cache/slots" ||
+                    field == "/configuration/prefix_cache/storage_authored")
                 {
-                    ASSERT_TRUE(value.is_null());
+                    ASSERT_TRUE(value.is_null() || value == false);
                     const auto decoded = deserializeOrchestrationConfig(missing.dump());
                     EXPECT_FALSE(decoded.ngram_table_policy.gpu_adaptive.local_hot_cache);
                     EXPECT_FALSE(decoded.automatic_planning.pipeline_stage_widths);
                     EXPECT_FALSE(decoded.moe_startup_seeding);
                     EXPECT_FALSE(decoded.mtp_draft_diet);
+                    EXPECT_FALSE(decoded.prefix_cache.slots);
+                    EXPECT_FALSE(decoded.prefix_cache.storage_authored);
                     EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
                 }
                 else

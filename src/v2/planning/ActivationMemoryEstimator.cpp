@@ -387,7 +387,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
         }
         const auto program = device.is_gpu() ? DeepSeekV41ArenaProgram::GPUGrids : DeepSeekV41ArenaProgram::CPUStages;
         applyDeepSeekV41BufferLayout(schema, program);
-        applyDeepSeekV41BufferGeometry(resolver, *profile.deepseek_v41, resolver.seq_len, geometry.context_tokens, program, share);
+        applyDeepSeekV41BufferGeometry(resolver, *profile.deepseek_v41, resolver.seq_len, geometry.context_tokens, geometry.prefix_slots, program, share);
     }
     if (profile.nemochonk)
     {

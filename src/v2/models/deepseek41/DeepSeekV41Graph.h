@@ -118,6 +118,8 @@ private:
     DeepSeekV41ArenaProgram arenaProgram() const;
     /** @return The dense layers that this card computes beside others; empty for a participant that computes them alone. */
     std::optional<DeepSeekV41DenseShare> denseShare() const;
+    /** @return Conversations whose state this participant keeps beside the live one. */
+    int prefixSlots() const;
     std::unique_ptr<DeepSeekV41GridStage> gridStage(DeviceId device, DeepSeekV41GridStage::Operation operation) const;
     /** @return Whether the graph under construction only declares memory; its tickets are not bound and it never runs. */
     bool declaresWorkspaceOnly() const;

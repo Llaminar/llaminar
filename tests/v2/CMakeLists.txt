@@ -11619,6 +11619,7 @@ if(HAVE_CUDA)
             "Refusal;CUDADeepSeekV41Engine.UnsupportedParticipantsAreRefused"
             "Formats;CUDADeepSeekV41Engine.UnsupportedFilesAreRefused"
             "Census;CUDADeepSeekV41Engine.CapturedGraphsHoldTwoGridsPerLayer"
+            "ConversationsBF16;Models/CUDADeepSeekV41Conversations.*/BF16" "ConversationsQ8;Models/CUDADeepSeekV41Conversations.*/Q8_0"
             "StagesBF16C1;Models/*EveryRowMatchesTheCPUEngine/BF16_C1" "StagesBF16C8;Models/*EveryRowMatchesTheCPUEngine/BF16_C8"
             "StagesBF16C64;Models/*EveryRowMatchesTheCPUEngine/BF16_C64" "StagesQ8C1;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C1"
             "StagesQ8C8;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C8" "StagesQ8C64;Models/*EveryRowMatchesTheCPUEngine/Q8_0_C64"
@@ -11695,6 +11696,24 @@ if(HAVE_CUDA)
                 set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED "DeepSeekV41Logits${cards}BF16;DeepSeekV41Prior${name}")
             endif()
         endforeach()
+    endforeach()
+    # Conversations continue from the slots of every card.
+    foreach(case "OneCardHalfOnCPU0;1;1" "OneCardHalfOnTwoCPUs;1;2" "TwoCards;2;1" "TwoCardsUnevenTwoCPUs;2;2")
+        list(GET case 0 name)
+        list(GET case 1 cards)
+        list(GET case 2 ranks)
+        set(test V2_Integration_CUDA_DeepSeekV41SavedConversations_${name})
+        add_v2_test(${test}
+            COMMAND $<TARGET_FILE:v2_integration_cuda_deepseek41_placements> --gtest_filter=Tiny/CUDADeepSeekV41SavedConversations.*/${name}
+            LABELS "V2;Integration;CUDA;CPU;DeepSeekV41;PrefixCache;ExpertOverlay;ByteExact;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_ROCM_STARTUP=1"
+            MPI_PROCS ${ranks} NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
+        if(TEST ${test})
+            set_tests_properties(${test} PROPERTIES FIXTURES_REQUIRED DeepSeekV41Logits${cards}BF16)
+            if(cards GREATER 1)
+                set_tests_properties(${test} PROPERTIES RESOURCE_LOCK "cuda_gpu_0;cuda_gpu_1")
+            endif()
+        endif()
     endforeach()
     # The other rank fails or is killed in the middle of a request. Every rank then ends with an error, so the exit code says nothing.
     foreach(how Failed Killed)
@@ -18442,6 +18461,21 @@ foreach(participants IN ITEMS 2 4 8)
         MPI_PROCS ${participants} NO_MODELS TIMEOUT 30)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixCacheShutdownMPI_${participants})
 endforeach()
+
+# Test: conversations in the whole-sequence slots of a model
+add_executable(v2_test_prefix_slot_index unit/prefix_cache/Test__PrefixSlotIndex.cpp)
+target_link_libraries(v2_test_prefix_slot_index llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_PrefixSlotIndex
+    COMMAND $<TARGET_FILE:v2_test_prefix_slot_index>
+    LABELS "V2;Unit;PrefixCache;LRU;DeviceFree"
+    MPI_PROCS 1
+    NO_MODELS
+)
+add_v2_test(V2_Integration_PrefixSlotIndexReplay
+    COMMAND $<TARGET_FILE:v2_test_prefix_slot_index> --gtest_filter=PrefixSlotIndex.EqualRequestsLeaveEqualSlots:PrefixSlotIndex.OneOtherTokenIsAnotherConversation
+    LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;DeviceFree;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixSlotIndexReplay)
 
 # Test: Prefix state cache LRU accounting
 add_executable(v2_test_prefix_state_cache_lru unit/prefix_cache/Test__PrefixStateCacheLRU.cpp)

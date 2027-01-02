@@ -523,6 +523,19 @@ namespace llaminar2
         }
 
         /**
+         * @brief Name the token that ends what conversations share, such as a system message with its tools.
+         * @param token Its first occurrence in a prompt opens the part that belongs to one conversation.
+         * @param minimumTokens Shorter beginnings are not worth a saved state of their own.
+         * @details Only a runner that keeps whole conversations (--prefix-cache-slots) needs it: it then saves the state at that place, too. Set it
+         * before the first request.
+         */
+        virtual void saveSharedBeginningBefore(int32_t token, int minimumTokens = kMinimumSharedPromptTokens)
+        {
+            (void)token;
+            (void)minimumTokens;
+        }
+
+        /**
          * @brief Observe completion of the latest inference transaction for host timing.
          *
          * GPU implementations wait on the exact durable terminal event published

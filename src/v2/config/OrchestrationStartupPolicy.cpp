@@ -74,6 +74,14 @@ namespace llaminar2
         const auto caps = modelCapabilitiesOf(model.architecture);
         if (auto &storage = config.ngram_table_policy.storage; caps.automatic_row_table_in_ram && storage == ImmutableRowStoragePreference::Automatic)
             storage = ImmutableRowStoragePreference::RAM;
+        if (auto &prefix = config.prefix_cache; caps.prefix_slots == 0 && prefix.slots)
+            throw std::invalid_argument("--prefix-cache-slots: only DeepSeek V4.1 keeps whole conversations on its devices; the budgets --prefix-cache-*-budget-mb size the prefix cache of this model");
+        else if (caps.prefix_slots > 0 && prefix.enabled)
+        {
+            if (prefix.storage_authored && prefix.storage_mode != PrefixCacheStorageMode::Device) throw std::invalid_argument(std::string(caps.prefix_slots_message));
+            prefix.storage_mode = PrefixCacheStorageMode::Device;
+            if (!prefix.slots) prefix.slots = caps.prefix_slots;
+        }
         // Cards that compute its dense layers do so together: a copy of them on every card would leave less room for experts and save nothing.
         if (caps.participants == ModelParticipants::CardsWithCPUExperts && config.moe_routed_expert_plan &&
             config.moe_routed_expert_plan->continuation_dense_policy_intent == MoEContinuationDensePolicyIntent::Automatic)

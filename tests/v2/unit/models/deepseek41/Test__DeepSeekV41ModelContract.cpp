@@ -5,6 +5,7 @@
 #include "DeepSeekV41MetadataFixture.h"
 #include "backends/GlobalDeviceAddress.h"
 #include "config/OrchestrationConfigParser.h"
+#include "config/OrchestrationStartupPolicy.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "loaders/WeightIdentity.h"
@@ -171,6 +172,44 @@ TEST(DeepSeekV41ModelContract, EngramTableStaysInRAMUnlessAMappingIsRequested)
     EXPECT_EQ(storage({"--ngram-storage", "mmap"}), ImmutableRowStoragePreference::MemoryMapped);
 }
 
+/** @brief Conversations are kept on the devices unless another storage is asked for by name, and the option belongs to this model alone. */
+TEST(DeepSeekV41ModelContract, PrefixCacheKeepsConversationsOnTheDevices)
+{
+    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
+    ExecutionPlanBuilder builder;
+    const auto cluster = inventory(true);
+    const auto prefix = [&](std::vector<std::string> arguments) {
+        arguments.insert(arguments.begin(), {"llaminar2", "-m", "tiny.gguf", "--device", "cuda:0"});
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        const auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        return ResolvedRankOrchestration::resolve(config, metadata, cluster, builder, 0).rankPlan().runtime.prefix_cache;
+    };
+    for (const auto &arguments : std::vector<std::vector<std::string>>{{}, {"--prefix-cache"}, {"--prefix-cache-storage", "device"}})
+    {
+        const auto chosen = prefix(arguments);
+        EXPECT_TRUE(chosen.enabled);
+        EXPECT_EQ(chosen.storage_mode, PrefixCacheStorageMode::Device);
+        EXPECT_EQ(chosen.slots, 5);
+    }
+    EXPECT_EQ(prefix({"--prefix-cache-slots", "7"}).slots, 7);
+    EXPECT_FALSE(prefix({"--prefix-cache-slots", "0"}).enabled);
+    EXPECT_FALSE(prefix({"--no-prefix-cache"}).enabled);
+    for (const char *const storage : {"ram", "disk", "tiered"})
+        EXPECT_EQ(rejection([&] { (void)prefix({"--prefix-cache-storage", storage}); }), modelCapabilitiesOf(kDeepSeekV41Architecture).prefix_slots_message) << storage;
+    EXPECT_NO_THROW((void)prefix({"--prefix-cache-storage", "ram", "--no-prefix-cache"}));
+    EXPECT_NE(rejection([&] { (void)prefix({"--prefix-cache-slots", "65"}); }).find("at most 64"), std::string::npos);
+    EXPECT_NE(rejection([&] { (void)prefix({"--prefix-cache-slots", "-1"}); }), "");
+    OrchestrationConfig other;
+    ModelMemoryProfile qwen;
+    qwen.architecture = "qwen4exp";
+    EXPECT_NO_THROW(resolveModelPlacementStartupPolicy(other, qwen));
+    EXPECT_FALSE(other.prefix_cache.slots);
+    EXPECT_EQ(other.prefix_cache.storage_mode, PrefixCacheStorageMode::Tiered);
+    other.prefix_cache.slots = 2;
+    EXPECT_NE(rejection([&] { resolveModelPlacementStartupPolicy(other, qwen); }).find("--prefix-cache-slots"), std::string::npos);
+}
+
 TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherRequest)
 {
     constexpr auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
@@ -192,13 +231,13 @@ TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherReques
         return rejection([&] { (void)ResolvedRankOrchestration::resolve(config, metadata, cluster, builder, 0); });
     };
     EXPECT_EQ(verdict({"--device", "cpu:0"}), "");
-    EXPECT_EQ(verdict({"--device", "cpu:0", "--prefix-cache-storage", "ram"}), caps.prefix_archive_message);
+    EXPECT_EQ(verdict({"--device", "cpu:0", "--prefix-cache-storage", "ram"}), caps.prefix_slots_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--moe-expert-storage", "resident"}), "");
     EXPECT_EQ(verdict({"--device", "cpu:0", "--moe-expert-storage", "ssd"}), caps.routed_expert_storage_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--ngram-storage", "host-adaptive-ram-ssd", "--ngram-cache-max-rows", "1024", "--ngram-cache-bytes", "1048576"}), caps.row_table_storage_message);
     EXPECT_EQ(verdict({"--device", "cuda:0"}), "");
-    EXPECT_EQ(verdict({"--device", "cuda:0", "--prefix-cache-storage", "ram"}), caps.prefix_archive_message);
+    EXPECT_EQ(verdict({"--device", "cuda:0", "--prefix-cache-storage", "ram"}), caps.prefix_slots_message);
     EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
     // Fixed head shards need the table in VRAM, so V4.1 never reaches the admission that is made for them alone.
     EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram", "--ngram-distribution", "fixed-head-sharded"}), caps.row_table_storage_message);

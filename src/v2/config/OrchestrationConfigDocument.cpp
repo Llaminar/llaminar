@@ -151,7 +151,7 @@ namespace
     X(device_initial_maintenance_period_tokens) X(release_raw_expert_weights)
     RECORD(MoERebalanceRuntimeConfig, mode, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(storage_mode) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
+#define MEMBERS(X) X(storage_mode) X(storage_authored) X(slots) X(block_size) X(ram_budget_bytes) X(ram_budget_authored) X(device_budget_bytes) \
     X(disk_budget_bytes) X(disk_dir) X(terminal_state) X(moe_policy)
     RECORD(PrefixCacheRuntimeConfig, enabled, MEMBERS)
 #undef MEMBERS
@@ -322,6 +322,11 @@ namespace
                 if (path == "$.configuration" && json.is_object() &&
                     !json.contains(name) && std::string_view(name) == "mtp_draft_diet")
                 { value.reset(); return; }
+            // Older documents name the prefix storage without saying whether it was asked for, and no slots.
+            if constexpr (std::same_as<T, bool> || std::same_as<T, std::optional<int>>)
+                if (path.ends_with(".prefix_cache") && json.is_object() && !json.contains(name) &&
+                    (std::string_view(name) == "storage_authored" || std::string_view(name) == "slots"))
+                { value = T{}; return; }
             if (!json.is_object() || !json.contains(name)) invalid(field_path, "missing field");
             value = decode<T>(json.at(name), field_path);
             consumed.emplace(name);

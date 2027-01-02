@@ -5,6 +5,7 @@
  * Prompts run in chunks, whose graphs the engine captures with and without a vocabulary head; fed tokens run through the decode grids.
  * A process owns a card's memory authority once, so every test makes one GPU runner and CTest starts a process per test.
  */
+#include "DeepSeekV41Conversations.h"
 #include "DeepSeekV41EngineTrace.h"
 
 #include "backends/BackendManager.h"
@@ -22,6 +23,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -46,11 +48,13 @@ struct ChunkRows
     std::vector<int> before = debugEnv().execution.prefill_graph_bucket_sizes;
 };
 
-std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, DeviceId device)
+/** @param slots Conversations that the participant keeps; 0 runs without a prefix cache. */
+std::unique_ptr<IOrchestrationRunner> makeRunner(const std::string &model, DeviceId device, int slots = 0)
 {
     if (!hasCPUBackend()) initCPUBackend(0);
     auto config = TestOrchestrationHelper::buildSimpleConfig(model, device, kContext);
-    config.prefix_cache.enabled = false;
+    config.prefix_cache.enabled = slots > 0;
+    if (slots) config.prefix_cache.slots = slots;
     auto runner = TestOrchestrationHelper::create(config);
     if (!runner || !runner->initialize()) throw std::runtime_error(runner ? runner->lastError() : "no runner");
     return runner;
@@ -406,6 +410,72 @@ TEST_P(CUDADeepSeekV41Bytes, BoundedChunksAndDecodeGiveTheRowsOfAFullRecompute)
 }
 INSTANTIATE_TEST_SUITE_P(Models, CUDADeepSeekV41Bytes, ::testing::Combine(::testing::Values(DEEPSEEK41_TINY_MODEL_BF16, DEEPSEEK41_TINY_MODEL_Q8_0), ::testing::Values(1, 2, 3, 7, 32, 64)),
                          [](const auto &info) { return std::string(std::get<0>(info.param) == std::string(DEEPSEEK41_TINY_MODEL_Q8_0) ? "Q8_0_C" : "BF16_C") + std::to_string(std::get<1>(info.param)); });
+
+/** @brief Saved conversations: the bytes of a full read for every split of a prompt, for any order of requests, and by replaying the graphs that exist. */
+class CUDADeepSeekV41Conversations : public ::testing::TestWithParam<const char *>
+{
+};
+TEST_P(CUDADeepSeekV41Conversations, GiveTheBytesOfAFullRead)
+{
+    struct Collect
+    {
+        Collect() { ::setenv("LLAMINAR_PERF_STATS_SUMMARY", "1", 1); mutableDebugEnv().runtime_debug.gpu_graph_kernel_inventory = true; PerfStatsCollector::reset(); }
+        ~Collect() { ::unsetenv("LLAMINAR_PERF_STATS_SUMMARY"); mutableDebugEnv().runtime_debug.gpu_graph_kernel_inventory = false; }
+    } collect;
+    const auto count = [](const std::string &domain, const std::string &name) {
+        double sum = 0;
+        for (const auto &record : PerfStatsCollector::snapshot({}))
+            if (record.domain == domain && record.name == name) sum += record.value;
+        return sum;
+    };
+    mutableDebugEnv().execution.prefill_graph_bucket_sizes = {2, 8};
+    const auto runner = makeRunner(GetParam(), DeviceId::cuda(0), 4);
+    DeepSeekV41Conversations conversations(*runner, [&] { return lastRow(*runner); }, prompt(kLength), kVocab);
+    (void)conversations.fromTheStart(prompt(21), 2);
+    (void)conversations.fromTheStart(prompt(2), 2);
+    (void)conversations.fromTheStart(prompt(11), 2);
+    const auto captured = count("gpu_graph_inventory", "kernel_nodes");
+    ASSERT_GT(captured, 0);
+    std::vector<int> saved(24), more(20);
+    std::iota(saved.begin(), saved.end(), 1);
+    std::iota(more.begin(), more.end(), 1);
+    conversations.continueEvery(saved, more, 3);
+    conversations.expectOnlyWholePrompts(13, 6);
+    conversations.expectOnlyWholePrompts(3, 1);
+    conversations.expectConversationsToShare(4, 9, 6);
+    conversations.expectAnyOrderToGiveTheSameBytes({1, 3, 5, 8, 9, 14, 22, 31, 44, 57}, 4, 300, 1);
+    for (const int shared : {2, 7, 8, 9, 13, 21}) conversations.expectConversationsToShareTheirBeginning(shared, 11);
+    std::cout << conversations.compared << " requests compared, " << count("prefix_cache", "slot_restores") << " restored, " << count("prefix_cache", "slot_saves") << " saved" << std::endl;
+    EXPECT_EQ(count("gpu_graph_inventory", "kernel_nodes"), captured) << "a continued request captured a graph";
+
+    // A prompt that is saved as a whole computes nothing: the card holds the state that stood behind it before the answer.
+    conversations.forget();
+    (void)conversations.ask(prompt(23), 0);
+    const auto before = State::take(*runner, 23);
+    (void)conversations.ask(conversations.prompt(40, 1), 5);
+    const auto schedules = count("prefix_cache", "slot_restores");
+    (void)conversations.ask(prompt(23), 0);
+    EXPECT_EQ(conversations.reused(), 23);
+    EXPECT_EQ(count("prefix_cache", "slot_restores"), schedules + 1);
+    const auto after = State::take(*runner, 23);
+    const DeepSeekV41StateLayout layout(DeepSeekV41MemoryGeometry::fromConfig(State::model(*runner)), kContext);
+    for (const auto id : {BufferId::DSV41_RING, BufferId::DSV41_CARRY_KV, BufferId::DSV41_CARRY_SCORE, BufferId::DSV41_TOKEN_HISTORY}) EXPECT_EQ(before.banks.at(id), after.banks.at(id)) << bufferIdName(id);
+    for (const auto id : {BufferId::DSV41_KV_POOL, BufferId::DSV41_INDEX_POOL})
+        for (std::size_t source = 0; source < layout.sources(); ++source)
+        {
+            const bool kv = id == BufferId::DSV41_KV_POOL;
+            const auto begin = kv ? layout.kvPoolOffset(source) : layout.indexPoolOffset(source);
+            const auto row = static_cast<std::size_t>(kv ? layout.geometry().compressedFormat().bytes() : layout.geometry().indexFormat().bytes());
+            EXPECT_EQ(std::memcmp(before.banks.at(id).data() + begin * 4, after.banks.at(id).data() + begin * 4, row * static_cast<std::size_t>(23 / layout.ratio(source))), 0) << bufferIdName(id) << " " << source;
+        }
+    // The saved conversations outlive a request that fails.
+    runner->clearCache();
+    EXPECT_FALSE(runner->prefill(std::vector<std::int32_t>(kContext + 1, 1)));
+    (void)conversations.ask(prompt(30), 0);
+    EXPECT_EQ(conversations.reused(), 23);
+}
+INSTANTIATE_TEST_SUITE_P(Models, CUDADeepSeekV41Conversations, ::testing::Values(DEEPSEEK41_TINY_MODEL_BF16, DEEPSEEK41_TINY_MODEL_Q8_0),
+                         [](const auto &info) { return std::string(info.index ? "Q8_0" : "BF16"); });
 
 /**
  * @brief The captured graphs hold one pre and one post grid per layer and nothing else that computes a layer, and every launch of a

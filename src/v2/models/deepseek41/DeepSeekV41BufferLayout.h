@@ -106,8 +106,9 @@ std::span<const DeepSeekV41BufferDeclaration> deepSeekV41BufferDeclarations(Deep
 void applyDeepSeekV41BufferLayout(GraphSchema &schema, DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages);
 /**
  * @brief Publish the dimension formulas and buffer identities for one admitted row and context envelope.
+ * @param prefixSlots Conversations whose state the participant keeps beside the live one.
  * @param share Dense layers that this participant computes; empty for all of them.
  */
-void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens,
+void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens, int prefixSlots,
                                     DeepSeekV41ArenaProgram program = DeepSeekV41ArenaProgram::CPUStages, const std::optional<DeepSeekV41DenseShare> &share = {});
 } // namespace llaminar2

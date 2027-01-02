@@ -37,6 +37,7 @@ const std::vector<DeepSeekV41BufferDeclaration> kCPUDeclarations{
     {BufferId::DSV41_CARRY_KV, {"dsv41_carry_kv", {"dsv41_carry_elements"}, "fp32", BufferSemantic::InOut}},
     {BufferId::DSV41_CARRY_SCORE, {"dsv41_carry_score", {"dsv41_carry_elements"}, "fp32", BufferSemantic::InOut}},
     {BufferId::DSV41_TOKEN_HISTORY, {"dsv41_token_history", {"dsv41_token_history"}, "int32", BufferSemantic::InOut}},
+    {BufferId::DSV41_PREFIX_SLOTS, {"dsv41_prefix_slots", {"dsv41_prefix_slot_words"}, "int32", BufferSemantic::InOut}},
     {BufferId::DSV41_SCRATCH, {"dsv41_scratch", {"dsv41_scratch_words"}, "fp32", BufferSemantic::Scratch}},
 };
 const std::vector<DeepSeekV41BufferDeclaration> kGPUDeclarations = [] {
@@ -51,9 +52,10 @@ const std::vector<DeepSeekV41BufferDeclaration> kGPUDeclarations = [] {
     return all;
 }();
 
-std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41MemoryGeometry &g, int rows, int contextTokens, DeepSeekV41ArenaProgram program,
+std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41MemoryGeometry &g, int rows, int contextTokens, int prefixSlots, DeepSeekV41ArenaProgram program,
                                                             const DeepSeekV41DenseShare &share)
 {
+    if (prefixSlots < 0) throw std::invalid_argument("DeepSeek-V4.1 needs a number of prefix slots");
     const DeepSeekV41StateLayout layout(g, contextTokens);
     const bool grids = program == DeepSeekV41ArenaProgram::GPUGrids;
     std::vector<std::pair<std::string, std::size_t>> all{
@@ -66,8 +68,9 @@ std::vector<std::pair<std::string, std::size_t>> formulas(const DeepSeekV41Memor
         {"dsv41_kv_pool_words", layout.kvPoolBankWords()},
         {"dsv41_index_pool_words", layout.indexPoolBankWords()},
         {"dsv41_carry_elements", layout.carryBankElements()},
-        // The n-grams that end at the next token need the order - 1 tokens before it.
-        {"dsv41_token_history", std::max<std::size_t>(1, g.engram_order - 1u)},
+        {"dsv41_token_history", layout.tokenHistoryWords()},
+        // A root has storage also when no conversation is kept.
+        {"dsv41_prefix_slot_words", std::max<std::size_t>(1, product(static_cast<std::size_t>(prefixSlots), DeepSeekV41PrefixSlotLayout(layout).words))},
         {"dsv41_scratch_words", grids ? DeepSeekV41GridScratch::resolve(layout, rows, share).words : DeepSeekV41PreAttentionScratch::resolve(layout, rows).words},
     };
     if (grids)
@@ -211,10 +214,10 @@ void applyDeepSeekV41BufferLayout(GraphSchema &schema, DeepSeekV41ArenaProgram p
     for (const auto &entry : declarations) schema.layer_buffers.push_back(entry.spec);
 }
 
-void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens,
+void applyDeepSeekV41BufferGeometry(GraphResolverConfig &resolver, const DeepSeekV41MemoryGeometry &geometry, int rows, int contextTokens, int prefixSlots,
                                     DeepSeekV41ArenaProgram program, const std::optional<DeepSeekV41DenseShare> &share)
 {
-    for (const auto &[name, value] : formulas(geometry, rows, contextTokens, program, share.value_or(DeepSeekV41DenseShare::whole(geometry)))) resolver.custom_formulas[name] = value;
+    for (const auto &[name, value] : formulas(geometry, rows, contextTokens, prefixSlots, program, share.value_or(DeepSeekV41DenseShare::whole(geometry)))) resolver.custom_formulas[name] = value;
     for (const auto &entry : deepSeekV41BufferDeclarations(program)) resolver.buffer_name_to_id[entry.spec.name] = entry.id;
 }
 } // namespace llaminar2

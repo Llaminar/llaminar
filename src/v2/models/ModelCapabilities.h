@@ -150,10 +150,19 @@ struct ModelCapabilities
     bool several_requests = true;
     /** @brief Admission diagnostic for a second concurrent request. */
     std::string_view single_request_message{};
-    /** @brief Whether attention state can be archived for the prefix cache. */
-    bool prefix_archive = true;
-    /** @brief Admission diagnostic for an enabled prefix cache. */
-    std::string_view prefix_archive_message{};
+    /**
+     * @brief Conversations whose whole state the model keeps in the memory of its participants (`--prefix-cache-slots`), by default.
+     * @details Such a model has no other prefix cache: its state can be continued at the end of a saved prompt only, so no block of a prompt is
+     * shared. 0 for the models whose prefix cache archives blocks in the storage tiers.
+     */
+    int prefix_slots = 0;
+    /** @brief Admission diagnostic for another storage of the prefix cache of such a model. */
+    std::string_view prefix_slots_message{};
+    /**
+     * @brief A single prompt row behind a restored prefix runs as a prompt, not as a decode step.
+     * @details For a model whose decode step may give a row other bytes than its prompt chunks.
+     */
+    bool single_suffix_row_is_prompt = false;
     /**
      * @brief Every prompt runs through the chunk schedule, in chunks of the largest prefill bucket.
      * @details A CPU participant's activation arena then holds one chunk instead of the whole context, also when GPU graph capture or its
@@ -318,8 +327,10 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.pipeline_parallel_message = "DeepSeek V4.1: pipeline parallelism is not implemented";
         caps.memory_geometry = ModelMemoryGeometry::DeepSeekV41;
         caps.chat_template = ModelChatTemplateSource::DeepSeekV41Native;
-        caps.prefix_archive = false;
-        caps.prefix_archive_message = "DeepSeek V4.1: the prefix cache is not implemented; add --no-prefix-cache";
+        caps.prefix_slots = 5; // Four conversations and the system message that they share.
+        caps.prefix_slots_message = "DeepSeek V4.1: the prefix cache keeps whole conversations on the devices of the model; use --prefix-cache-storage device with "
+                                    "--prefix-cache-slots, or --no-prefix-cache";
+        caps.single_suffix_row_is_prompt = true;
         caps.learned_mtp = false;
         caps.automatic_row_table_in_ram = true;
         caps.row_table_whole_on_host = true;
