@@ -859,10 +859,17 @@ namespace llaminar2
                                         result.base_model_domain + "'");
         result.continuation_root_rank = continuation->owner_rank;
 
+        const bool cpu_global_dense_continuation =
+            base_model->source &&
+            base_model->source->scope == ExecutionDomainScope::GLOBAL &&
+            !base_model->source->participants.empty() &&
+            std::all_of(base_model->source->participants.begin(),
+                        base_model->source->participants.end(),
+                        [](const auto &member) { return member.isCPU(); });
         const bool cross_rank_dense_continuation =
             base_model->source &&
             (base_model->source->scope == ExecutionDomainScope::NODE_LOCAL ||
-             base_model->source->scope == ExecutionDomainScope::GLOBAL);
+             cpu_global_dense_continuation);
         if (cross_rank_dense_continuation &&
             source_plan.continuation_domain_spec.effectiveDensePolicy() !=
                 DenseParallelPolicy::TensorParallel)

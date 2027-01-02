@@ -92,16 +92,43 @@ def _forbidden_cross_backend_suffixes(kind: str) -> tuple[str, ...]:
     return ()
 
 
+def _is_core_library_artifact(path: str) -> bool:
+    """Return True if @p path refers to the linked llaminar2_core library."""
+    return (
+        path in ("libllaminar2_core.so", "libllaminar2_core.a")
+        or path.endswith(("/libllaminar2_core.so", "/libllaminar2_core.a"))
+    )
+
+
+def _pulls_in_core_library(prefix: str, inputs: list[str]) -> bool:
+    """Return True if a non-core target group transitively depends on llaminar2_core.
+
+    When CUDA and ROCm are both disabled (e.g. CPU-only AMX PR shards), CMake's
+    order-only link edge on `libllaminar2_core.so` / `libllaminar2_core.a` no
+    longer pulls in `.cu.o` or `.hip.o`. Without deferring these downstream
+    executable/test objects to the final assembly job, every shard containing
+    even one test or binary object compiles all ~850 `llaminar2_core` objects
+    redundantly (causing multi-hour compiles and 180m timeouts).
+    """
+    if prefix == "CMakeFiles/llaminar2_core.dir":
+        return False
+    return any(
+        line.startswith("CMakeFiles/llaminar2_core.dir/") or _is_core_library_artifact(line)
+        for line in inputs
+    )
+
+
 def filter_isolated_targets(
     build_dir: Path, kind: str, targets: list[str]
 ) -> tuple[list[str], list[str]]:
-    """Exclude target groups whose Ninja order-only deps pull in forbidden cross-backend objects.
+    """Exclude target groups whose Ninja order-only deps pull in forbidden cross-backend objects or llaminar2_core.
 
     Top-level executable or Integration test targets can depend via CMake order-only
-    edges on `libllaminar2_core.so` -> `libcuda_backend.a` + `librocm_backend.a`.
-    Leaving those few cross-backend test/wrapper objects for the final assembly job
-    (which has all backend objects cached) keeps every `cpp`, `cuda`, and `rocm`
-    shard strictly isolated with zero cross-backend compilation.
+    edges on `libllaminar2_core.so` -> `libcuda_backend.a` + `librocm_backend.a`
+    (or on all ~850 `llaminar2_core` objects directly in CPU-only builds).
+    Leaving those few downstream test/wrapper objects for the final assembly job
+    (which has all core and backend objects cached) keeps every `cpp`, `cuda`,
+    and `rocm` shard strictly isolated with zero cross-backend or full-core recompilation.
     """
     forbidden_suffixes = _forbidden_cross_backend_suffixes(kind)
     if not forbidden_suffixes:
@@ -113,13 +140,15 @@ def filter_isolated_targets(
 
     kept: list[str] = []
     skipped: list[str] = []
-    for _prefix, members in sorted(by_prefix.items()):
+    for prefix, members in sorted(by_prefix.items()):
         probe = members[0]
         inputs = subprocess.check_output(
             ["ninja", "-C", str(build_dir), "-t", "inputs", probe],
             text=True,
         ).splitlines()
-        if any(line.endswith(forbidden_suffixes) for line in inputs):
+        if any(line.endswith(forbidden_suffixes) for line in inputs) or (
+            kind == "cpp" and _pulls_in_core_library(prefix, inputs)
+        ):
             skipped.extend(members)
         else:
             kept.extend(members)
@@ -132,7 +161,7 @@ def filter_independent_cpp_targets(build_dir: Path, cpp_targets: list[str]) -> t
 
 
 def verify_shard_isolation(build_dir: Path, kind: str, shard_targets: list[str]) -> None:
-    """Fail fast if a shard's Ninja closure leaks forbidden cross-backend compiles."""
+    """Fail fast if a shard's Ninja closure leaks forbidden cross-backend or full-core compiles."""
     if not shard_targets:
         return
     forbidden_suffixes = _forbidden_cross_backend_suffixes(kind)
@@ -143,9 +172,11 @@ def verify_shard_isolation(build_dir: Path, kind: str, shard_targets: list[str])
         text=True,
     ).splitlines()
     forbidden = [x for x in inputs if x.endswith(forbidden_suffixes)]
+    if kind == "cpp":
+        forbidden.extend(x for x in inputs if _is_core_library_artifact(x))
     if forbidden:
         raise RuntimeError(
-            f"shard kind={kind} leaked {len(forbidden)} forbidden cross-backend Ninja dependency(s): "
+            f"shard kind={kind} leaked {len(forbidden)} forbidden cross-backend/core Ninja dependency(s): "
             f"{forbidden[:5]}"
         )
 

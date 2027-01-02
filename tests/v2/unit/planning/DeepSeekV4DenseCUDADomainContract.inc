@@ -586,8 +586,32 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticMultiNodePureCPUExpertOverlayDiscover
 /** @test CPU Global TP FFN builders (TensorSharded & Apportioned) must dispatch residual-trunk HC and router hooks for DeepSeek-V4. */
 TEST(DeepSeekV4TopologyAdmission, CPUFShardAndApportionedFFNBuildersHonorResidualTrunkAndRouterHooks)
 {
-    const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path().parent_path() /
-                      "src" / "v2" / "models" / "common" / "MoERoutedFFNService.cpp";
+    const std::filesystem::path rel = std::filesystem::path("src") / "v2" / "models" / "common" / "MoERoutedFFNService.cpp";
+    std::filesystem::path path;
+#ifdef LLAMINAR_REPO_ROOT
+    path = std::filesystem::path(LLAMINAR_REPO_ROOT) / rel;
+#endif
+    if (path.empty() || !std::filesystem::exists(path))
+    {
+        for (const auto &seed : {std::filesystem::current_path(), std::filesystem::path(__FILE__).parent_path()})
+        {
+            std::filesystem::path cur = seed;
+            for (int depth = 0; depth < 12 && !cur.empty(); ++depth)
+            {
+                if (std::filesystem::exists(cur / rel))
+                {
+                    path = cur / rel;
+                    break;
+                }
+                const auto parent = cur.parent_path();
+                if (parent == cur)
+                    break;
+                cur = parent;
+            }
+            if (!path.empty() && std::filesystem::exists(path))
+                break;
+        }
+    }
     std::ifstream in(path);
     ASSERT_TRUE(in.is_open()) << "Unable to open " << path;
     const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());

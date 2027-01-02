@@ -1822,7 +1822,7 @@ namespace llaminar2::cpu::nemochonk
             }
         }
 
-        // Zero-OpenMP single-thread clampedReluSqr -> Q8_1 for expert-parallel routed MoE prefill.
+        // Zero-OpenMP single-thread clampedReluSqr -> Q8_1 for per-expert-threaded routed MoE prefill.
         void applyClampedReluSqrToQ8_1Serial(
             const float *src,
             Q8_1Block *dst,
@@ -4796,7 +4796,7 @@ namespace llaminar2::cpu::nemochonk
                 split_acq.ready_hits.release();
             scratch.rewind(wave_a_mark);
 
-            // Helper for running one pinned expert batch (prefill expert-parallel or decode/verifier fused)
+            // Helper for running one pinned expert batch (prefill per-expert-threaded or decode/verifier fused)
             // in 1 single OpenMP team, optionally fusing the final weighted reduction.
             auto run_pinned_wave = [&](std::span<const PinnedRoutedExpertTriple> triples, bool is_final_wave) {
                 if (triples.empty())
@@ -4831,7 +4831,7 @@ namespace llaminar2::cpu::nemochonk
                         };
                         OMP_WORKSHARE_REGION(run_ep_wave);
                         if (w_failed.load(std::memory_order_relaxed))
-                            throw std::runtime_error("CPUNemoChonkMegakernels: MoE micro-wave expert-parallel projection failed");
+                            throw std::runtime_error("CPUNemoChonkMegakernels: MoE micro-wave per-expert-threaded projection failed");
                         if (is_final_wave)
                             reduced_done = true;
                     }

@@ -3,7 +3,7 @@
  * @brief Roofline-tuned single-thread E8M0 (MXFP4) streaming GEMM kernels for AVX-512 and AVX2.
  *
  * Implements single-pass DRAM streaming with spread-window T1 prefetch and 0-ULP K-tile
- * boundary folding for expert-parallel MoE prefill:
+ * boundary folding for per-expert-threaded MoE prefill:
  * - AVX-512 (non-AMX, m >= 7): 8-block L1d-hot all-z decoded panel with pre-biased VNNI
  *   accumulators, balanced 3..6 row register tiling, hoisted activation row pointers/scales,
  *   zero inner-loop idiv, zero persistRounded fences, and spread next-window DRAM prefetch.

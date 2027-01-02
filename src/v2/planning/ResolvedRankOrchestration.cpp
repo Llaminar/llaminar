@@ -324,8 +324,13 @@ namespace llaminar2
             if (found == overlay.domains.end() || found->participants.empty())
                 throw std::invalid_argument("ExpertOverlay continuation domain '" + name + "' has no participants");
             const auto &domain = *found;
+            const bool cpu_global_dense_continuation =
+                domain.scope == ExecutionDomainScope::GLOBAL &&
+                !domain.participants.empty() &&
+                std::all_of(domain.participants.begin(), domain.participants.end(),
+                    [](const auto &member) { return member.isCPU(); });
             if (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
-                domain.scope == ExecutionDomainScope::GLOBAL)
+                cpu_global_dense_continuation)
             {
                 if (overlay.continuation_domain_spec.effectiveDensePolicy() != DenseParallelPolicy::TensorParallel)
                     throw std::invalid_argument("ExpertOverlay cross-rank continuation requires dense_policy=tensor_parallel");

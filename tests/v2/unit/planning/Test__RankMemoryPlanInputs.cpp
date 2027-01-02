@@ -2010,7 +2010,7 @@ TEST(RankMemoryPlanInputs, SingleGPUCUDAPersistentMegakernelBOMForQwen4Exp)
 TEST(RankMemoryPlanInputs, GlobalTPBindsReplicatedGQAAndGDNShardGeometryWhenDegreeExceedsKVHeads)
 {
     Fixture cpu4(DeviceType::CPU, 1);
-    cpu4.model.architecture = "qwen35";
+    cpu4.model.architecture = "qwen4exp";
     cpu4.model.n_heads = 16;
     cpu4.model.n_kv_heads = 2;
     cpu4.model.head_dim = 256;

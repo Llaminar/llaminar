@@ -1,6 +1,6 @@
 /**
  * @file CPUNativeQuantisedSingleThread.h
- * @brief Zero-fork single-thread pre-quantized projection runner for expert-parallel MoE prefill.
+ * @brief Zero-fork single-thread pre-quantized projection runner for per-expert-threaded MoE prefill.
  *
  * Executes one `[m, k] x [n, k]^T -> [m, n]` projection strictly on the calling thread with
  * zero OpenMP barriers, reusing the exact 0-ULP AMX-INT8, AVX-512, AVX2, and scalar microkernels

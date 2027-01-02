@@ -149,15 +149,30 @@ namespace llaminar2
             local_executes_physical_buckets && exec.gpu_graphs &&
             exec.prefill_graph_buckets && !buckets.empty();
 
+        const auto safeClusterInventory = [&]() -> std::shared_ptr<const ClusterInventory> {
+            if (!mpi_ctx_ || mpi_ctx_->communicator() == MPI_COMM_NULL)
+                return nullptr;
+            try
+            {
+                return mpi_ctx_->clusterInventory();
+            }
+            catch (const std::logic_error &)
+            {
+                return nullptr;
+            }
+        };
+        const std::shared_ptr<const ClusterInventory> cross_host_tp_inventory =
+            (plan_.primary_device.isCPU() &&
+             plan_.usesGlobalTP() &&
+             !plan_.usesPipelineParallel() &&
+             prompt_atomic_spans_.empty())
+                ? safeClusterInventory()
+                : nullptr;
         const bool cross_host_cpu_tp =
-            plan_.primary_device.isCPU() &&
-            plan_.usesGlobalTP() &&
-            !plan_.usesPipelineParallel() &&
-            mpi_ctx_ && mpi_ctx_->clusterInventory() &&
-            mpi_ctx_->clusterInventory()->node_count > 1 &&
-            prompt_atomic_spans_.empty();
+            cross_host_tp_inventory &&
+            cross_host_tp_inventory->node_count > 1;
         const int cross_host_tp_world =
-            (mpi_ctx_ && mpi_ctx_->clusterInventory()) ? mpi_ctx_->clusterInventory()->world_size : 0;
+            cross_host_tp_inventory ? cross_host_tp_inventory->world_size : 0;
         // UPIBackend::exchangeSmallRankPipelinedBytes pipelines 2..4 rank TCP transfers in 1 MiB
         // full-duplex fragments, avoiding TCP window stalls without multiplying MoE expert reloads.
         const bool cross_host_tp_pipelined_p2p = (cross_host_tp_world >= 2 && cross_host_tp_world <= 4);
@@ -257,7 +272,7 @@ namespace llaminar2
                     hosted_cpu_pp = true;
                     const auto &stages = global->topology().stages;
                     pp_stage_layers.reserve(stages.size());
-                    const auto inv = mpi_ctx_ ? mpi_ctx_->clusterInventory() : nullptr;
+                    const auto inv = safeClusterInventory();
                     auto rank_cores = [&](int rank_id) -> double {
                         if (!inv) return 0.0;
                         for (const auto &r : inv->ranks)

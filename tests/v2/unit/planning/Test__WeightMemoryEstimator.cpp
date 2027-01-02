@@ -654,7 +654,7 @@ TEST(Test__WeightMemoryEstimator, ShardGeometryUsesOverflowSafeAxisCoordinates)
 TEST(Test__WeightMemoryEstimator, ShardGeometryReplicatesKVHeadsAndSplitsGDNWhenDegreeExceedsKVHeads)
 {
     ModelMemoryProfile profile;
-    profile.architecture = "qwen35";
+    profile.architecture = "qwen4exp";
     profile.n_heads = 16;
     profile.n_kv_heads = 2;
     profile.head_dim = 256;
