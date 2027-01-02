@@ -335,6 +335,10 @@ TEST(DeepSeekV4TopologyAdmission, ServeIsRefusedFromTheResolvedPlanBeforeLoading
                 EXPECT_EQ(std::tuple(decode.rows, decode.requests, decode.draft_depth), std::tuple(parallel, parallel, 0));
                 config.batch_size = 9;
                 EXPECT_NE(refusal().find("at most 8 requests together (--parallel 9)"), std::string::npos);
+                config.batch_size = parallel;
+                config.mmproj_path = "projector.gguf"; // Never opened: the refusal comes first.
+                const auto images = refusal();
+                EXPECT_NE(images.find("text only; start without --mmproj"), std::string::npos) << images;
             }
 }
 
@@ -438,6 +442,34 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesRequireOriginalSourcesForDe
         EXPECT_GT(single, 0u);
         EXPECT_GT(overlays, 0u);
     }
+}
+
+/**
+ * @test The automatic search does not propose cards with CPU shards for this model, so a refusal of that placement cannot end the search.
+ * If it ever does, it has to leave out what resolve() refuses for a server: images, a drafter and more than eight requests.
+ */
+TEST(DeepSeekV4TopologyAdmission, AutomaticServeDoesNotProposeCPUShardsBesideTheCards)
+{
+    auto directory = test::deepSeekV4MetadataFixture(512, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 512});
+    for (auto &tensor : directory.tensors)
+        if (tensor.name.ends_with("_exps.weight"))
+        {
+            tensor.type = GGUFTensorType::Q8_0;
+            tensor.size_bytes = tensor.size_bytes / 4 / 32 * 34;
+        }
+    const PlanningModelMetadata model(ModelMemoryProfile::fromGGUF(directory), 3);
+    OrchestrationConfig request;
+    request.serve_mode = true;
+    request.mtp.enabled = false;
+    request.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+    request.mmproj_path = "projector.gguf";
+    std::size_t proposals = 0;
+    visitAutomaticOrchestrationCandidates(request, model, inventory(2, 2), [&](auto candidate) {
+        ++proposals;
+        const auto &plan = candidate.config.moe_routed_expert_plan;
+        EXPECT_FALSE(plan && hasMappedGPUCPUIntermediateShardTopology(*plan));
+    });
+    EXPECT_GT(proposals, 0u);
 }
 
 #include "DeepSeekV4DenseCUDADomainContract.inc"

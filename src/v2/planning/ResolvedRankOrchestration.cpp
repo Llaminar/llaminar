@@ -934,7 +934,8 @@ namespace llaminar2
         {
             auto &runtime = rank_plan.runtime;
             runtime.gpu_serving_group_refusal = gpuServingRefusal({.serving = true, .cuda_cards = static_cast<int>(mapped->continuation.participants.size()),
-                .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation), .cpu_experts = true, .architecture = profile.architecture});
+                .mtp = retainsMTPGraphCapacity(runtime.mtp), .drafter = static_cast<bool>(speculation), .cpu_experts = true,
+                .images = !config.mmproj_path.empty(), .architecture = profile.architecture});
             if (runtime.gpu_serving_group_refusal.empty() && runtime.batch_size > kMostGPUServingSeatsWithCPUExperts)
                 runtime.gpu_serving_group_refusal = "a session with CPU experts runs at most " + std::to_string(kMostGPUServingSeatsWithCPUExperts) +
                     " requests together (--parallel " + std::to_string(runtime.batch_size) + ")";

@@ -29,6 +29,7 @@ struct GPUServingFacts
     bool drafter = false;             ///< The drafts come from a model of their own.
     bool block_drafter = false;       ///< That drafter proposes a whole block at once (DSpark).
     bool cpu_experts = false;         ///< The cards share the experts with CPU shards on the same host.
+    bool images = false;              ///< The server has a vision projector (--mmproj).
     std::string_view architecture;
 };
 /** Requests that a session with CPU experts runs together at most: the CPU ranks retain one exact graph for each number of rows. */
@@ -44,6 +45,9 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
         return "the " + std::string(facts.architecture) + " graph has no serving bodies for " + (facts.cuda_cards == 1 ? "a single GPU yet" : "several GPUs yet");
     if (facts.cpu_experts && (facts.drafter || facts.mtp))
         return "a session with CPU experts does not draft yet; start with --no-mtp";
+    // Its prompt pieces have exact sizes, so a piece can end inside an image, whose rows all attend to each other.
+    if (facts.cpu_experts && facts.images)
+        return "a session with CPU experts takes text only; start without --mmproj, or keep every expert on the CUDA cards (one --expert-tier)";
     if (facts.drafter && !(facts.block_drafter && can.paged_gpu_predictor))
         return "the drafter of the " + std::string(facts.architecture) + " model has no serving bodies on a GPU yet (--no-mtp leaves it out)";
     if (facts.mtp && !can.paged_gpu_predictor)
