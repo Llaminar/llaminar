@@ -164,14 +164,14 @@ __global__ void collectCheckpointKernel(WindowBinding b, std::uint32_t seat, std
 }
 
 /** @brief One lane for each row; the lane of row zero writes what belongs to the body as a whole. */
-__global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool piece, const float *logits)
+__global__ void bodyInputKernel(WindowBinding b, BodyInput in, int rows, bool piece, const float *logits, bool counted)
 {
     serving_step::State &state = *b.state;
     serving_step::Window &window = *b.window;
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (piece)
+    if (piece || counted)
     {
-        // A body that counts its rows can be larger than the piece.
+        // A body that counts its rows can have capacity larger than the live piece or decode wave.
         const int live = static_cast<int>(window.rows);
         if (live <= 0 || live > rows) __trap();
         rows = live;
@@ -361,6 +361,14 @@ __global__ void fingerprintKernel(WindowBinding b, WindowReport *report)
     atomicAdd(reinterpret_cast<unsigned long long *>(&report->fingerprint), sum);
 }
 
+/** @brief Size keepLogitsKernel's y-grid to the live rows of a counted decode body. */
+__global__ void sizeLogitRecordKernel(cudaGraphDeviceNode_t copy, WindowBinding b, std::uint32_t vocab_blocks, int max_rows)
+{
+    const std::uint32_t live = b.window->rows;
+    if (!live || live > static_cast<std::uint32_t>(max_rows) ||
+        sizeLaunch(copy, dim3(vocab_blocks, live), b.window->healthy != 0) != cudaSuccess)
+        failWindow(b);
+}
 /** @brief One row of blocks for each output of the body. A row inside a prompt decides nothing. */
 __global__ void keepLogitsKernel(WindowBinding b, LogitRecord record, const float *logits, const std::uint32_t *fed)
 {
@@ -456,12 +464,12 @@ cudaError_t recordAgreedBody(const WindowBinding &binding, cudaStream_t stream)
     void *of_state[]{&b, &saves};
     return recordControlled(reinterpret_cast<void *>(agreeBodyWithStateKernel), {&b}, {{reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}}, stream);
 }
-cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream)
+cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream, bool counted)
 {
     constexpr int kMostLanes = 256;
     if (rows <= 0 || (!piece && rows > paged_attention::DecodeWork::kMaxRows)) return cudaErrorInvalidValue;
     const int lanes = rows < kMostLanes ? rows : kMostLanes;
-    bodyInputKernel<<<(rows + lanes - 1) / lanes, lanes, 0, stream>>>(binding, input, rows, piece, logits);
+    bodyInputKernel<<<(rows + lanes - 1) / lanes, lanes, 0, stream>>>(binding, input, rows, piece, logits, counted);
     return cudaGetLastError();
 }
 cudaError_t recordLoad(const WindowBinding &binding, const StagingBinding &staging, std::uint32_t *fed, cudaStream_t stream)
@@ -524,11 +532,24 @@ cudaError_t recordAfterBody(const WindowBinding &binding, const DraftBinding &dr
     return recordControlled(reinterpret_cast<void *>(afterBodyWithDraftsKernel), {&b, &d},
         {repeats, {reinterpret_cast<void *>(copyStateKernel), kCopyLanes, of_state}, settle}, stream);
 }
-cudaError_t recordLogitRecord(const WindowBinding &binding, const LogitRecord &record, const float *logits, const std::uint32_t *fed, int rows, cudaStream_t stream)
+cudaError_t recordLogitRecord(const WindowBinding &binding, const LogitRecord &record, const float *logits, const std::uint32_t *fed, int rows, cudaStream_t stream, bool counted)
 {
     if (!record.values || !record.places || !record.vocabulary || !logits || !fed || rows <= 0) return cudaErrorInvalidValue;
     constexpr std::uint32_t kBlockValues = 4096;
-    keepLogitsKernel<<<dim3((record.vocabulary + kBlockValues - 1u) / kBlockValues, rows), kCopyLanes, 0, stream>>>(binding, record, logits, fed);
+    const std::uint32_t vocab_blocks = (record.vocabulary + kBlockValues - 1u) / kBlockValues;
+    if (counted)
+    {
+        WindowBinding b = binding;
+        LogitRecord rec = record;
+        const float *src = logits;
+        const std::uint32_t *f = fed;
+        std::uint32_t vb = vocab_blocks;
+        int max_rows = rows;
+        void *copy_args[]{&b, &rec, &src, &f};
+        return recordControlled(reinterpret_cast<void *>(sizeLogitRecordKernel), {&b, &vb, &max_rows},
+            {{reinterpret_cast<void *>(keepLogitsKernel), kCopyLanes, copy_args}}, stream);
+    }
+    keepLogitsKernel<<<dim3(vocab_blocks, rows), kCopyLanes, 0, stream>>>(binding, record, logits, fed);
     return cudaGetLastError();
 }
 cudaError_t recordCloseWindow(const WindowBinding &binding, const ReportBinding &report, int seats, cudaStream_t stream)

@@ -9,6 +9,7 @@
  */
 #include "kernels/cuda/serving/CUDAServingSampler.h"
 
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include "kernels/common/SamplingMath.h"
 
 #include <cfloat>
@@ -409,6 +410,20 @@ __global__ void copyCompactArgmaxKernel(const float *pairs, std::int32_t *sample
 {
     sampled[0] = __float_as_int(pairs[1]);
 }
+#if CUDART_VERSION >= 13000
+/** @brief Size both sampler launches to the live row count of a counted decode body (zero idle blocks). */
+__global__ void sizeCountedSamplerKernel(cudaGraphDeviceNode_t select_node, cudaGraphDeviceNode_t draw_node,
+    const serving_step::Window *window, int shards, int max_rows)
+{
+    const std::uint32_t live = window->rows;
+    if (!live || live > static_cast<std::uint32_t>(max_rows)) __trap();
+    cudaError_t status = cudaGraphKernelNodeSetEnabled(select_node, true);
+    if (status == cudaSuccess) status = cudaGraphKernelNodeSetGridDim(select_node, dim3(static_cast<unsigned>(shards), live));
+    if (status == cudaSuccess) status = cudaGraphKernelNodeSetEnabled(draw_node, true);
+    if (status == cudaSuccess) status = cudaGraphKernelNodeSetGridDim(draw_node, dim3(live));
+    if (status != cudaSuccess) __trap();
+}
+#endif
 } // namespace
 
 cudaError_t recordSampler(const SamplerBinding &binding, int rows, cudaStream_t stream)
@@ -418,6 +433,38 @@ cudaError_t recordSampler(const SamplerBinding &binding, int rows, cudaStream_t 
     selectCandidates<<<dim3(shards, rows), kLanes, 0, stream>>>(binding);
     drawToken<<<rows, kDrawLanes, 0, stream>>>(binding, shards);
     return cudaGetLastError();
+}
+
+cudaError_t recordCountedSampler(const SamplerBinding &binding, const serving_step::Window *window, int max_rows, cudaStream_t stream)
+{
+#if CUDART_VERSION < 13000
+    (void)binding; (void)window; (void)max_rows; (void)stream;
+    return cudaErrorNotSupported;
+#else
+    const int shards = sampledShards(binding.vocabulary);
+    if (!stream || !window || max_rows <= 0 || binding.vocabulary <= 0 || shards > kDrawLanes) return cudaErrorInvalidValue;
+    SamplerBinding b = binding;
+    int s = shards, cap = max_rows;
+    const serving_step::Window *w = window;
+    cudaGraphDeviceNode_t select_handle = 0, draw_handle = 0;
+    void *select_args[]{&b};
+    void *draw_args[]{&b, &s};
+    void *control_args[]{&select_handle, &draw_handle, &w, &s, &cap};
+    CUDACapturedKernelWork work[2]{};
+    work[0].params.func = reinterpret_cast<void *>(selectCandidates);
+    work[0].params.gridDim = dim3(static_cast<unsigned>(shards), 1u);
+    work[0].params.blockDim = dim3(kLanes);
+    work[0].params.kernelParams = select_args;
+    work[1].params.func = reinterpret_cast<void *>(drawToken);
+    work[1].params.gridDim = dim3(1u);
+    work[1].params.blockDim = dim3(kDrawLanes);
+    work[1].params.kernelParams = draw_args;
+    cudaKernelNodeParams control{};
+    control.func = reinterpret_cast<void *>(sizeCountedSamplerKernel);
+    control.gridDim = control.blockDim = dim3(1u);
+    control.kernelParams = control_args;
+    return appendCUDADeferredKernelChain(stream, control, 5u, work);
+#endif
 }
 
 cudaError_t recordCompactArgmax(const float *pairs, std::int32_t *sampled, cudaStream_t stream)

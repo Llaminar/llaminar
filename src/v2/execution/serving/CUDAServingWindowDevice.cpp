@@ -33,6 +33,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace llaminar2
@@ -183,6 +184,7 @@ struct CUDAServingWindowDevice::Impl
         state.block_drafts = g.block_drafts;
         state.batched_block_drafts = g.batched_block_drafts;
         state.mixed_block_verify = g.mixed_block_verify;
+        state.counted_decode_min = g.counted_decode_min;
         state.confidence_scheduled = g.confidence_scheduled;
         state.cost_target_base_us = g.cost_target_base_us;
         state.cost_target_row_us = g.cost_target_row_us;
@@ -366,11 +368,13 @@ struct CUDAServingWindowDevice::Impl
 
     LogitRecord logits() const { return {at<float>("recorded_logits"), g.mostOutputs() + g.most_drafts, g.vocabulary}; }
 
-    const IGPUGraphCapture *recordDraw(const SamplerBinding &sampler, int outputs, bool drafting = false)
+    const IGPUGraphCapture *recordDraw(const SamplerBinding &sampler, int outputs, bool drafting = false, bool counted = false)
     {
         return record("sampler", [&](cudaStream_t s) {
-            const auto status = recordSampler(sampler, outputs, s);
-            return status != cudaSuccess || !g.records_logits || drafting ? status : recordLogitRecord(window, logits(), sampler.logits, sampler.fed, outputs, s);
+            const auto status = counted
+                ? recordCountedSampler(sampler, window.window, outputs, s)
+                : recordSampler(sampler, outputs, s);
+            return status != cudaSuccess || !g.records_logits || drafting ? status : recordLogitRecord(window, logits(), sampler.logits, sampler.fed, outputs, s, counted);
         });
     }
 
@@ -396,8 +400,8 @@ struct CUDAServingWindowDevice::Impl
             const float *digest = reinterpret_cast<const float *>(reinterpret_cast<const std::uint8_t *>(window.group.words) + offsetof(serving_group::Words, digest));
             if (!launchCUDAPeerPushAllGatherFP32(cards, digest, window.group.seen, nullptr, 1, serving_group::kDigestFields, nullptr, nullptr, s)) return cudaErrorInvalidValue;
             return recordAgreedBody(window, s); })}};
-        // Bodies with the same number of outputs in the same place share a sampler.
-        std::map<std::pair<int, const float *>, const IGPUGraphCapture *> samplers;
+        // Bodies with the same number of outputs, counted mode, and logits address share a sampler.
+        std::map<std::tuple<int, const float *, bool>, const IGPUGraphCapture *> samplers;
         const std::uint32_t bodies = serving_step::bodyCount(g.bodyLimits(), g.most_drafts), of_model = serving_step::modelBodyCount(g.bodyLimits(), g.most_drafts);
         // The predictor has the last page section, and its pages hold the same rows as those of the model.
         std::vector<paged_attention::Layer> layers = g.pages.layers, predictor;
@@ -418,7 +422,7 @@ struct CUDAServingWindowDevice::Impl
                     .condition_word_device = body_word, .case_index = static_cast<int>(body)});
         };
         using Kind = ServingBodyRequest::Kind;
-        struct Shape { int rows, width; bool piece; };
+        struct Shape { int rows, width; bool piece; bool counted = false; };
         /** Capture a body with its pages. */
         const auto captured = [&](Kind kind, Shape shape) {
             IPagedBodyRecorder *recorder = nullptr;
@@ -427,11 +431,15 @@ struct CUDAServingWindowDevice::Impl
             {
                 const bool attends = kind != Kind::PredictorKV;
                 const bool mixed_decode = g.mixed_block_verify && kind != Kind::Predictor && !shape.piece && shape.rows > 1;
+                static_assert(sizeof(window.window->rows) == sizeof(std::int32_t) && alignof(decltype(window.window->rows)) == alignof(std::int32_t));
+                const auto *live_rows = shape.counted && kind == Kind::Model && !shape.piece
+                    ? reinterpret_cast<const std::int32_t *>(&window.window->rows) : nullptr;
                 recorders.push_back(createCUDAPagedBodyRecorder({.layers = of, .decode = shape.piece ? nullptr : input.decode, .piece = shape.piece ? input.piece : nullptr,
                     .summaries = shape.piece || !attends ? paged_attention::SummaryBank{} : summaries,
                     .seats = mixed_decode ? seat_of_row : owners,
                     .row_req_first = mixed_decode ? window.window->row_req_first : nullptr,
                     .row_req_width = mixed_decode ? window.window->row_req_width : nullptr,
+                    .live_rows = live_rows,
                     .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model, .model = model_state}));
                 recorder = recorders.back().get();
             }
@@ -444,12 +452,12 @@ struct CUDAServingWindowDevice::Impl
             if (recorder && !recorder->complete()) throw std::runtime_error(names.back() + ": the model left out the append or the attention of a layer");
             return *body;
         };
-        const auto draws = [&](const float *logits, int outputs, bool drafting) {
-            auto &draw = samplers[{outputs, logits}];
+        const auto draws = [&](const float *logits, int outputs, bool drafting, bool counted = false) {
+            auto &draw = samplers[{outputs, logits, counted}];
             sampler.logits = logits;
             // A single row of the model has no drafts before it, and a piece of a prompt does not write that list.
             sampler.drafted = drafting || outputs > 1 ? input.drafted : nullptr;
-            if (!draw) draw = recordDraw(sampler, outputs, drafting);
+            if (!draw) draw = recordDraw(sampler, outputs, drafting, counted);
             return draw;
         };
         /** All bodies must leave their hidden rows in the same place, because one kernel keeps them. */
@@ -458,29 +466,45 @@ struct CUDAServingWindowDevice::Impl
             place = hidden;
         };
         std::vector<Shape> shapes;
-        const std::uint32_t plain_decode = serving_step::mostRequests(g.bodyLimits(), 1u);
-        for (std::uint32_t requests = 1; requests <= plain_decode; ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
-        for (std::uint32_t rows = g.bodyLimits().leastPiece(); rows <= g.most_chunk_rows; rows *= 2) shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true});
+        const auto lim = g.bodyLimits();
+        const std::uint32_t plain_exact = serving_step::exactDecodeRequests(lim, 1u);
+        for (std::uint32_t requests = 1; requests <= plain_exact; ++requests)
+            shapes.push_back({static_cast<int>(requests), 1, false, false});
+        if (!g.mixed_block_verify && serving_step::hasCountedDecodeBody(lim, 1u))
+            shapes.push_back({static_cast<int>(serving_step::mostRequests(lim, 1u)), 1, false, true});
+        for (std::uint32_t rows = lim.leastPiece(); rows <= g.most_chunk_rows; rows *= 2)
+            shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true, false});
         if (g.mixed_block_verify)
         {
-            const std::uint32_t max_mixed = serving_step::mostMixedRows(g.bodyLimits(), g.most_drafts);
-            for (std::uint32_t rows = plain_decode + 1u; rows <= max_mixed; ++rows) shapes.push_back({static_cast<int>(rows), 1, false});
+            const std::uint32_t max_mixed = serving_step::mostMixedRows(lim, g.most_drafts);
+            const std::uint32_t exact_max = lim.counted_decode_min
+                ? std::min(max_mixed, lim.counted_decode_min - 1u) : max_mixed;
+            for (std::uint32_t rows = plain_exact + 1u; rows <= exact_max; ++rows)
+                shapes.push_back({static_cast<int>(rows), 1, false, false});
+            if (lim.counted_decode_min && max_mixed >= lim.counted_decode_min)
+                shapes.push_back({static_cast<int>(max_mixed), 1, false, true});
         }
         else
         {
             for (std::uint32_t width = 2; width <= g.most_drafts + 1u; ++width)
-                for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), width); ++requests) shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false});
+            {
+                const std::uint32_t exact = serving_step::exactDecodeRequests(lim, width);
+                for (std::uint32_t requests = 1; requests <= exact; ++requests)
+                    shapes.push_back({static_cast<int>(requests * width), static_cast<int>(width), false, false});
+                if (serving_step::hasCountedDecodeBody(lim, width))
+                    shapes.push_back({static_cast<int>(serving_step::mostRequests(lim, width) * width), static_cast<int>(width), false, true});
+            }
         }
         if (shapes.size() != of_model) throw std::logic_error("the shapes of a serving window differ from the bodies that its rules name");
         for (std::uint32_t body = 0; body < of_model; ++body)
         {
             const Shape shape = shapes[body];
-            names.push_back((shape.piece ? "serving piece of " : g.mixed_block_verify ? "serving mixed rows: " : "serving requests: ") +
-                std::to_string(shape.piece ? shape.rows : shape.rows / shape.width) +
+            names.push_back((shape.piece ? "serving piece of " : shape.counted ? "serving counted rows up to " : g.mixed_block_verify ? "serving mixed rows: " : "serving requests: ") +
+                std::to_string(shape.piece || shape.counted ? shape.rows : shape.rows / shape.width) +
                 (!shape.piece && shape.width > 1 ? " with " + std::to_string(shape.width - 1) + " drafts" : ""));
             const auto model = captured(Kind::Model, shape);
-            const auto *begin = record("body input", [&](cudaStream_t s) { return recordBodyInput(window, input, shape.rows, shape.piece, model.logits, s); });
-            const auto *draw = draws(model.logits, shape.piece ? 1 : shape.rows, false);
+            const auto *begin = record("body input", [&](cudaStream_t s) { return recordBodyInput(window, input, shape.rows, shape.piece, model.logits, s, shape.counted); });
+            const auto *draw = draws(model.logits, shape.piece ? 1 : shape.rows, false, shape.counted);
             if (!g.most_drafts || g.block_drafts) { add(body, {begin, model.capture, draw}); continue; }
             keeps(drafts.hidden, model.hidden);
             const auto *pairs = record("pairs", [&](cudaStream_t s) { return recordPairs(window.window, drafts, PairSource::Model, shape.rows, s); });

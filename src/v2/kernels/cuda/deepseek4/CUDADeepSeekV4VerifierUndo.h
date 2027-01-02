@@ -39,7 +39,8 @@ namespace llaminar2::deepseek4::cuda
          * @param perSeatRows Consecutive rows owned by each request (defaults to @p rows when zero).
          * @param reqFirst Optional per-row first index of its request (mixed-width mode: skips anchor rows and uses per-row seats). */
         [[nodiscard]] static VerifierSaveProgram prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
-            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u, unsigned perSeatRows = 0u, const std::uint8_t *reqFirst = nullptr);
+            const std::uint32_t *seats = nullptr, unsigned seatCount = 1u, unsigned perSeatRows = 0u, const std::uint8_t *reqFirst = nullptr,
+            const std::uint32_t *liveRows = nullptr);
         /** @brief Record the launch on the stream of the forward. Its grid is layers times rows. */
         void record(void *stream) const;
     private:
@@ -94,5 +95,6 @@ namespace llaminar2::deepseek4::cuda
      * @param bank Whole [rows, layers, hidden] feature bank. Only the slice @p ordinal is written.
      * @throws std::invalid_argument For a bank of another size, a foreign stream or overlapping memory.
      */
-    void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, std::span<float> bank, int layers, int ordinal, void *stream);
+    void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, std::span<float> bank, int layers, int ordinal, void *stream,
+        const std::uint32_t *liveRows = nullptr);
 }

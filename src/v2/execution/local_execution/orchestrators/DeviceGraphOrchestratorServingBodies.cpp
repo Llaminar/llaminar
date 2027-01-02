@@ -246,23 +246,32 @@ bool DeviceGraphOrchestrator::declareServingPredictorBodies(
             roles.push_back(piece ? WorkspaceGraphParticipantRole::Prefill : WorkspaceGraphParticipantRole::Decode);
             return true;
         };
-        const int most_draft = static_cast<int>(serving_step::mostDrafting(gpu_serving_->bodyLimits()));
+        const auto lim = gpu_serving_->bodyLimits();
+        const int most_draft = static_cast<int>(serving_step::mostDrafting(lim));
         for (int requests = 1; requests <= most_draft; ++requests)
             if (!declare(Kind::Predictor, requests, 1, false)) return false;
         if (gpu_serving_->mixed_block_verify)
         {
-            const int max_mixed = static_cast<int>(serving_step::mostMixedRows(gpu_serving_->bodyLimits(), gpu_serving_->most_drafts));
-            for (int rows = 1; rows <= max_mixed; ++rows)
+            const int max_mixed = static_cast<int>(serving_step::mostMixedRows(lim, gpu_serving_->most_drafts));
+            const int exact_max = lim.counted_decode_min
+                ? std::min(max_mixed, static_cast<int>(lim.counted_decode_min) - 1) : max_mixed;
+            for (int rows = 1; rows <= exact_max; ++rows)
                 if (!declare(Kind::PredictorKV, rows, 1, false, rows > 1)) return false;
+            if (lim.counted_decode_min && max_mixed >= static_cast<int>(lim.counted_decode_min))
+                if (!declare(Kind::PredictorKV, max_mixed, 1, false, max_mixed > 1)) return false;
         }
         else
         {
-            const auto most = [&](int width) { return static_cast<int>(serving_step::mostRequests(gpu_serving_->bodyLimits(), static_cast<std::uint32_t>(width))); };
             for (int width = 1; width <= widest; ++width)
-                for (int requests = 1; requests <= most(width); ++requests)
+            {
+                const int exact = static_cast<int>(serving_step::exactDecodeRequests(lim, static_cast<std::uint32_t>(width)));
+                for (int requests = 1; requests <= exact; ++requests)
                     if (!declare(Kind::PredictorKV, requests * width, width, false)) return false;
+                if (serving_step::hasCountedDecodeBody(lim, static_cast<std::uint32_t>(width)))
+                    if (!declare(Kind::PredictorKV, static_cast<int>(serving_step::mostRequests(lim, static_cast<std::uint32_t>(width))) * width, width, false)) return false;
+            }
         }
-        for (int rows = static_cast<int>(gpu_serving_->bodyLimits().leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
+        for (int rows = static_cast<int>(lim.leastPiece()); rows <= static_cast<int>(gpu_serving_->most_chunk_rows); rows *= 2)
             if (!declare(Kind::PredictorKV, rows, rows, true)) return false;
         return true;
     }

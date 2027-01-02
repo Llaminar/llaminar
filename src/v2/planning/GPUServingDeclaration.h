@@ -36,7 +36,8 @@ std::uint32_t computeServingBodyRows(
     std::uint32_t seats,
     std::uint32_t most_drafts,
     bool mixed_block_verify,
-    std::optional<std::uint32_t> graph_body_budget = std::nullopt) noexcept;
+    std::optional<std::uint32_t> graph_body_budget = std::nullopt,
+    std::uint32_t counted_decode_min = 0u) noexcept;
 
 /**
  * @brief Compute page/chunk serving geometry aligned to model serving state.

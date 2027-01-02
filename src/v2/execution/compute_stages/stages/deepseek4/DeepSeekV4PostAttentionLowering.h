@@ -71,6 +71,7 @@ namespace llaminar2::deepseek4
     {
         TensorBase *root;
         std::size_t scratchOffset, scratchBytes, banksOffset, banksBytes;
+        const std::uint32_t *liveRows = nullptr; ///< Optional device live-row count word for counted wide serving bodies (Issue #163 Stage 2).
     };
 
     /** @brief Take over the output projection pair of one verifier width for its joined first-half grid. */

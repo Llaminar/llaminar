@@ -901,7 +901,7 @@ namespace
                     rows->scratchBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowScratchBytes &&
                     rows->banksBytes >= (static_cast<std::size_t>(e.rows) + 1u) * sizeof(decode_flow::PostAttentionBank),
                     "DeepSeek-V4 verifier rows as decode rows need the dataflow shape of the layer and their admitted memory");
-                if (static_cast<unsigned>(e.rows) >= backend::PackedDecodePostAttentionRowsProgram::kGroupedMinRows)
+                if (static_cast<unsigned>(e.rows) >= backend::PackedDecodePostAttentionRowsProgram::kGroupedMinRows || rows->liveRows != nullptr)
                 {
                     servingWideTableName_ = "dsv4_post_wide_table_" + std::to_string(e.rows) + "_" + cut.terminal.name();
                     requirements_.buffers.push_back({servingWideTableName_,
@@ -1089,6 +1089,7 @@ namespace
             if (mapped_) h = (h ^ 0x4d41505045444631ull) * 1099511628211ull; // MAPPEDF1: canonical raw fragments
             for (const void *ptr : {static_cast<const void *>(router_.input), static_cast<const void *>(extent().liveRows),
                 static_cast<const void *>(routedRuntime()),
+                decodeRows() ? static_cast<const void *>(decodeRows()->liveRows) : nullptr,
                 hosted_ ? static_cast<const void *>(hosted_->dispatch.ticket_storage.get()) : nullptr,
                 hosted_ ? static_cast<const void *>(hosted_->acquire.canonical_route_ticket_storage.get()) : nullptr})
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
@@ -1764,7 +1765,7 @@ namespace
                     groupedScratchBytes = backend::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(m));
                 }
                 program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, sealCoResidentProcessors(),
-                    wideTable, wideTableBytes, stream, groupedScratch, groupedScratchBytes);
+                    wideTable, wideTableBytes, stream, groupedScratch, groupedScratchBytes, memory->liveRows);
                 return;
             }
             auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)

@@ -2094,8 +2094,144 @@ TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
                     }
             }
         }
+
+        // Device-counted liveRows replay (Issue #163 Stage 2): one captured capacity=32 graph replayed
+        // across varying live row counts (24 -> 9 -> 32 -> 12) must match serial 1-row PreAttentionFlow at 0-ULP.
+        {
+            constexpr unsigned kCountedCap = 32u;
+            DeviceBuffer<std::uint32_t> dLiveRows(1u), countedRowSeats(kCountedCap);
+            DeviceBuffer<std::uint8_t> dReqFirst(kCountedCap), dReqWidth(kCountedCap);
+            auto countedState = state;
+            countedState.seat = countedRowSeats.data;
+            CUDA_OK(cudaMemset(banksBuf.data, 0, banksBuf.count));
+            CUDA_OK(cudaMemset(arrivalsBuf.data, 0, arrivalsBuf.count));
+            CUDA_OK(cudaStreamSynchronize(stream_));
+            const auto countedBody = backend::NativeAttentionRowsGrid::prepare(device, std::span(programs).first(kCountedCap), rowMem, generation,
+                llaminar2::NativeCoResidencyReservation::none(), backend::PreAttentionRowsKind::Seats, &countedState, 1u,
+                wideTableBuf.data, wideTableBuf.count, stream_, dReqFirst.data, dReqWidth.data, dLiveRows.data);
+            llaminar2::CUDAGraphCapture countedGraph(stream_, ordinal);
+            ASSERT_TRUE(countedGraph.beginCapture());
+            countedBody.record(stream_, generation);
+            ASSERT_TRUE(countedGraph.endCapture());
+            ASSERT_EQ(countedGraph.computeNodeCount(), 1u);
+            ASSERT_TRUE(countedGraph.instantiate());
+
+            struct LiveWave { std::vector<unsigned> widths; };
+            const std::array<LiveWave, 4> waves{{
+                {{3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u}}, // 24 live rows
+                {{1u, 2u, 1u, 1u, 2u, 1u, 1u}},     //  9 live rows (large-to-small)
+                {{4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u}}, // 32 live rows (full capacity)
+                {{5u, 1u, 3u, 2u, 1u}},             // 12 live rows (heterogeneous ragged)
+            }};
+            const std::array<int, seats> baseStarts{100, 126, 127, 134, 254, 2046, 2500, 5500};
+            const std::array<std::uint32_t, seats> chosenSeats{3, 0, 7, 1, 6, 2, 5, 4};
+            for (const auto &wave : waves)
+            {
+                unsigned live = 0u;
+                std::vector<std::uint8_t> hFirst(kCountedCap, 0u), hWidth(kCountedCap, 1u);
+                std::vector<std::uint32_t> hRowSeats(kCountedCap, 0u);
+                std::vector<std::int32_t> at(kCap, 0);
+                for (std::size_t qIdx = 0; qIdx < wave.widths.size(); ++qIdx)
+                {
+                    const unsigned w = wave.widths[qIdx];
+                    const std::uint32_t seat = chosenSeats[qIdx];
+                    for (unsigned off = 0u; off < w; ++off)
+                    {
+                        hFirst[live + off] = static_cast<std::uint8_t>(live);
+                        hWidth[live + off] = static_cast<std::uint8_t>(w);
+                        hRowSeats[live + off] = seat;
+                        at[live + off] = baseStarts[qIdx] + static_cast<int>(off);
+                    }
+                    live += w;
+                }
+                SCOPED_TRACE(::testing::Message() << "counted ratio=" << ratio << " live=" << live);
+                bool ranked = false;
+                for (unsigned r = 0; r < live; ++r) ranked |= (at[r] + 1) / 4 > topK;
+
+                std::vector<decltype(resultsOf(0u, true))> expected;
+                std::vector<Request> after = before;
+                for (unsigned r = 0; r < live; ++r)
+                {
+                    auto &q = after[hRowSeats[r]];
+                    upload(ring, q.ring);
+                    for (int i = 0; i < 2; ++i)
+                        if (auto *carry = carries[i])
+                        {
+                            upload(carry->kv, q.kv[i]);
+                            upload(carry->score, q.score[i]);
+                            CUDA_OK(cudaMemcpy(carry->pool.data, q.pool[i].data(), std::min(q.pool[i].size(), carry->pool.count), cudaMemcpyHostToDevice));
+                        }
+                    upload(positions, at);
+                    rowMemoryAt(r, at[r]);
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    ASSERT_TRUE(serial[r]->launch());
+                    CUDA_OK(cudaStreamSynchronize(stream_));
+                    expected.push_back(resultsOf(r, ranked));
+                    q.ring = download(ring);
+                    for (int i = 0; i < 2; ++i)
+                        if (auto *carry = carries[i])
+                        {
+                            q.kv[i] = download(carry->kv);
+                            q.score[i] = download(carry->score);
+                            CUDA_OK(cudaMemcpy(q.pool[i].data(), carry->pool.data, std::min(q.pool[i].size(), carry->pool.count), cudaMemcpyDeviceToHost));
+                        }
+                }
+                const auto sessionOf = [&](const std::vector<Request> &all) {
+                    std::tuple<std::vector<std::uint8_t>, std::array<std::vector<float>, 4>, std::vector<std::uint8_t>> m;
+                    std::get<0>(m).resize(seatRings.count);
+                    std::get<2>(m).assign(frames.count, 0xa5u);
+                    for (unsigned seat = 0; seat < seats; ++seat)
+                    {
+                        patch(std::get<0>(m), seat * ring.count, all[seat].ring.data(), ring.count);
+                        for (int i = 0; i < 2; ++i)
+                            if (carries[i])
+                            {
+                                const std::size_t cells = carries[i]->kv.count;
+                                for (auto *v : {&std::get<1>(m)[2 * i], &std::get<1>(m)[2 * i + 1]}) v->resize(seats * cells);
+                                patch(std::get<1>(m)[2 * i], seat * cells, all[seat].kv[i].data(), cells);
+                                patch(std::get<1>(m)[2 * i + 1], seat * cells, all[seat].score[i].data(), cells);
+                                for (unsigned e = 0; e < pagesPerRequest * perPage; ++e)
+                                    patch(std::get<2>(m), placeOf(i, seat, e), all[seat].pool[i].data() + e * entryBytes[i], entryBytes[i]);
+                            }
+                    }
+                    return m;
+                };
+                const auto [rings0, carries0, frames0] = sessionOf(before);
+                upload(seatRings, rings0);
+                upload(frames, frames0);
+                for (int i = 0; i < 2; ++i)
+                    if (carries[i]) { upload(*seatKV[i], carries0[2 * i]); upload(*seatScore[i], carries0[2 * i + 1]); }
+                upload(countedRowSeats, hRowSeats);
+                upload(dReqFirst, hFirst);
+                upload(dReqWidth, hWidth);
+                upload(dLiveRows, std::vector<std::uint32_t>{live});
+                upload(positions, at);
+                for (unsigned r = 0; r < live; ++r) rowMemoryAt(r, at[r]);
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                ASSERT_TRUE(countedGraph.launch());
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                for (unsigned r = 0; r < live; ++r)
+                {
+                    const auto actual = resultsOf(r, ranked);
+                    ASSERT_EQ(actual.size(), expected[r].size());
+                    for (std::size_t k = 0; k < actual.size(); ++k)
+                        ASSERT_TRUE(sameFloats(actual[k].second, expected[r][k].second))
+                            << "Counted Wide Seats ratio=" << ratio << " live=" << live
+                            << " row=" << r << " at=" << at[r] << ": " << actual[k].first << " " << k << " differs from serial";
+                }
+                const auto [rings1, carries1, frames1] = sessionOf(after);
+                ASSERT_TRUE(download(seatRings) == rings1) << "counted raw windows";
+                ASSERT_TRUE(download(frames) == frames1) << "counted pages";
+                for (int i = 0; i < 2; ++i)
+                    if (carries[i])
+                    {
+                        ASSERT_TRUE(sameFloats(download(*seatKV[i]), carries1[2 * i])) << "counted carried values of compressor " << i;
+                        ASSERT_TRUE(sameFloats(download(*seatScore[i]), carries1[2 * i + 1])) << "counted carried scores of compressor " << i;
+                    }
+            }
+        }
     }
-    std::printf("WIDE_SEATS_PRE_ATTENTION 0-ULP PASS (ratio=0,128,4; rows=16,24,32,48,64; all boundary regimes)\n");
+    std::printf("WIDE_SEATS_PRE_ATTENTION 0-ULP PASS (ratio=0,128,4; rows=16,24,32,48,64; counted 24->9->32->12; all boundary regimes)\n");
 }
 
 TEST_F(DeepSeekV4CUDAKernels, DecodeStepComponentBreakdown)

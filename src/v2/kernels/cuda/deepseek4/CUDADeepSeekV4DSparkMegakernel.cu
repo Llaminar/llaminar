@@ -70,9 +70,14 @@ namespace
 
     constexpr unsigned kThreads = 256u;
     constexpr unsigned kWarps = 8u;
-    constexpr unsigned kMaxRows = static_cast<unsigned>(kDSparkMegaMaxTotalRows); // 40
-    constexpr unsigned kMaxReq = static_cast<unsigned>(kDSparkMegaMaxRequests);   // 8
-    constexpr unsigned kMaxHeadBanks = (kMaxRows + 7u) / 8u;                      // 5
+    constexpr unsigned kMaxRows = static_cast<unsigned>(kDSparkMegaMaxTotalRows); // 60
+    constexpr unsigned kMaxReq = static_cast<unsigned>(kDSparkMegaMaxRequests);   // 12
+    constexpr unsigned kQ8RowChunk = 40u;                                         // 3 IMMA passes (16+16+8) in regs per chunk
+    constexpr unsigned kQ6RowChunk = 40u;                                         // 16 reg rows + 24 SMEM accHi rows per chunk
+    constexpr unsigned kHeadBankChunk = 5u;                                       // 5x8 = 40 rows per INT8 head chunk
+    constexpr unsigned kMarkovReqChunk = 8u;                                      // 8 requests per m16n8k32 Markov bank
+    static_assert(kDSparkMegaMaxRequests == static_cast<int>(serving_step::kMaxBodyRows / kDSparkMegaMaxBlockRows),
+        "DSpark megakernel request cap must match serving_step::mostDrafting");
     constexpr unsigned kHidden = 4096u;
     constexpr unsigned kHc = 4u;
     constexpr unsigned kHcWidth = 16384u;
@@ -283,7 +288,7 @@ namespace
     union alignas(16) MegaOutAScratch
     {
         alignas(16) std::uint32_t w[4][16][136];      // 34,816 B (4-stage x 16 cols x 16 Q8_0 blocks = 544 B/col)
-        float partials[kMaxRows][kWarps][16];         // 20,480 B (8-warp deterministic K reduction after k-loop)
+        float partials[kQ8RowChunk][kWarps][16];      // 20,480 B (8-warp deterministic K reduction after k-loop)
     };
     static_assert(sizeof(MegaOutAScratch) <= 35u * 1024u);
 
@@ -299,7 +304,7 @@ namespace
         alignas(16) std::int8_t a[3][48u * bk::SMEM_STRIDE_64];      // 11,520 B (3 stages x 48 padded rows x 80B: safe for pass-2 m16n8k32)
         alignas(16) std::int8_t b[3][64 * bk::SMEM_STRIDE_64];       // 15,360 B (3 stages x 64 cols x 80B)
         alignas(16) std::uint16_t wScale[3][2][64];                  //    768 B (3 stages x 2 halves x 64 cols)
-        alignas(16) float aScale[3][kMaxRows * 2];                   //    960 B (3 stages x 40 rows x 2 halves)
+        alignas(16) float aScale[3][kQ8RowChunk * 2u];               //    960 B (3 stages x 40 chunk rows x 2 halves)
     };
     static_assert(sizeof(MegaQ8Scratch) <= 29u * 1024u);
 
@@ -334,11 +339,11 @@ namespace
     };
     static_assert(sizeof(MegaQ6HeadScratch) <= 44u * 1024u);
 
-    /** @brief Single-pass K-slab INT8 CUDADraftHeadPlane scratch (16 KiB, all M=1..40 in 1 HBM pass!). */
+    /** @brief Single-pass K-slab INT8 CUDADraftHeadPlane scratch (16 KiB, 5 banks = 40 rows per chunk!). */
     struct alignas(16) MegaInt8HeadScratch
     {
-        alignas(16) uint2 codes[2][4][kMaxHeadBanks][32];   // 10,240 B
-        alignas(16) float scales[2][4][kMaxHeadBanks][8];   //  1,280 B
+        alignas(16) uint2 codes[2][4][kHeadBankChunk][32];   // 10,240 B
+        alignas(16) float scales[2][4][kHeadBankChunk][8];   //  1,280 B
     };
     static_assert(sizeof(MegaInt8HeadScratch) <= 16u * 1024u);
 
@@ -348,9 +353,9 @@ namespace
         struct
         {
             uint2 embedding[8][32];
-            float embeddingScale[8][kMaxReq];
-            float warpValues[kMaxReq][kWarps];
-            int warpIds[kMaxReq][kWarps];
+            float embeddingScale[8][kMarkovReqChunk];
+            float warpValues[kMarkovReqChunk][kWarps];
+            int warpIds[kMarkovReqChunk][kWarps];
             CudaArgmaxPair blockBest[kMaxReq];
         } work;
         struct
@@ -733,7 +738,6 @@ namespace
         const unsigned splits = q8SplitCount(p, bank0Slices, bank1Slices);
         const bool doSplit = (splits > 1u);
         const unsigned totalTasks = nTiles * splits;
-        const unsigned passes = (rows + 15u) >> 4u; // 1..3
         const unsigned bps = static_cast<unsigned>(p.serial.blocks_per_partition);
         const unsigned tid = threadIdx.x;
         const unsigned warp = tid >> 5u;
@@ -743,14 +747,14 @@ namespace
         const unsigned c0 = warpN + static_cast<unsigned>(bk::frag_col(static_cast<int>(lane), 0));
         const unsigned c1 = c0 + 1u;
 
-        if (passes > 2u)
+        if (rows > 32u)
         {
             // Zero padded rows 40..47 across all 3 stages once so pass-2 ldmatrix.m8n8.x4 never reads OOB or races with cp.async.
-            // 3 stages x 8 rows x 64 active bytes = 96 x 16B zero stores; issueKt only writes rows 0..39.
+            // 3 stages x 8 rows x 64 active bytes = 96 x 16B zero stores; issueKt only writes chunk rows 0..39.
             if (tid < 96u)
             {
                 const unsigned stg = tid >> 5u;
-                const unsigned padRow = kMaxRows + ((tid >> 2u) & 7u);
+                const unsigned padRow = kQ8RowChunk + ((tid >> 2u) & 7u);
                 const unsigned vec = (tid & 3u) * 16u;
                 *reinterpret_cast<int4 *>(&sc.a[stg][padRow * kStride + vec]) = make_int4(0, 0, 0, 0);
             }
@@ -760,10 +764,21 @@ namespace
         const unsigned stride = gridDim.x;
         const unsigned lead = taskOffset % stride;
         const unsigned firstTask = blockIdx.x >= lead ? (blockIdx.x - lead) : (blockIdx.x + stride - lead);
+        // Flatten row-chunks (1 chunk for rows <= 40; 2 chunks for 41..60) into one flat task loop:
+        // zero outer-loop live registers (0 B spills) and zero tail barrier between chunks.
+        static_assert(kMaxRows <= 2u * kQ8RowChunk);
+        const unsigned allTasks = rows > kQ8RowChunk ? (2u * totalTasks) : totalTasks;
 
 #pragma unroll 1
-        for (unsigned task = firstTask; task < totalTasks; task += stride)
+        for (unsigned flatTask = firstTask; flatTask < allTasks; flatTask += stride)
         {
+            const bool hiChunk = flatTask >= totalTasks;
+            const unsigned task = hiChunk ? (flatTask - totalTasks) : flatTask;
+            const unsigned rowBase = hiChunk ? kQ8RowChunk : 0u;
+            const unsigned chunkRows = min(kQ8RowChunk, rows - rowBase);
+            const unsigned passes = (chunkRows + 15u) >> 4u; // 1..3
+            const std::int8_t *const chunkCodes = codes + std::size_t(rowBase) * k;
+            const float *const chunkScales = scales + std::size_t(rowBase) * blocks;
             const unsigned nTile = task % nTiles;
             const unsigned splitIdx = task / nTiles;
             const unsigned block_n = nTile << 6u;
@@ -772,11 +787,11 @@ namespace
             const unsigned kt_begin = blk_begin >> 1u;
             const unsigned kt_end = (blk_end + 1u) >> 1u;
             const unsigned numKt = (blk_begin < blk_end) ? (kt_end - kt_begin) : 0u;
-            float *const dstBase = !doSplit
+            float *const dstBase = (!doSplit
                 ? p.output
                 : ((splitIdx < bank0Slices)
                     ? (bank0 + std::size_t(splitIdx) * rows * n)
-                    : (bank1 + std::size_t(splitIdx - bank0Slices) * rows * n));
+                    : (bank1 + std::size_t(splitIdx - bank0Slices) * rows * n))) + std::size_t(rowBase) * n;
 
             float p0[4] = {}, p1[4] = {}, p2[2] = {};
             float s0[4] = {}, s1[4] = {}, s2[2] = {};
@@ -796,8 +811,8 @@ namespace
                     const unsigned aRow = tid >> 2u;
                     const unsigned aOff = (tid & 3u) * 16u;
                     const unsigned aKb = kt * 2u + (aOff >> 5u);
-                    const bool validA = (aRow < rows) && (aKb < blocks);
-                    const void *aSrc = validA ? (codes + std::size_t(aRow) * k + kt * 64u + aOff) : codes;
+                    const bool validA = (aRow < chunkRows) && (aKb < blocks);
+                    const void *aSrc = validA ? (chunkCodes + std::size_t(aRow) * k + kt * 64u + aOff) : chunkCodes;
                     bk::cp_async_cg_16_zfill_128(&sc.a[buf][aRow * kStride + aOff], aSrc, validA ? 16 : 0);
                 }
                 if (tid < 16u)
@@ -814,8 +829,8 @@ namespace
                     const unsigned sRow = tid >> 1u;
                     const unsigned sHalf = tid & 1u;
                     const unsigned sKb = kt * 2u + sHalf;
-                    const bool validS = (sRow < rows) && (sKb < blocks);
-                    const float *asSrc = validS ? (scales + std::size_t(sRow) * blocks + sKb) : scales;
+                    const bool validS = (sRow < chunkRows) && (sKb < blocks);
+                    const float *asSrc = validS ? (chunkScales + std::size_t(sRow) * blocks + sKb) : chunkScales;
                     const std::uint32_t dstAddr = static_cast<std::uint32_t>(__cvta_generic_to_shared(&sc.aScale[buf][tid]));
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
                         :: "r"(dstAddr), "l"(asSrc), "r"(validS ? 4 : 0) : "memory");
@@ -908,7 +923,7 @@ namespace
             const bool useSerial = (!doSplit && p.orderedReducer != 0);
             const unsigned gc0 = block_n + c0, gc1 = block_n + c1;
             auto emitRow = [&](unsigned r, float v0, float v1) __attribute__((always_inline)) {
-                if (r < rows)
+                if (r < chunkRows)
                 {
                     dstBase[std::size_t(r) * n + gc0] = v0;
                     dstBase[std::size_t(r) * n + gc1] = v1;
@@ -1190,14 +1205,16 @@ namespace
         const unsigned tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
         const unsigned lane_row = lane >> 2u, kword = lane & 3u;
         const unsigned c_lo = kword * 2u, c_hi = c_lo + 1u;
-        const unsigned passes = (rows + 15u) >> 4u; // 1..3
         const auto *act_w = reinterpret_cast<const std::uint32_t *>(attnCodes);
         const std::size_t k_row_words = std::size_t(kOutGroups * kGroupBlocks) * 8u;
         const std::size_t k_row_blocks = std::size_t(kOutGroups * kGroupBlocks);
+        static_assert(kMaxRows <= 2u * kQ8RowChunk);
+        const unsigned allTiles = rows > kQ8RowChunk ? (2u * kTiles) : kTiles;
 
 #pragma unroll 1
-        for (unsigned tile = blockIdx.x; tile < kTiles; tile += gridDim.x)
+        for (unsigned flatTile = blockIdx.x; flatTile < allTiles; flatTile += gridDim.x)
         {
+            const unsigned tile = flatTile >= kTiles ? (flatTile - kTiles) : flatTile;
             const unsigned col0 = tile * 16u;
             const unsigned grp = tile >> 6u;
             const std::uint8_t *wRow0 = static_cast<const std::uint8_t *>(weight) + std::size_t(col0 + warp * 2u) * kWRowStrideBytes;
@@ -1261,13 +1278,16 @@ namespace
                                               (static_cast<std::uint32_t>(blk16_1[10u + kword * 2u]) << 16u);
                     const std::size_t a_off = grpWordOff + std::size_t(blk) * 8u + kword;
                     const std::size_t s_off = grpBlkOff + blk;
+                    const unsigned rowBase = flatTile >= kTiles ? kQ8RowChunk : 0u;
+                    const unsigned chunkRows = min(kQ8RowChunk, rows - rowBase);
+                    const unsigned passes = (chunkRows + 15u) >> 4u;
 
                     auto runPass4 = [&](unsigned firstRow, float &g00, float &g01, float &g02, float &g03,
                                         float &g10, float &g11, float &g12, float &g13, bool allowHi) __attribute__((always_inline)) {
-                        const unsigned live = min(rows - firstRow, 16u);
+                        const unsigned live = min(chunkRows - firstRow, 16u);
                         const bool has_hi = allowHi && (live > 8u);
-                        const unsigned r0 = firstRow + (lane_row < live ? lane_row : (live - 1u));
-                        const unsigned r1 = has_hi ? (firstRow + ((lane_row + 8u) < live ? (lane_row + 8u) : (live - 1u))) : r0;
+                        const unsigned r0 = rowBase + firstRow + (lane_row < live ? lane_row : (live - 1u));
+                        const unsigned r1 = has_hi ? (rowBase + firstRow + ((lane_row + 8u) < live ? (lane_row + 8u) : (live - 1u))) : r0;
                         const std::uint32_t a0 = __ldg(act_w + std::size_t(r0) * k_row_words + a_off);
                         const std::uint32_t a1 = has_hi ? __ldg(act_w + std::size_t(r1) * k_row_words + a_off) : 0u;
                         const std::uint32_t a2 = __ldg(act_w + std::size_t(r0) * k_row_words + a_off + 4u);
@@ -1324,8 +1344,11 @@ namespace
 
             // Ensure all warps finish reading sc.w before repurposing the union as sc.partials!
             __syncthreads();
+            const unsigned rowBase = flatTile >= kTiles ? kQ8RowChunk : 0u;
+            const unsigned chunkRows = min(kQ8RowChunk, rows - rowBase);
+            const unsigned passes = (chunkRows + 15u) >> 4u;
             auto putRow = [&](unsigned r, float v00, float v01, float v10, float v11) __attribute__((always_inline)) {
-                if (r < rows)
+                if (r < chunkRows)
                 {
                     sc.partials[r][warp][c_lo] = v00;
                     sc.partials[r][warp][c_hi] = v01;
@@ -1343,13 +1366,13 @@ namespace
             if (passes > 2u)
                 putRow(32u + lane_row, sum2[0][0], sum2[0][1], sum2[1][0], sum2[1][1]);
             __syncthreads();
-            for (unsigned idx = tid; idx < rows * 16u; idx += kThreads)
+            for (unsigned idx = tid; idx < chunkRows * 16u; idx += kThreads)
             {
                 const unsigned r = idx >> 4u, c = idx & 15u;
                 float acc = 0.0f;
 #pragma unroll
                 for (unsigned w = 0u; w < kWarps; ++w) acc = __fadd_rn(acc, sc.partials[r][w][c]);
-                output[std::size_t(r) * kOutWidth + col0 + c] = acc;
+                output[std::size_t(rowBase + r) * kOutWidth + col0 + c] = acc;
             }
             __syncthreads();
         }
@@ -1887,221 +1910,226 @@ namespace
             constexpr unsigned kImmaColsWarp = kImmaGroups * 8u;
             constexpr unsigned kImmaColsCta = kWarps * kImmaColsWarp;
             const unsigned colBlocks = n / kImmaColsCta;
-            const unsigned passes = (M + 15u) >> 4u; // 1..3
 #pragma unroll 1
-            for (unsigned cb = blockIdx.x; cb < colBlocks; cb += gridDim.x)
+            for (unsigned rowBase = 0u; rowBase < M; rowBase += kQ6RowChunk)
             {
-                const unsigned col_base = cb * kImmaColsCta + warp * kImmaColsWarp;
-                const unsigned col = col_base + (lane < kImmaColsWarp ? lane : 0u);
+                const unsigned chunkM = min(kQ6RowChunk, M - rowBase);
+                const unsigned passes = (chunkM + 15u) >> 4u; // 1..3
+#pragma unroll 1
+                for (unsigned cb = blockIdx.x; cb < colBlocks; cb += gridDim.x)
+                {
+                    const unsigned col_base = cb * kImmaColsCta + warp * kImmaColsWarp;
+                    const unsigned col = col_base + (lane < kImmaColsWarp ? lane : 0u);
 
-                auto ldCode = [&](unsigned blk) __attribute__((always_inline)) -> std::uint16_t {
-                    if constexpr (kImmaColsWarp < 32u)
-                    {
-                        if (lane >= kImmaColsWarp) return 0u;
-                    }
-                    std::uint16_t v;
-                    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(code_plane + std::size_t(blk) * n + col));
-                    return v;
-                };
-                auto ldSb = [&](unsigned sbIdx) __attribute__((always_inline)) -> std::uint16_t {
-                    if constexpr (kImmaColsWarp < 32u)
-                    {
-                        if (lane >= kImmaColsWarp) return 0u;
-                    }
-                    std::uint16_t v;
-                    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(sb_plane + std::size_t(sbIdx) * n + col));
-                    return v;
-                };
-                auto issue_pay_async = [&](unsigned blk, unsigned buf) __attribute__((always_inline)) {
-                    const std::size_t elem0 = std::size_t(blk) * n + col_base;
-                    const char *base = reinterpret_cast<const char *>(d_payload + elem0 * 24u);
-                    std::uint32_t *dst = sc.pay[warp][buf];
-                    if constexpr (kImmaColsWarp == 32u)
-                    {
-                        bk::cp_async_cg_16_zfill_128(dst + lane * 4u, base + std::size_t(lane) * 16u, 16);
-                        if (lane < 16u)
-                            bk::cp_async_cg_16_zfill_128(dst + (32u + lane) * 4u, base + std::size_t(32u + lane) * 16u, 16);
-                    }
-                    else
-                    {
-                        if (lane < 24u)
+                    auto ldCode = [&](unsigned blk) __attribute__((always_inline)) -> std::uint16_t {
+                        if constexpr (kImmaColsWarp < 32u)
+                        {
+                            if (lane >= kImmaColsWarp) return 0u;
+                        }
+                        std::uint16_t v;
+                        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(code_plane + std::size_t(blk) * n + col));
+                        return v;
+                    };
+                    auto ldSb = [&](unsigned sbIdx) __attribute__((always_inline)) -> std::uint16_t {
+                        if constexpr (kImmaColsWarp < 32u)
+                        {
+                            if (lane >= kImmaColsWarp) return 0u;
+                        }
+                        std::uint16_t v;
+                        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(sb_plane + std::size_t(sbIdx) * n + col));
+                        return v;
+                    };
+                    auto issue_pay_async = [&](unsigned blk, unsigned buf) __attribute__((always_inline)) {
+                        const std::size_t elem0 = std::size_t(blk) * n + col_base;
+                        const char *base = reinterpret_cast<const char *>(d_payload + elem0 * 24u);
+                        std::uint32_t *dst = sc.pay[warp][buf];
+                        if constexpr (kImmaColsWarp == 32u)
+                        {
                             bk::cp_async_cg_16_zfill_128(dst + lane * 4u, base + std::size_t(lane) * 16u, 16);
-                    }
-                    bk::cp_async_commit();
-                };
-
-                if (M <= 16u && lane < kImmaColsWarp)
-                {
-#pragma unroll 1
-                    for (unsigned r = 0u; r < M; ++r) sc.hi.tot[warp][r][lane] = 0.0f;
-                }
-
-                unsigned b = 0u, curBuf = 0u;
-                issue_pay_async(0u, 0u);
-                if (blocks_per_row > 1u) issue_pay_async(1u, 1u);
-                std::uint32_t codePack = static_cast<std::uint32_t>(ldCode(0u)) |
-                    (blocks_per_row > 1u ? (static_cast<std::uint32_t>(ldCode(1u)) << 16u) : 0u);
-                std::uint32_t sbPack = static_cast<std::uint32_t>(ldSb(0u)) |
-                    (blocks_per_row > 8u ? (static_cast<std::uint32_t>(ldSb(1u)) << 16u) : 0u);
-
-#pragma unroll 1
-                for (int split_index = 0; split_index < kb; ++split_index)
-                {
-                    const unsigned b_end = min(blocks_per_row, static_cast<unsigned>(split_index + 1) * blocks_per_split);
-                    float acc0[kImmaGroups][4] = {};
-                    if (M > 16u)
-                    {
-                        if (lane < kImmaColsWarp)
-                        {
-#pragma unroll 1
-                            for (unsigned r = 16u; r < M; ++r) sc.hi.accHi[warp][r - 16u][lane] = 0.0f;
+                            if (lane < 16u)
+                                bk::cp_async_cg_16_zfill_128(dst + (32u + lane) * 4u, base + std::size_t(32u + lane) * 16u, 16);
                         }
-                        __syncwarp();
-                    }
-#pragma unroll 1
-                    for (; b < b_end; ++b)
-                    {
-                        const std::uint16_t cur_code = static_cast<std::uint16_t>(codePack & 0xFFFFu);
-                        const std::uint16_t cur_sb = static_cast<std::uint16_t>(sbPack & 0xFFFFu);
-                        const unsigned nxt2Buf = (curBuf == 0u) ? 2u : (curBuf - 1u);
-                        if (b + 2u < blocks_per_row) { issue_pay_async(b + 2u, nxt2Buf); bk::cp_async_wait<2>(); }
-                        else if (b + 1u < blocks_per_row) bk::cp_async_wait<1>();
-                        else bk::cp_async_wait<0>();
-                        __syncwarp();
-
-                        codePack >>= 16u;
-                        if (b + 2u < blocks_per_row) codePack |= (static_cast<std::uint32_t>(ldCode(b + 2u)) << 16u);
-                        if ((b & 7u) == 7u && (b + 1u) < blocks_per_row)
+                        else
                         {
-                            sbPack >>= 16u;
-                            if (b + 9u < blocks_per_row) sbPack |= (static_cast<std::uint32_t>(ldSb((b + 9u) >> 3u)) << 16u);
+                            if (lane < 24u)
+                                bk::cp_async_cg_16_zfill_128(dst + lane * 4u, base + std::size_t(lane) * 16u, 16);
+                        }
+                        bk::cp_async_commit();
+                    };
+
+                    if (chunkM <= 16u && lane < kImmaColsWarp)
+                    {
+#pragma unroll 1
+                        for (unsigned r = 0u; r < chunkM; ++r) sc.hi.tot[warp][r][lane] = 0.0f;
+                    }
+
+                    unsigned b = 0u, curBuf = 0u;
+                    issue_pay_async(0u, 0u);
+                    if (blocks_per_row > 1u) issue_pay_async(1u, 1u);
+                    std::uint32_t codePack = static_cast<std::uint32_t>(ldCode(0u)) |
+                        (blocks_per_row > 1u ? (static_cast<std::uint32_t>(ldCode(1u)) << 16u) : 0u);
+                    std::uint32_t sbPack = static_cast<std::uint32_t>(ldSb(0u)) |
+                        (blocks_per_row > 8u ? (static_cast<std::uint32_t>(ldSb(1u)) << 16u) : 0u);
+
+#pragma unroll 1
+                    for (int split_index = 0; split_index < kb; ++split_index)
+                    {
+                        const unsigned b_end = min(blocks_per_row, static_cast<unsigned>(split_index + 1) * blocks_per_split);
+                        float acc0[kImmaGroups][4] = {};
+                        if (chunkM > 16u)
+                        {
+                            if (lane < kImmaColsWarp)
+                            {
+#pragma unroll 1
+                                for (unsigned r = 16u; r < chunkM; ++r) sc.hi.accHi[warp][r - 16u][lane] = 0.0f;
+                            }
+                            __syncwarp();
+                        }
+#pragma unroll 1
+                        for (; b < b_end; ++b)
+                        {
+                            const std::uint16_t cur_code = static_cast<std::uint16_t>(codePack & 0xFFFFu);
+                            const std::uint16_t cur_sb = static_cast<std::uint16_t>(sbPack & 0xFFFFu);
+                            const unsigned nxt2Buf = (curBuf == 0u) ? 2u : (curBuf - 1u);
+                            if (b + 2u < blocks_per_row) { issue_pay_async(b + 2u, nxt2Buf); bk::cp_async_wait<2>(); }
+                            else if (b + 1u < blocks_per_row) bk::cp_async_wait<1>();
+                            else bk::cp_async_wait<0>();
+                            __syncwarp();
+
+                            codePack >>= 16u;
+                            if (b + 2u < blocks_per_row) codePack |= (static_cast<std::uint32_t>(ldCode(b + 2u)) << 16u);
+                            if ((b & 7u) == 7u && (b + 1u) < blocks_per_row)
+                            {
+                                sbPack >>= 16u;
+                                if (b + 9u < blocks_per_row) sbPack |= (static_cast<std::uint32_t>(ldSb((b + 9u) >> 3u)) << 16u);
+                            }
+
+                            const auto ds_mine = native_quantised_dual_scales_rn<8>(cur_sb, cur_code);
+                            const std::uint32_t *const w_pay = sc.pay[warp][curBuf];
+                            const unsigned a_off = b * 8u + kword;
+
+#pragma unroll 1
+                            for (unsigned pass = 0u; pass < passes; ++pass)
+                            {
+                                const unsigned firstRow = pass * 16u;
+                                const unsigned r0 = firstRow + lane_row;
+                                const unsigned r1 = r0 + 8u;
+                                const unsigned r0c = rowBase + (r0 < chunkM ? r0 : (chunkM - 1u));
+                                const unsigned r1c = rowBase + (r1 < chunkM ? r1 : (chunkM - 1u));
+                                const std::uint32_t a0 = __ldg(act_w + std::size_t(r0c) * k_words + a_off);
+                                const std::uint32_t a1 = (r1 < chunkM) ? __ldg(act_w + std::size_t(r1c) * k_words + a_off) : 0u;
+                                const std::uint32_t a2 = __ldg(act_w + std::size_t(r0c) * k_words + a_off + 4u);
+                                const std::uint32_t a3 = (r1 < chunkM) ? __ldg(act_w + std::size_t(r1c) * k_words + a_off + 4u) : 0u;
+                                const float sa0 = __ldg(a.denseScales + std::size_t(r0c) * blocks_per_row + b);
+                                const float sa1 = (r1 < chunkM) ? __ldg(a.denseScales + std::size_t(r1c) * blocks_per_row + b) : 0.0f;
+
+#pragma unroll
+                                for (unsigned g = 0u; g < kImmaGroups; ++g)
+                                {
+                                    const unsigned ciw = g * 8u + lane_row;
+                                    const std::uint32_t rawW = w_pay[ciw * 6u + kword];
+                                    const uint2 qh2 = *reinterpret_cast<const uint2 *>(w_pay + ciw * 6u + 4u);
+                                    const std::uint32_t qhl = (qh2.x >> (kword * 8u)) & 0xFFu;
+                                    const std::uint32_t qhh = (qh2.y >> (kword * 8u)) & 0xFFu;
+                                    const std::uint32_t b0 = __vsub4((rawW & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhl), 0x20202020u);
+                                    const std::uint32_t b1 = __vsub4(((rawW >> 4u) & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhh), 0x20202020u);
+                                    int dl[4], dh[4];
+                                    immaM16N8K32(dl, a0, a1, a2, a3, b0, 0u);
+                                    immaM16N8K32(dh, a0, a1, a2, a3, 0u, b1);
+                                    const int s0i = static_cast<int>(g * 8u + c_lo);
+                                    const int s1i = static_cast<int>(g * 8u + c_hi);
+                                    const float d0l = __shfl_sync(0xffffffffu, ds_mine.low,  s0i);
+                                    const float d0h = __shfl_sync(0xffffffffu, ds_mine.high, s0i);
+                                    const float d1l = __shfl_sync(0xffffffffu, ds_mine.low,  s1i);
+                                    const float d1h = __shfl_sync(0xffffffffu, ds_mine.high, s1i);
+                                    const float c00 = device_native_quantised_contract::dualScaleBlock(dl[0], dh[0], d0l, d0h, sa0);
+                                    const float c01 = device_native_quantised_contract::dualScaleBlock(dl[1], dh[1], d1l, d1h, sa0);
+                                    const float c10 = (r1 < chunkM) ? device_native_quantised_contract::dualScaleBlock(dl[2], dh[2], d0l, d0h, sa1) : 0.0f;
+                                    const float c11 = (r1 < chunkM) ? device_native_quantised_contract::dualScaleBlock(dl[3], dh[3], d1l, d1h, sa1) : 0.0f;
+                                    if (pass == 0u)
+                                    {
+                                        acc0[g][0] = __fadd_rn(acc0[g][0], c00);
+                                        acc0[g][1] = __fadd_rn(acc0[g][1], c01);
+                                        acc0[g][2] = __fadd_rn(acc0[g][2], c10);
+                                        acc0[g][3] = __fadd_rn(acc0[g][3], c11);
+                                    }
+                                    else
+                                    {
+                                        if (r0 < chunkM)
+                                        {
+                                            sc.hi.accHi[warp][r0 - 16u][g * 8u + c_lo] = __fadd_rn(sc.hi.accHi[warp][r0 - 16u][g * 8u + c_lo], c00);
+                                            sc.hi.accHi[warp][r0 - 16u][g * 8u + c_hi] = __fadd_rn(sc.hi.accHi[warp][r0 - 16u][g * 8u + c_hi], c01);
+                                        }
+                                        if (r1 < chunkM)
+                                        {
+                                            sc.hi.accHi[warp][r1 - 16u][g * 8u + c_lo] = __fadd_rn(sc.hi.accHi[warp][r1 - 16u][g * 8u + c_lo], c10);
+                                            sc.hi.accHi[warp][r1 - 16u][g * 8u + c_hi] = __fadd_rn(sc.hi.accHi[warp][r1 - 16u][g * 8u + c_hi], c11);
+                                        }
+                                    }
+                                    asm volatile("" ::: "memory");
+                                }
+                            }
+                            curBuf = (curBuf == 2u) ? 0u : (curBuf + 1u);
+                            __syncwarp();
                         }
 
-                        const auto ds_mine = native_quantised_dual_scales_rn<8>(cur_sb, cur_code);
-                        const std::uint32_t *const w_pay = sc.pay[warp][curBuf];
-                        const unsigned a_off = b * 8u + kword;
-
-#pragma unroll 1
-                        for (unsigned pass = 0u; pass < passes; ++pass)
+                        if (chunkM <= 16u)
                         {
-                            const unsigned firstRow = pass * 16u;
-                            const unsigned r0 = firstRow + lane_row;
-                            const unsigned r1 = r0 + 8u;
-                            const unsigned r0c = r0 < M ? r0 : (M - 1u);
-                            const unsigned r1c = r1 < M ? r1 : (M - 1u);
-                            const std::uint32_t a0 = __ldg(act_w + std::size_t(r0c) * k_words + a_off);
-                            const std::uint32_t a1 = (r1 < M) ? __ldg(act_w + std::size_t(r1c) * k_words + a_off) : 0u;
-                            const std::uint32_t a2 = __ldg(act_w + std::size_t(r0c) * k_words + a_off + 4u);
-                            const std::uint32_t a3 = (r1 < M) ? __ldg(act_w + std::size_t(r1c) * k_words + a_off + 4u) : 0u;
-                            const float sa0 = __ldg(a.denseScales + std::size_t(r0c) * blocks_per_row + b);
-                            const float sa1 = (r1 < M) ? __ldg(a.denseScales + std::size_t(r1c) * blocks_per_row + b) : 0.0f;
-
 #pragma unroll
                             for (unsigned g = 0u; g < kImmaGroups; ++g)
                             {
-                                const unsigned ciw = g * 8u + lane_row;
-                                const std::uint32_t rawW = w_pay[ciw * 6u + kword];
-                                const uint2 qh2 = *reinterpret_cast<const uint2 *>(w_pay + ciw * 6u + 4u);
-                                const std::uint32_t qhl = (qh2.x >> (kword * 8u)) & 0xFFu;
-                                const std::uint32_t qhh = (qh2.y >> (kword * 8u)) & 0xFFu;
-                                const std::uint32_t b0 = __vsub4((rawW & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhl), 0x20202020u);
-                                const std::uint32_t b1 = __vsub4(((rawW >> 4u) & 0x0F0F0F0Fu) | dpExpandQ6HighByte(qhh), 0x20202020u);
-                                int dl[4], dh[4];
-                                immaM16N8K32(dl, a0, a1, a2, a3, b0, 0u);
-                                immaM16N8K32(dh, a0, a1, a2, a3, 0u, b1);
-                                const int s0i = static_cast<int>(g * 8u + c_lo);
-                                const int s1i = static_cast<int>(g * 8u + c_hi);
-                                const float d0l = __shfl_sync(0xffffffffu, ds_mine.low,  s0i);
-                                const float d0h = __shfl_sync(0xffffffffu, ds_mine.high, s0i);
-                                const float d1l = __shfl_sync(0xffffffffu, ds_mine.low,  s1i);
-                                const float d1h = __shfl_sync(0xffffffffu, ds_mine.high, s1i);
-                                const float c00 = device_native_quantised_contract::dualScaleBlock(dl[0], dh[0], d0l, d0h, sa0);
-                                const float c01 = device_native_quantised_contract::dualScaleBlock(dl[1], dh[1], d1l, d1h, sa0);
-                                const float c10 = (r1 < M) ? device_native_quantised_contract::dualScaleBlock(dl[2], dh[2], d0l, d0h, sa1) : 0.0f;
-                                const float c11 = (r1 < M) ? device_native_quantised_contract::dualScaleBlock(dl[3], dh[3], d1l, d1h, sa1) : 0.0f;
-                                if (pass == 0u)
+                                if (lane_row < chunkM)
                                 {
-                                    acc0[g][0] = __fadd_rn(acc0[g][0], c00);
-                                    acc0[g][1] = __fadd_rn(acc0[g][1], c01);
-                                    acc0[g][2] = __fadd_rn(acc0[g][2], c10);
-                                    acc0[g][3] = __fadd_rn(acc0[g][3], c11);
+                                    sc.hi.tot[warp][lane_row][g * 8u + c_lo] = __fadd_rn(sc.hi.tot[warp][lane_row][g * 8u + c_lo], __fmul_rn(1.0f, acc0[g][0]));
+                                    sc.hi.tot[warp][lane_row][g * 8u + c_hi] = __fadd_rn(sc.hi.tot[warp][lane_row][g * 8u + c_hi], __fmul_rn(1.0f, acc0[g][1]));
                                 }
-                                else
+                                if (lane_row + 8u < chunkM)
                                 {
-                                    if (r0 < M)
-                                    {
-                                        sc.hi.accHi[warp][r0 - 16u][g * 8u + c_lo] = __fadd_rn(sc.hi.accHi[warp][r0 - 16u][g * 8u + c_lo], c00);
-                                        sc.hi.accHi[warp][r0 - 16u][g * 8u + c_hi] = __fadd_rn(sc.hi.accHi[warp][r0 - 16u][g * 8u + c_hi], c01);
-                                    }
-                                    if (r1 < M)
-                                    {
-                                        sc.hi.accHi[warp][r1 - 16u][g * 8u + c_lo] = __fadd_rn(sc.hi.accHi[warp][r1 - 16u][g * 8u + c_lo], c10);
-                                        sc.hi.accHi[warp][r1 - 16u][g * 8u + c_hi] = __fadd_rn(sc.hi.accHi[warp][r1 - 16u][g * 8u + c_hi], c11);
-                                    }
+                                    sc.hi.tot[warp][lane_row + 8u][g * 8u + c_lo] = __fadd_rn(sc.hi.tot[warp][lane_row + 8u][g * 8u + c_lo], __fmul_rn(1.0f, acc0[g][2]));
+                                    sc.hi.tot[warp][lane_row + 8u][g * 8u + c_hi] = __fadd_rn(sc.hi.tot[warp][lane_row + 8u][g * 8u + c_hi], __fmul_rn(1.0f, acc0[g][3]));
                                 }
-                                asm volatile("" ::: "memory");
                             }
                         }
-                        curBuf = (curBuf == 2u) ? 0u : (curBuf + 1u);
-                        __syncwarp();
-                    }
-
-                    if (M <= 16u)
-                    {
-#pragma unroll
-                        for (unsigned g = 0u; g < kImmaGroups; ++g)
+                        else
                         {
-                            if (lane_row < M)
+#pragma unroll
+                            for (unsigned g = 0u; g < kImmaGroups; ++g)
                             {
-                                sc.hi.tot[warp][lane_row][g * 8u + c_lo] = __fadd_rn(sc.hi.tot[warp][lane_row][g * 8u + c_lo], __fmul_rn(1.0f, acc0[g][0]));
-                                sc.hi.tot[warp][lane_row][g * 8u + c_hi] = __fadd_rn(sc.hi.tot[warp][lane_row][g * 8u + c_hi], __fmul_rn(1.0f, acc0[g][1]));
+                                const unsigned gc0 = col_base + g * 8u + c_lo;
+                                const unsigned gc1 = col_base + g * 8u + c_hi;
+                                float *d00 = a.logits + std::size_t(rowBase + lane_row) * n + gc0;
+                                float *d01 = a.logits + std::size_t(rowBase + lane_row) * n + gc1;
+                                float *d10 = a.logits + std::size_t(rowBase + lane_row + 8u) * n + gc0;
+                                float *d11 = a.logits + std::size_t(rowBase + lane_row + 8u) * n + gc1;
+                                *d00 = __fadd_rn(split_index == 0 ? 0.0f : *d00, __fmul_rn(1.0f, acc0[g][0]));
+                                *d01 = __fadd_rn(split_index == 0 ? 0.0f : *d01, __fmul_rn(1.0f, acc0[g][1]));
+                                *d10 = __fadd_rn(split_index == 0 ? 0.0f : *d10, __fmul_rn(1.0f, acc0[g][2]));
+                                *d11 = __fadd_rn(split_index == 0 ? 0.0f : *d11, __fmul_rn(1.0f, acc0[g][3]));
                             }
-                            if (lane_row + 8u < M)
+                            __syncwarp();
+                            if (lane < kImmaColsWarp)
                             {
-                                sc.hi.tot[warp][lane_row + 8u][g * 8u + c_lo] = __fadd_rn(sc.hi.tot[warp][lane_row + 8u][g * 8u + c_lo], __fmul_rn(1.0f, acc0[g][2]));
-                                sc.hi.tot[warp][lane_row + 8u][g * 8u + c_hi] = __fadd_rn(sc.hi.tot[warp][lane_row + 8u][g * 8u + c_hi], __fmul_rn(1.0f, acc0[g][3]));
+#pragma unroll 1
+                                for (unsigned r = 16u; r < chunkM; ++r)
+                                {
+                                    float *dst = a.logits + std::size_t(rowBase + r) * n + col;
+                                    *dst = __fadd_rn(split_index == 0 ? 0.0f : *dst, __fmul_rn(1.0f, sc.hi.accHi[warp][r - 16u][lane]));
+                                }
                             }
                         }
                     }
-                    else
+                    if (chunkM <= 16u)
                     {
-#pragma unroll
-                        for (unsigned g = 0u; g < kImmaGroups; ++g)
-                        {
-                            const unsigned gc0 = col_base + g * 8u + c_lo;
-                            const unsigned gc1 = col_base + g * 8u + c_hi;
-                            float *d00 = a.logits + std::size_t(lane_row) * n + gc0;
-                            float *d01 = a.logits + std::size_t(lane_row) * n + gc1;
-                            float *d10 = a.logits + std::size_t(lane_row + 8u) * n + gc0;
-                            float *d11 = a.logits + std::size_t(lane_row + 8u) * n + gc1;
-                            *d00 = __fadd_rn(split_index == 0 ? 0.0f : *d00, __fmul_rn(1.0f, acc0[g][0]));
-                            *d01 = __fadd_rn(split_index == 0 ? 0.0f : *d01, __fmul_rn(1.0f, acc0[g][1]));
-                            *d10 = __fadd_rn(split_index == 0 ? 0.0f : *d10, __fmul_rn(1.0f, acc0[g][2]));
-                            *d11 = __fadd_rn(split_index == 0 ? 0.0f : *d11, __fmul_rn(1.0f, acc0[g][3]));
-                        }
                         __syncwarp();
                         if (lane < kImmaColsWarp)
                         {
 #pragma unroll 1
-                            for (unsigned r = 16u; r < M; ++r)
-                            {
-                                float *dst = a.logits + std::size_t(r) * n + col;
-                                *dst = __fadd_rn(split_index == 0 ? 0.0f : *dst, __fmul_rn(1.0f, sc.hi.accHi[warp][r - 16u][lane]));
-                            }
+                            for (unsigned r = 0u; r < chunkM; ++r)
+                                a.logits[std::size_t(rowBase + r) * n + col] = sc.hi.tot[warp][r][lane];
                         }
                     }
+                    __syncthreads();
                 }
-                if (M <= 16u)
-                {
-                    __syncwarp();
-                    if (lane < kImmaColsWarp)
-                    {
-#pragma unroll 1
-                        for (unsigned r = 0u; r < M; ++r)
-                            a.logits[std::size_t(r) * n + col] = sc.hi.tot[warp][r][lane];
-                    }
-                }
-                __syncthreads();
             }
         }
 #else
@@ -2153,89 +2181,94 @@ namespace
         const unsigned colTiles = (groups + 7u) / 8u;
         const unsigned g = lane >> 2u, t4 = lane & 3u;
 
-        auto loadSlab = [&](unsigned slab, unsigned buf) __attribute__((always_inline)) {
-            const unsigned blk0 = slab * 4u;
-            const unsigned totalU2 = 4u * numBanks * 32u;
-            for (unsigned idx = tid; idx < totalU2; idx += kThreads)
-            {
-                const unsigned b = idx / (numBanks * 32u);
-                const unsigned rem = idx % (numBanks * 32u);
-                const unsigned bank = rem >> 5u, l = rem & 31u;
-                sc.codes[buf][b][bank][l] = __ldg(gCodes + (std::size_t(bank) * 128u + blk0 + b) * 32u + l);
-            }
-            const unsigned totalSc = 4u * numBanks * 8u;
-            for (unsigned idx = tid; idx < totalSc; idx += kThreads)
-            {
-                const unsigned b = idx / (numBanks * 8u);
-                const unsigned rem = idx % (numBanks * 8u);
-                const unsigned bank = rem >> 3u, r = rem & 7u;
-                sc.scales[buf][b][bank][r] = __ldg(gScales + (std::size_t(bank) * 128u + blk0 + b) * 8u + r);
-            }
-        };
+#pragma unroll 1
+        for (unsigned bankBase = 0u; bankBase < numBanks; bankBase += kHeadBankChunk)
+        {
+            const unsigned chunkBanks = min(kHeadBankChunk, numBanks - bankBase);
+            auto loadSlab = [&](unsigned slab, unsigned buf) __attribute__((always_inline)) {
+                const unsigned blk0 = slab * 4u;
+                const unsigned totalU2 = 4u * chunkBanks * 32u;
+                for (unsigned idx = tid; idx < totalU2; idx += kThreads)
+                {
+                    const unsigned b = idx / (chunkBanks * 32u);
+                    const unsigned rem = idx % (chunkBanks * 32u);
+                    const unsigned bank = rem >> 5u, l = rem & 31u;
+                    sc.codes[buf][b][bank][l] = __ldg(gCodes + (std::size_t(bankBase + bank) * 128u + blk0 + b) * 32u + l);
+                }
+                const unsigned totalSc = 4u * chunkBanks * 8u;
+                for (unsigned idx = tid; idx < totalSc; idx += kThreads)
+                {
+                    const unsigned b = idx / (chunkBanks * 8u);
+                    const unsigned rem = idx % (chunkBanks * 8u);
+                    const unsigned bank = rem >> 3u, r = rem & 7u;
+                    sc.scales[buf][b][bank][r] = __ldg(gScales + (std::size_t(bankBase + bank) * 128u + blk0 + b) * 8u + r);
+                }
+            };
 
 #pragma unroll 1
-        for (unsigned tile = blockIdx.x; tile < colTiles; tile += gridDim.x)
-        {
-            const unsigned group = tile * 8u + warp;
-            const bool active = group < groups;
-            float sum[kMaxHeadBanks][4] = {};
-            loadSlab(0u, 0u);
-            __syncthreads();
-#pragma unroll 1
-            for (unsigned slab = 0u; slab < 32u; ++slab)
+            for (unsigned tile = blockIdx.x; tile < colTiles; tile += gridDim.x)
             {
-                const unsigned buf = slab & 1u;
-                if (slab + 1u < 32u) loadSlab(slab + 1u, buf ^ 1u);
+                const unsigned group = tile * 8u + warp;
+                const bool active = group < groups;
+                float sum[kHeadBankChunk][4] = {};
+                loadSlab(0u, 0u);
+                __syncthreads();
+#pragma unroll 1
+                for (unsigned slab = 0u; slab < 32u; ++slab)
+                {
+                    const unsigned buf = slab & 1u;
+                    if (slab + 1u < 32u) loadSlab(slab + 1u, buf ^ 1u);
+                    if (active)
+                    {
+                        const std::size_t blkBase = std::size_t(group) * 128u + slab * 4u;
+                        const auto *wCodes = plane.codes + blkBase * 512u + 16u * lane;
+                        const auto *wScales = reinterpret_cast<const std::uint8_t *>(plane.scales) + blkBase * 32u + 16u * g;
+                        const uint4 s4 = draft_head::issue(wScales);
+                        uint4 curC = draft_head::issue(wCodes);
+#pragma unroll 1
+                        for (int b = 0; b < 4; ++b)
+                        {
+                            const uint4 nxtC = (b + 1 < 4) ? draft_head::issue(wCodes + 512 * (b + 1)) : make_uint4(0u, 0u, 0u, 0u);
+                            const unsigned pair = b == 0 ? s4.x : b == 1 ? s4.y : b == 2 ? s4.z : s4.w;
+                            const float w0 = draft_head::halfOf(pair & 0xffffu), w1 = draft_head::halfOf(pair >> 16u);
+#pragma unroll
+                            for (unsigned bank = 0u; bank < kHeadBankChunk; ++bank)
+                            {
+                                if (bank >= chunkBanks) break;
+                                const uint2 x = sc.codes[buf][b][bank][lane];
+                                int dot[4];
+                                immaM16N8K32(dot, curC.x, curC.y, curC.z, curC.w, x.x, x.y);
+                                const float2 s2 = *reinterpret_cast<const float2 *>(&sc.scales[buf][b][bank][2u * t4]);
+                                sum[bank][0] = fmaf(static_cast<float>(dot[0]), s2.x * w0, sum[bank][0]);
+                                sum[bank][1] = fmaf(static_cast<float>(dot[1]), s2.y * w0, sum[bank][1]);
+                                sum[bank][2] = fmaf(static_cast<float>(dot[2]), s2.x * w1, sum[bank][2]);
+                                sum[bank][3] = fmaf(static_cast<float>(dot[3]), s2.y * w1, sum[bank][3]);
+                                asm volatile("" ::: "memory");
+                            }
+                            curC = nxtC;
+                        }
+                    }
+                    __syncthreads();
+                }
                 if (active)
                 {
-                    const std::size_t blkBase = std::size_t(group) * 128u + slab * 4u;
-                    const auto *wCodes = plane.codes + blkBase * 512u + 16u * lane;
-                    const auto *wScales = reinterpret_cast<const std::uint8_t *>(plane.scales) + blkBase * 32u + 16u * g;
-                    const uint4 s4 = draft_head::issue(wScales);
-                    uint4 curC = draft_head::issue(wCodes);
-#pragma unroll 1
-                    for (int b = 0; b < 4; ++b)
-                    {
-                        const uint4 nxtC = (b + 1 < 4) ? draft_head::issue(wCodes + 512 * (b + 1)) : make_uint4(0u, 0u, 0u, 0u);
-                        const unsigned pair = b == 0 ? s4.x : b == 1 ? s4.y : b == 2 ? s4.z : s4.w;
-                        const float w0 = draft_head::halfOf(pair & 0xffffu), w1 = draft_head::halfOf(pair >> 16u);
+                    const int col0 = static_cast<int>(group * 16u + g);
+                    const int col1 = col0 + 8;
 #pragma unroll
-                        for (unsigned bank = 0u; bank < kMaxHeadBanks; ++bank)
+                    for (unsigned bank = 0u; bank < kHeadBankChunk; ++bank)
+                    {
+                        if (bank >= chunkBanks) break;
+                        const unsigned r0 = (bankBase + bank) * 8u + 2u * t4, r1 = r0 + 1u;
+                        if (r0 < M)
                         {
-                            if (bank >= numBanks) break;
-                            const uint2 x = sc.codes[buf][b][bank][lane];
-                            int dot[4];
-                            immaM16N8K32(dot, curC.x, curC.y, curC.z, curC.w, x.x, x.y);
-                            const float2 s2 = *reinterpret_cast<const float2 *>(&sc.scales[buf][b][bank][2u * t4]);
-                            sum[bank][0] = fmaf(static_cast<float>(dot[0]), s2.x * w0, sum[bank][0]);
-                            sum[bank][1] = fmaf(static_cast<float>(dot[1]), s2.y * w0, sum[bank][1]);
-                            sum[bank][2] = fmaf(static_cast<float>(dot[2]), s2.x * w1, sum[bank][2]);
-                            sum[bank][3] = fmaf(static_cast<float>(dot[3]), s2.y * w1, sum[bank][3]);
-                            asm volatile("" ::: "memory");
+                            if (col0 < plane.columns) a.logits[std::size_t(r0) * plane.columns + col0] = sum[bank][0];
+                            if (col1 < plane.columns) a.logits[std::size_t(r0) * plane.columns + col1] = sum[bank][2];
                         }
-                        curC = nxtC;
-                    }
-                }
-                __syncthreads();
-            }
-            if (active)
-            {
-                const int col0 = static_cast<int>(group * 16u + g);
-                const int col1 = col0 + 8;
-#pragma unroll
-                for (unsigned bank = 0u; bank < kMaxHeadBanks; ++bank)
-                {
-                    if (bank >= numBanks) break;
-                    const unsigned r0 = bank * 8u + 2u * t4, r1 = r0 + 1u;
-                    if (r0 < M)
-                    {
-                        if (col0 < plane.columns) a.logits[std::size_t(r0) * plane.columns + col0] = sum[bank][0];
-                        if (col1 < plane.columns) a.logits[std::size_t(r0) * plane.columns + col1] = sum[bank][2];
-                    }
-                    if (r1 < M)
-                    {
-                        if (col0 < plane.columns) a.logits[std::size_t(r1) * plane.columns + col0] = sum[bank][1];
-                        if (col1 < plane.columns) a.logits[std::size_t(r1) * plane.columns + col1] = sum[bank][3];
+                        if (r1 < M)
+                        {
+                            if (col0 < plane.columns) a.logits[std::size_t(r1) * plane.columns + col0] = sum[bank][1];
+                            if (col1 < plane.columns) a.logits[std::size_t(r1) * plane.columns + col1] = sum[bank][3];
+                        }
                     }
                 }
             }
@@ -2273,130 +2306,138 @@ namespace
             const unsigned groups = (columns + 15u) / 16u;
             const unsigned warpStride = gridDim.x * kWarps;
 
-            sc.work.embedding[warp][lane] = make_uint2(0u, 0u);
-            if (t < 64u) sc.work.embeddingScale[t >> 3u][t & 7u] = 0.0f;
-            __syncthreads();
 #pragma unroll 1
-            for (unsigned req = 0u; req < a.requests; ++req)
+            for (unsigned reqBase = 0u; reqBase < a.requests; reqBase += kMarkovReqChunk)
             {
-                if (row >= hdr.depth[req]) continue;
-                const int token = row == 0u ? a.anchor[req] : a.proposal[req * a.proposals + row - 1u];
-                if (token < 0 || token >= a.vocab) __trap();
-                const float value = w1Column(a, token, static_cast<int>(t));
-                if (!blockIdx.x && a.requests == 1u) a.markovW1Out[t] = value;
-                float scale;
-                const int code = draft_head::roundBlock(value, scale);
-                reinterpret_cast<std::int8_t *>(&sc.work.embedding[warp][4u * req + ((lane & 15u) >> 2u)])[(lane & 3u) + ((lane >> 4u) << 2u)] =
-                    static_cast<std::int8_t>(code);
-                if (!lane) sc.work.embeddingScale[warp][req] = scale * draft_head::kPerScaleUnit;
-            }
-            __syncthreads();
+                const unsigned reqChunk = min(kMarkovReqChunk, a.requests - reqBase);
+                sc.work.embedding[warp][lane] = make_uint2(0u, 0u);
+                if (t < 64u) sc.work.embeddingScale[t >> 3u][t & 7u] = 0.0f;
+                __syncthreads();
+#pragma unroll 1
+                for (unsigned reqLocal = 0u; reqLocal < reqChunk; ++reqLocal)
+                {
+                    const unsigned req = reqBase + reqLocal;
+                    if (row >= hdr.depth[req]) continue;
+                    const int token = row == 0u ? a.anchor[req] : a.proposal[req * a.proposals + row - 1u];
+                    if (token < 0 || token >= a.vocab) __trap();
+                    const float value = w1Column(a, token, static_cast<int>(t));
+                    if (!blockIdx.x && a.requests == 1u) a.markovW1Out[t] = value;
+                    float scale;
+                    const int code = draft_head::roundBlock(value, scale);
+                    reinterpret_cast<std::int8_t *>(&sc.work.embedding[warp][4u * reqLocal + ((lane & 15u) >> 2u)])[(lane & 3u) + ((lane >> 4u) << 2u)] =
+                        static_cast<std::int8_t>(code);
+                    if (!lane) sc.work.embeddingScale[warp][reqLocal] = scale * draft_head::kPerScaleUnit;
+                }
+                __syncthreads();
 
-            CudaArgmaxPair best[2] = {{-FLT_MAX, INT_MAX}, {-FLT_MAX, INT_MAX}};
-            unsigned group = blockIdx.x * kWarps + warp;
+                CudaArgmaxPair best[2] = {{-FLT_MAX, INT_MAX}, {-FLT_MAX, INT_MAX}};
+                unsigned group = blockIdx.x * kWarps + warp;
 
-            auto accumPair = [&](const uint4 &c0, const uint4 &c1, unsigned p0, unsigned p1, int block0, float (&sum)[4]) __attribute__((always_inline)) {
-                auto stepOne = [&](const uint4 &w, unsigned pair, int blk) __attribute__((always_inline)) {
-                    const uint2 x = sc.work.embedding[blk][lane];
-                    int dot[4];
-                    immaM16N8K32(dot, w.x, w.y, w.z, w.w, x.x, x.y);
-                    const float w0 = draft_head::halfOf(pair & 0xffffu), w1 = draft_head::halfOf(pair >> 16u);
-                    const float s0 = sc.work.embeddingScale[blk][r0];
-                    const float s1 = sc.work.embeddingScale[blk][r1];
-                    sum[0] = fmaf(static_cast<float>(dot[0]), s0 * w0, sum[0]);
-                    sum[1] = fmaf(static_cast<float>(dot[1]), s1 * w0, sum[1]);
-                    sum[2] = fmaf(static_cast<float>(dot[2]), s0 * w1, sum[2]);
-                    sum[3] = fmaf(static_cast<float>(dot[3]), s1 * w1, sum[3]);
+                auto accumPair = [&](const uint4 &c0, const uint4 &c1, unsigned p0, unsigned p1, int block0, float (&sum)[4]) __attribute__((always_inline)) {
+                    auto stepOne = [&](const uint4 &w, unsigned pair, int blk) __attribute__((always_inline)) {
+                        const uint2 x = sc.work.embedding[blk][lane];
+                        int dot[4];
+                        immaM16N8K32(dot, w.x, w.y, w.z, w.w, x.x, x.y);
+                        const float w0 = draft_head::halfOf(pair & 0xffffu), w1 = draft_head::halfOf(pair >> 16u);
+                        const float s0 = sc.work.embeddingScale[blk][r0];
+                        const float s1 = sc.work.embeddingScale[blk][r1];
+                        sum[0] = fmaf(static_cast<float>(dot[0]), s0 * w0, sum[0]);
+                        sum[1] = fmaf(static_cast<float>(dot[1]), s1 * w0, sum[1]);
+                        sum[2] = fmaf(static_cast<float>(dot[2]), s0 * w1, sum[2]);
+                        sum[3] = fmaf(static_cast<float>(dot[3]), s1 * w1, sum[3]);
+                    };
+                    stepOne(c0, p0, block0);
+                    stepOne(c1, p1, block0 + 1);
                 };
-                stepOne(c0, p0, block0);
-                stepOne(c1, p1, block0 + 1);
-            };
 
 #pragma unroll 1
-            for (; group < groups; group += warpStride)
-            {
-                float sum[4] = {};
-                const std::size_t baseBlk = std::size_t(group) * 8u;
-                const auto *wCodes = a.markovW2Plane.codes + baseBlk * 512u + 16u * lane;
-                const auto *wScales = reinterpret_cast<const std::uint8_t *>(a.markovW2Plane.scales) + baseBlk * 32u + 16u * g;
-                const uint4 sLo = draft_head::issue(wScales);
-                const uint4 sHi = draft_head::issue(wScales + 4 * 32);
-                uint4 cA = draft_head::issue(wCodes);
-                uint4 cB = draft_head::issue(wCodes + 512);
-                uint4 cC = draft_head::issue(wCodes + 2 * 512);
-                uint4 cD = draft_head::issue(wCodes + 3 * 512);
-                accumPair(cA, cB, sLo.x, sLo.y, 0, sum);
-                cA = draft_head::issue(wCodes + 4 * 512);
-                cB = draft_head::issue(wCodes + 5 * 512);
-                accumPair(cC, cD, sLo.z, sLo.w, 2, sum);
-                cC = draft_head::issue(wCodes + 6 * 512);
-                cD = draft_head::issue(wCodes + 7 * 512);
-                accumPair(cA, cB, sHi.x, sHi.y, 4, sum);
-                accumPair(cC, cD, sHi.z, sHi.w, 6, sum);
+                for (; group < groups; group += warpStride)
+                {
+                    float sum[4] = {};
+                    const std::size_t baseBlk = std::size_t(group) * 8u;
+                    const auto *wCodes = a.markovW2Plane.codes + baseBlk * 512u + 16u * lane;
+                    const auto *wScales = reinterpret_cast<const std::uint8_t *>(a.markovW2Plane.scales) + baseBlk * 32u + 16u * g;
+                    const uint4 sLo = draft_head::issue(wScales);
+                    const uint4 sHi = draft_head::issue(wScales + 4 * 32);
+                    uint4 cA = draft_head::issue(wCodes);
+                    uint4 cB = draft_head::issue(wCodes + 512);
+                    uint4 cC = draft_head::issue(wCodes + 2 * 512);
+                    uint4 cD = draft_head::issue(wCodes + 3 * 512);
+                    accumPair(cA, cB, sLo.x, sLo.y, 0, sum);
+                    cA = draft_head::issue(wCodes + 4 * 512);
+                    cB = draft_head::issue(wCodes + 5 * 512);
+                    accumPair(cC, cD, sLo.z, sLo.w, 2, sum);
+                    cC = draft_head::issue(wCodes + 6 * 512);
+                    cD = draft_head::issue(wCodes + 7 * 512);
+                    accumPair(cA, cB, sHi.x, sHi.y, 4, sum);
+                    accumPair(cC, cD, sHi.z, sHi.w, 6, sum);
 
-                const unsigned c0 = group * 16u + g, c1 = c0 + 8u;
-                if (r0 < a.requests && row < hdr.depth[r0])
-                {
-                    float *const logits0 = a.logits + std::size_t(hdr.off[r0] + row) * columns;
-                    if (c0 < columns)
+                    const unsigned req0 = reqBase + r0, req1 = reqBase + r1;
+                    const unsigned c0 = group * 16u + g, c1 = c0 + 8u;
+                    if (r0 < reqChunk && row < hdr.depth[req0])
                     {
-                        if (a.requests == 1u) a.markovBiasOut[c0] = sum[0];
-                        const float v = __fadd_rn(logits0[c0], sum[0]);
-                        logits0[c0] = v;
-                        if (argmax_better(v, static_cast<int>(c0), best[0].value, best[0].index)) best[0] = {v, static_cast<int>(c0)};
+                        float *const logits0 = a.logits + std::size_t(hdr.off[req0] + row) * columns;
+                        if (c0 < columns)
+                        {
+                            if (a.requests == 1u) a.markovBiasOut[c0] = sum[0];
+                            const float v = __fadd_rn(logits0[c0], sum[0]);
+                            logits0[c0] = v;
+                            if (argmax_better(v, static_cast<int>(c0), best[0].value, best[0].index)) best[0] = {v, static_cast<int>(c0)};
+                        }
+                        if (c1 < columns)
+                        {
+                            if (a.requests == 1u) a.markovBiasOut[c1] = sum[2];
+                            const float v = __fadd_rn(logits0[c1], sum[2]);
+                            logits0[c1] = v;
+                            if (argmax_better(v, static_cast<int>(c1), best[0].value, best[0].index)) best[0] = {v, static_cast<int>(c1)};
+                        }
                     }
-                    if (c1 < columns)
+                    if (r1 < reqChunk && row < hdr.depth[req1])
                     {
-                        if (a.requests == 1u) a.markovBiasOut[c1] = sum[2];
-                        const float v = __fadd_rn(logits0[c1], sum[2]);
-                        logits0[c1] = v;
-                        if (argmax_better(v, static_cast<int>(c1), best[0].value, best[0].index)) best[0] = {v, static_cast<int>(c1)};
+                        float *const logits1 = a.logits + std::size_t(hdr.off[req1] + row) * columns;
+                        if (c0 < columns)
+                        {
+                            const float v = __fadd_rn(logits1[c0], sum[1]);
+                            logits1[c0] = v;
+                            if (argmax_better(v, static_cast<int>(c0), best[1].value, best[1].index)) best[1] = {v, static_cast<int>(c0)};
+                        }
+                        if (c1 < columns)
+                        {
+                            const float v = __fadd_rn(logits1[c1], sum[3]);
+                            logits1[c1] = v;
+                            if (argmax_better(v, static_cast<int>(c1), best[1].value, best[1].index)) best[1] = {v, static_cast<int>(c1)};
+                        }
                     }
                 }
-                if (r1 < a.requests && row < hdr.depth[r1])
-                {
-                    float *const logits1 = a.logits + std::size_t(hdr.off[r1] + row) * columns;
-                    if (c0 < columns)
-                    {
-                        const float v = __fadd_rn(logits1[c0], sum[1]);
-                        logits1[c0] = v;
-                        if (argmax_better(v, static_cast<int>(c0), best[1].value, best[1].index)) best[1] = {v, static_cast<int>(c0)};
-                    }
-                    if (c1 < columns)
-                    {
-                        const float v = __fadd_rn(logits1[c1], sum[3]);
-                        logits1[c1] = v;
-                        if (argmax_better(v, static_cast<int>(c1), best[1].value, best[1].index)) best[1] = {v, static_cast<int>(c1)};
-                    }
-                }
-            }
 
 #pragma unroll
-            for (unsigned k = 0u; k < 2u; ++k)
+                for (unsigned k = 0u; k < 2u; ++k)
 #pragma unroll
-                for (int stride = 16; stride >= 4; stride >>= 1)
+                    for (int stride = 16; stride >= 4; stride >>= 1)
+                    {
+                        const float ov = __shfl_xor_sync(0xffffffffu, best[k].value, stride);
+                        const int oi = __shfl_xor_sync(0xffffffffu, best[k].index, stride);
+                        if (argmax_better(ov, oi, best[k].value, best[k].index)) best[k] = {ov, oi};
+                    }
+                if (lane < 4u)
                 {
-                    const float ov = __shfl_xor_sync(0xffffffffu, best[k].value, stride);
-                    const int oi = __shfl_xor_sync(0xffffffffu, best[k].index, stride);
-                    if (argmax_better(ov, oi, best[k].value, best[k].index)) best[k] = {ov, oi};
+                    sc.work.warpValues[2u * lane][warp] = best[0].value;
+                    sc.work.warpIds[2u * lane][warp] = best[0].index;
+                    sc.work.warpValues[2u * lane + 1u][warp] = best[1].value;
+                    sc.work.warpIds[2u * lane + 1u][warp] = best[1].index;
                 }
-            if (lane < 4u)
-            {
-                sc.work.warpValues[2u * lane][warp] = best[0].value;
-                sc.work.warpIds[2u * lane][warp] = best[0].index;
-                sc.work.warpValues[2u * lane + 1u][warp] = best[1].value;
-                sc.work.warpIds[2u * lane + 1u][warp] = best[1].index;
-            }
-            __syncthreads();
-            if (t < a.requests)
-            {
-                CudaArgmaxPair reqBest{-FLT_MAX, INT_MAX};
+                __syncthreads();
+                if (t < reqChunk)
+                {
+                    CudaArgmaxPair reqBest{-FLT_MAX, INT_MAX};
 #pragma unroll
-                for (unsigned w = 0u; w < kWarps; ++w)
-                    if (argmax_better(sc.work.warpValues[t][w], sc.work.warpIds[t][w], reqBest.value, reqBest.index))
-                        reqBest = {sc.work.warpValues[t][w], sc.work.warpIds[t][w]};
-                a.partialIds[std::size_t(t) * gridDim.x + blockIdx.x] = reqBest.index;
-                a.partialValues[std::size_t(t) * gridDim.x + blockIdx.x] = reqBest.value;
+                    for (unsigned w = 0u; w < kWarps; ++w)
+                        if (argmax_better(sc.work.warpValues[t][w], sc.work.warpIds[t][w], reqBest.value, reqBest.index))
+                            reqBest = {sc.work.warpValues[t][w], sc.work.warpIds[t][w]};
+                    a.partialIds[std::size_t(reqBase + t) * gridDim.x + blockIdx.x] = reqBest.index;
+                    a.partialValues[std::size_t(reqBase + t) * gridDim.x + blockIdx.x] = reqBest.value;
+                }
+                __syncthreads();
             }
             gridSync();
             {

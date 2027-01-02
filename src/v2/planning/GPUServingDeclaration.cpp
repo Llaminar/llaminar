@@ -25,7 +25,8 @@ std::uint32_t computeServingBodyRows(
     std::uint32_t seats,
     std::uint32_t most_drafts,
     bool mixed_block_verify,
-    std::optional<std::uint32_t> graph_body_budget) noexcept
+    std::optional<std::uint32_t> graph_body_budget,
+    std::uint32_t counted_decode_min) noexcept
 {
     const std::uint32_t hw_cap = std::min(gpuServingKernelRows(profile), serving_step::kMaxBodyRows);
     const std::uint32_t eff_seats = std::max(1u, seats);
@@ -36,10 +37,16 @@ std::uint32_t computeServingBodyRows(
     if (graph_body_budget)
     {
         const auto decodeBodiesFor = [&](std::uint32_t candidate) -> std::uint64_t {
-            if (mixed_block_verify) return std::min<std::uint64_t>(demand, candidate);
+            const serving_step::BodyLimits lim{eff_seats, candidate, 0u, 0u, 0u, 0u, mixed_block_verify ? 1u : 0u, counted_decode_min};
+            if (mixed_block_verify)
+            {
+                const std::uint32_t max_m = serving_step::mostMixedRows(lim, most_drafts);
+                if (!counted_decode_min) return max_m;
+                return std::min(max_m, counted_decode_min - 1u) + (max_m >= counted_decode_min ? 1u : 0u);
+            }
             std::uint64_t count = 0u;
             for (std::uint32_t width = 1u; width <= most_drafts + 1u; ++width)
-                count += std::min<std::uint32_t>(eff_seats, candidate / width);
+                count += serving_step::exactDecodeRequests(lim, width) + (serving_step::hasCountedDecodeBody(lim, width) ? 1u : 0u);
             return count;
         };
         while (rows > min_rows && decodeBodiesFor(rows) > *graph_body_budget)

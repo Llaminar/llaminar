@@ -97,9 +97,10 @@ struct Server
     CUDAServingWindowDevice device;
     GPUServingSession session;
     std::map<std::uint64_t, Heard> heard;
-    static GPUServingGeometry recording(GPUServingGeometry g, bool logits, bool tier)
+    static GPUServingGeometry recording(GPUServingGeometry g, bool logits, bool tier, std::uint32_t counted_decode_min = 0u)
     {
         g.records_logits = logits;
+        g.counted_decode_min = counted_decode_min;
         if (tier) { g.staging_pages = 3; g.away_pages = 200; }
         return g;
     }
@@ -108,8 +109,9 @@ struct Server
     bool permits = false; ///< Whether paced requests get outputs, a few at a time.
     long cached = 0; ///< Prompt tokens that came from the index.
     Server(IWorkerGPUContext &context, std::uint32_t seats, std::uint32_t frames, std::uint32_t steps, KVStorageFormat format = KVStorageFormat::FP16,
-           std::optional<std::uint32_t> checkpoints = {}, bool logits = false, IServingLowerTier *tier = nullptr, std::uint32_t drafts = 0, bool uses_states = true, int layers = kLayers)
-        : model(context), geometry(recording(geometryOf(seats, frames, format, drafts, layers), logits, tier)), memory(prepare(context, checkpoints, uses_states)),
+           std::optional<std::uint32_t> checkpoints = {}, bool logits = false, IServingLowerTier *tier = nullptr, std::uint32_t drafts = 0, bool uses_states = true, int layers = kLayers,
+           std::uint32_t counted_decode_min = 0u)
+        : model(context), geometry(recording(geometryOf(seats, frames, format, drafts, layers), logits, tier, counted_decode_min)), memory(prepare(context, checkpoints, uses_states)),
           device(geometry, context, memory, codecs(), model, bank.get()), session(device, 100, steps, tier)
     {
     }
@@ -615,6 +617,50 @@ TEST_F(Test__CUDAServingWindowDevice, StartupCalibrationProducesValidLedgerAndCl
         }
         calibrated.session.end();
         EXPECT_EQ(calibrated.device.freeFrames(), 64u);
+    });
+}
+
+/** @test Counted decode bodies collapse 4..12 row bodies into one device-counted graph with bit-identical tokens & logits (Issue #163 Stage 2). */
+TEST_F(Test__CUDAServingWindowDevice, CountedDecodeBodiesMatchExactBodiesBitwise)
+{
+    onDevice([](IWorkerGPUContext &context) {
+        std::mt19937 random(919);
+        std::vector<ServingBatchRequest> requests;
+        for (std::uint64_t id = 1; id <= 24; ++id)
+        {
+            auto r = randomRequest(id, random);
+            r.record_logit_digests = true;
+            requests.push_back(std::move(r));
+        }
+        std::string error;
+
+        Server exact(context, 12, 192, 8, KVStorageFormat::FP16, {}, true, nullptr, 0, false, kLayers, 0u);
+        Server counted(context, 12, 192, 8, KVStorageFormat::FP16, {}, true, nullptr, 0, false, kLayers, 4u);
+        EXPECT_EQ(exact.model.bodies, 12 + 5);
+        EXPECT_EQ(counted.model.bodies, 4 + 5) << "rows 4..12 must collapse into one counted decode body";
+
+        for (const auto &r : requests)
+        {
+            ASSERT_NE(exact.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+            ASSERT_NE(counted.session.submit(r, error), ServingSubmissionOutcome::Refused) << error;
+        }
+        exact.finish();
+        counted.finish();
+        ASSERT_EQ(exact.session.failure(), "");
+        ASSERT_EQ(counted.session.failure(), "");
+
+        for (const auto &r : requests)
+        {
+            SCOPED_TRACE("request " + std::to_string(r.id));
+            EXPECT_EQ(counted.heard.at(r.id).tokens, exact.heard.at(r.id).tokens);
+            EXPECT_EQ(counted.heard.at(r.id).finish, exact.heard.at(r.id).finish);
+            ASSERT_EQ(counted.logits.at(r.id).size(), exact.logits.at(r.id).size());
+            EXPECT_EQ(std::memcmp(counted.logits.at(r.id).data(), exact.logits.at(r.id).data(),
+                exact.logits.at(r.id).size() * sizeof(float)), 0);
+        }
+        exact.session.end();
+        counted.session.end();
+        EXPECT_EQ(counted.device.freeFrames(), 192u);
     });
 }
 } // namespace

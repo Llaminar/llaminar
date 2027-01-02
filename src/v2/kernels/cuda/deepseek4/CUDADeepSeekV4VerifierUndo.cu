@@ -32,6 +32,26 @@ namespace
         verifier_undo::save(u, row, static_cast<unsigned>(position), seat);
     }
 
+    /** @brief One block per layer saves only the device-counted live non-anchor rows (1..*liveRows). */
+    __global__ void saveVerifierRowsCounted(const VerifierUndoLayer *layers, const std::int32_t *positions, const std::uint32_t *seats,
+        const std::uint8_t *reqFirst, unsigned seatCount, unsigned maxRows, unsigned perSeatRows, const std::uint32_t *liveRows)
+    {
+        const unsigned live = *liveRows;
+        if (!live || live > maxRows) __trap();
+        const VerifierUndoLayer u = layers[blockIdx.x];
+        const unsigned checkWidth = reqFirst ? (serving_step::kMaxDrafts + 1u) : perSeatRows;
+        if (!u.saved || !u.valid(checkWidth)) __trap();
+#pragma unroll 1
+        for (unsigned row = 0u; row < live; ++row)
+        {
+            if (reqFirst && row == static_cast<unsigned>(reqFirst[row])) continue;
+            const int position = positions[row];
+            const unsigned seat = seats ? (reqFirst ? seats[row] : seats[row / perSeatRows]) : 0u;
+            if (position < 0 || seat >= seatCount) __trap();
+            verifier_undo::save(u, row, static_cast<unsigned>(position), seat);
+        }
+    }
+
     /** @brief Block b restores layer b. Counts outside their ranges stop the device: the transaction would publish a wrong state. */
     __global__ void restoreVerifierRows(const VerifierUndoLayer *layers, unsigned maximumRows, const std::int32_t *executedRows, const std::int32_t *committedRows)
     {
@@ -74,6 +94,7 @@ namespace
         const float *streams;
         float *slice; ///< bank + ordinal * hidden; rows are layers * hidden apart.
         unsigned rows, hc, hidden, pitch;
+        const std::uint32_t *liveRows;
     };
     /** @brief One thread per row and column. The streams are added in their order, as the HC write does. */
     __global__ void observeVerifierRows(TapeArguments a)
@@ -87,9 +108,27 @@ namespace
         for (unsigned lane = 1; lane < a.hc; ++lane) sum = __fadd_rn(sum, x[std::size_t(lane) * a.hidden]);
         a.slice[row * a.pitch + column] = __fdiv_rn(sum, float(a.hc));
     }
+    /** @brief Persistent column-wide observer for device-counted live rows (hidden/256 blocks, zero idle blocks). */
+    __global__ void observeVerifierRowsCounted(TapeArguments a)
+    {
+        const unsigned live = *a.liveRows;
+        if (!live || live > a.rows) __trap();
+        const std::size_t column = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (column >= a.hidden) return;
+#pragma unroll 1
+        for (unsigned row = 0u; row < live; ++row)
+        {
+            const float *const x = a.streams + std::size_t(row) * a.hc * a.hidden + column;
+            float sum = x[0];
+#pragma unroll 1
+            for (unsigned lane = 1; lane < a.hc; ++lane) sum = __fadd_rn(sum, x[std::size_t(lane) * a.hidden]);
+            a.slice[std::size_t(row) * a.pitch + column] = __fdiv_rn(sum, float(a.hc));
+        }
+    }
 }
 
-void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, std::span<float> bank, int layers, int ordinal, void *stream)
+void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, std::span<float> bank, int layers, int ordinal, void *stream,
+    const std::uint32_t *liveRows)
 {
     const auto native = static_cast<cudaStream_t>(stream);
     const auto cells = static_cast<std::size_t>(rows > 0 ? rows : 0) * static_cast<std::size_t>(hidden > 0 ? hidden : 0);
@@ -99,8 +138,11 @@ void recordVerifierRowsTape(const float *streams, int rows, int hc, int hidden, 
         !native || native == cudaStreamLegacy || native == cudaStreamPerThread || !(last <= begin || end <= first))
         throw std::invalid_argument("DeepSeek-V4 verifier rows tape: wrong bank size, ordinal, stream or overlapping memory");
     const TapeArguments a{streams, bank.data() + static_cast<std::size_t>(ordinal) * hidden, static_cast<unsigned>(rows), static_cast<unsigned>(hc),
-        static_cast<unsigned>(hidden), static_cast<unsigned>(layers) * static_cast<unsigned>(hidden)};
-    observeVerifierRows<<<static_cast<unsigned>((cells + 255u) / 256u), 256, 0, native>>>(a);
+        static_cast<unsigned>(hidden), static_cast<unsigned>(layers) * static_cast<unsigned>(hidden), liveRows};
+    if (liveRows)
+        observeVerifierRowsCounted<<<static_cast<unsigned>((static_cast<std::size_t>(hidden) + 255u) / 256u), 256, 0, native>>>(a);
+    else
+        observeVerifierRows<<<static_cast<unsigned>((cells + 255u) / 256u), 256, 0, native>>>(a);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier rows tape could not be recorded");
 }
 
@@ -118,17 +160,18 @@ struct VerifierSaveProgram::Impl
     const std::uint32_t *seats;
     const std::uint8_t *reqFirst;
     unsigned layers, rows, seatCount, perSeatRows;
+    const std::uint32_t *liveRows;
 };
 
 VerifierSaveProgram VerifierSaveProgram::prepare(DeviceId device, const VerifierUndoLayer *table, std::size_t layers, const std::int32_t *positions, unsigned rows,
-    const std::uint32_t *seats, unsigned seatCount, unsigned perSeatRows, const std::uint8_t *reqFirst)
+    const std::uint32_t *seats, unsigned seatCount, unsigned perSeatRows, const std::uint8_t *reqFirst, const std::uint32_t *liveRows)
 {
     const unsigned width = perSeatRows ? perSeatRows : rows;
     if (!device.is_cuda() || !table || reinterpret_cast<std::uintptr_t>(table) % 8u || !layers || !positions || !rows ||
         rows > serving_step::kMaxBodyRows || !seatCount || (!seats && (seatCount != 1u || width != rows || reqFirst != nullptr)) ||
         width == 0u || width > rows || rows % width != 0u)
         throw std::invalid_argument("DeepSeek-V4 verifier save: no descriptors, no position words, wrong seats or a wrong number of rows");
-    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, seats, reqFirst, static_cast<unsigned>(layers), rows, seatCount, width}));
+    return VerifierSaveProgram(std::make_shared<const Impl>(Impl{table, positions, seats, reqFirst, static_cast<unsigned>(layers), rows, seatCount, width, liveRows}));
 }
 
 void VerifierSaveProgram::record(void *stream) const
@@ -136,7 +179,10 @@ void VerifierSaveProgram::record(void *stream) const
     const auto native = static_cast<cudaStream_t>(stream);
     if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread)
         throw std::invalid_argument("DeepSeek-V4 verifier save requires the stream of its forward");
-    saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->reqFirst, impl_->seatCount, impl_->rows, impl_->perSeatRows);
+    if (impl_->liveRows)
+        saveVerifierRowsCounted<<<impl_->layers, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->reqFirst, impl_->seatCount, impl_->rows, impl_->perSeatRows, impl_->liveRows);
+    else
+        saveVerifierRows<<<impl_->layers * impl_->rows, 256, 0, native>>>(impl_->table, impl_->positions, impl_->seats, impl_->reqFirst, impl_->seatCount, impl_->rows, impl_->perSeatRows);
     if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 verifier save could not be recorded");
 }
 

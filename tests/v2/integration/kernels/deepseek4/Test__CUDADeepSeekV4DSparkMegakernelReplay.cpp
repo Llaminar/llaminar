@@ -280,7 +280,7 @@ struct SyntheticDSparkFixture
     static constexpr int kVocab = 32768;
     static constexpr int kNoiseToken = 7;
     static constexpr int kContextLimit = 512;
-    static constexpr int kSeats = 8;
+    static constexpr int kSeats = 12;
     static constexpr int kExpertPool = 8;
 
     bool headIsQ6K = true;
@@ -1167,6 +1167,64 @@ TEST(CUDADeepSeekV4DSparkMegakernelReplay, QuantizedAndFloatingEmbeddingIngress)
             const auto *row = reinterpret_cast<const std::uint16_t *>(table.data() + static_cast<std::size_t>(tok) * kH * sizeof(std::uint16_t));
             return fp16ToFloat(row[col]);
         });
+    }
+}
+
+/**
+ * @test 12 concurrent serving requests (`M = 48` ragged and `M = 60` full rows, crossing the 40-row / 8-req
+ *       chunk boundaries) in one single-launch cooperative megakernel graph match solo P=1 bitwise (0 ULP)
+ *       on both Q6_K and INT8 head planes (Issue #163).
+ */
+TEST(CUDADeepSeekV4DSparkMegakernelReplay, TwelveRequestsSixtyRowsBatchInvarianceQ6KAndInt8)
+{
+    int count = 0;
+    check(cudaGetDeviceCount(&count));
+    ASSERT_GT(count, 0) << "native CUDA integration requires an actual device";
+    check(cudaSetDevice(0));
+    initializeCUDAHardwareMetadata();
+
+    const std::array<std::int32_t, 12> frontiers{17, 145, 63, 211, 5, 128, 309, 94, 41, 199, 256, 77};
+    const std::array<std::int32_t, 12> anchors{101, 4099, 12345, 29001, 777, 16384, 24577, 32000, 1337, 8193, 20001, 27777};
+    const std::array<std::uint32_t, 12> seats{11u, 2u, 9u, 0u, 6u, 1u, 10u, 3u, 8u, 5u, 4u, 7u};
+
+    for (const bool headIsQ6K : {true, false})
+    {
+        SCOPED_TRACE(headIsQ6K ? "head=Q6_K" : "head=INT8");
+        CapturedGraph initCap;
+        SyntheticDSparkFixture fx(headIsQ6K, initCap.stream);
+
+        MegaHarness solo(fx, 1, headIsQ6K ? 401u : 411u, true);
+        MegaHarness batch12(fx, 12, headIsQ6K ? 402u : 412u, true);
+        ASSERT_EQ(batch12.capturedNodes, 1u);
+        ASSERT_EQ(batch12.capturedNodeType, cudaGraphNodeTypeKernel);
+
+        std::array<std::array<MegaHarness::Outputs, 6>, 12> soloRef;
+        for (int r = 0; r < 12; ++r)
+        {
+            const std::array<std::int32_t, 1> f1{frontiers[static_cast<std::size_t>(r)]};
+            const std::array<std::int32_t, 1> a1{anchors[static_cast<std::size_t>(r)]};
+            const std::array<std::uint32_t, 1> s1{seats[static_cast<std::size_t>(r)]};
+            for (const std::uint32_t d : {2u, 4u, 5u})
+            {
+                const std::array<std::uint32_t, 1> d1{d};
+                soloRef[static_cast<std::size_t>(r)][d] = solo.run(f1, a1, s1, d1, 0x5A);
+            }
+        }
+
+        struct Case { const char *name; std::array<std::uint32_t, 12> depths; };
+        const std::array<Case, 2> cases{{
+            {"ragged_12req_M48", {5u, 4u, 2u, 5u, 4u, 5u, 2u, 5u, 4u, 5u, 2u, 5u}},
+            {"full_12req_M60",   {5u, 5u, 5u, 5u, 5u, 5u, 5u, 5u, 5u, 5u, 5u, 5u}},
+        }};
+        for (const auto &tc : cases)
+        {
+            const auto out = batch12.run(frontiers, anchors, seats, tc.depths, 0xA5);
+            for (int r = 0; r < 12; ++r)
+            {
+                const std::uint32_t d = tc.depths[static_cast<std::size_t>(r)];
+                expectBitwiseSeatMatch(soloRef[static_cast<std::size_t>(r)][d], out, r, batch12.proposals, d, tc.name);
+            }
+        }
     }
 }
 } // namespace llaminar2::test

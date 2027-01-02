@@ -132,6 +132,7 @@ struct State
     std::uint32_t block_drafts;             ///< As in BodyLimits.
     std::uint32_t batched_block_drafts;     ///< Non-zero when a block drafter (DSpark) batches up to mostRequests(l, 1) requests in one graph.
     std::uint32_t mixed_block_verify;       ///< As in BodyLimits: heterogeneous verification widths packed into total-row bodies 1..most_body_rows.
+    std::uint32_t counted_decode_min;       ///< As in BodyLimits: 0 = exact per-row decode bodies; >=2 = collapse >= counted_decode_min into one device-counted body.
     std::uint32_t confidence_scheduled;     ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
     std::uint32_t cost_target_base_us;      ///< Runtime-calibrated target-forward fixed overhead (us); 0 uses synthetic replay default.
     std::uint32_t cost_target_row_us;       ///< Runtime-calibrated target-forward marginal cost per live row up to knee (us).
@@ -518,14 +519,42 @@ struct BodyLimits
     std::uint32_t block_drafts;
     std::uint32_t batched_block_drafts = 0u;
     std::uint32_t mixed_block_verify = 0u;
+    /**
+     * Zero: every decode row count 1..most_rows has its own exact body.
+     * Else (>= 2): decode bodies below counted_decode_min stay exact; all row counts in [counted_decode_min .. max]
+     * collapse into one device-counted body reading Window::rows (Issue #163 Stage 2).
+     */
+    std::uint32_t counted_decode_min = 0u;
     SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : 2u; }
 };
 SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s)
 {
-    return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts, s.mixed_block_verify};
+    return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts, s.mixed_block_verify, s.counted_decode_min};
 }
 /** @return Requests of the largest body with @p width rows for each. */
 SERVING_PAGE_RULE std::uint32_t mostRequests(const BodyLimits &l, std::uint32_t width) { return l.seats < l.most_rows / width ? l.seats : l.most_rows / width; }
+/** @return Exact (non-counted) decode body count for uniform @p width rows per request. */
+SERVING_PAGE_RULE std::uint32_t exactDecodeRequests(const BodyLimits &l, std::uint32_t width)
+{
+    const std::uint32_t most = mostRequests(l, width);
+    if (!l.counted_decode_min) return most;
+    const std::uint32_t exact = (l.counted_decode_min - 1u) / width;
+    return most < exact ? most : exact;
+}
+/** @return Whether uniform @p width decode needs one counted wide body covering rows >= counted_decode_min. */
+SERVING_PAGE_RULE bool hasCountedDecodeBody(const BodyLimits &l, std::uint32_t width)
+{
+    return l.counted_decode_min && mostRequests(l, width) > exactDecodeRequests(l, width);
+}
+/** @return Plain (width=1) decode bodies placed before prompt pieces. */
+SERVING_PAGE_RULE std::uint32_t plainDecodeBodyCount(const BodyLimits &l)
+{
+    const std::uint32_t exact = exactDecodeRequests(l, 1u);
+    // In mixed_block_verify with counted_decode_min, one single counted mixed body handles all total_rows >= counted_decode_min
+    // (including width=1 turns with rows >= counted_decode_min), so no duplicate counted plain body is needed.
+    if (l.mixed_block_verify && l.counted_decode_min) return exact;
+    return exact + (hasCountedDecodeBody(l, 1u) ? 1u : 0u);
+}
 /** @return Maximum total live rows of a zero-padding mixed-width verification body. */
 SERVING_PAGE_RULE std::uint32_t mostMixedRows(const BodyLimits &l, std::uint32_t drafts)
 {
@@ -1436,10 +1465,10 @@ struct Window
     std::uint32_t repeats, repeat_seat[kMaxSeats]; ///< Requests that got an output in this turn and look for repetitions.
     float draft_confidence[kMaxSeats * kMaxDrafts]; ///< Raw DSpark confidence logits copied from drafter before cross-request scheduling.
 };
-/** @return Bodies of a session without a predictor: one row of 1 to mostRequests() requests, then pieces of leastPiece() rows, twice as many and so on. */
+/** @return Bodies of a session without a predictor: plain decode bodies, then pieces of leastPiece() rows, twice as many and so on. */
 SERVING_PAGE_RULE std::uint32_t plainBodyCount(const BodyLimits &l)
 {
-    std::uint32_t count = mostRequests(l, 1u);
+    std::uint32_t count = plainDecodeBodyCount(l);
     for (std::uint32_t rows = l.leastPiece(); rows <= l.most_chunk_rows; rows *= 2) ++count;
     return count;
 }
@@ -1449,10 +1478,16 @@ SERVING_PAGE_RULE std::uint32_t modelBodyCount(const BodyLimits &l, std::uint32_
     std::uint32_t count = plainBodyCount(l);
     if (l.mixed_block_verify)
     {
-        const std::uint32_t plain_decode = mostRequests(l, 1u), max_mixed = mostMixedRows(l, drafts);
-        return count + (max_mixed > plain_decode ? max_mixed - plain_decode : 0u);
+        const std::uint32_t plain_decode = plainDecodeBodyCount(l), max_mixed = mostMixedRows(l, drafts);
+        if (!l.counted_decode_min)
+            return count + (max_mixed > plain_decode ? max_mixed - plain_decode : 0u);
+        const std::uint32_t exact_max = max_mixed < l.counted_decode_min - 1u ? max_mixed : l.counted_decode_min - 1u;
+        const std::uint32_t extra_exact = exact_max > plain_decode ? exact_max - plain_decode : 0u;
+        const std::uint32_t counted = max_mixed >= l.counted_decode_min ? 1u : 0u;
+        return count + extra_exact + counted;
     }
-    for (std::uint32_t width = 2u; width <= drafts + 1u; ++width) count += mostRequests(l, width);
+    for (std::uint32_t width = 2u; width <= drafts + 1u; ++width)
+        count += exactDecodeRequests(l, width) + (hasCountedDecodeBody(l, width) ? 1u : 0u);
     return count;
 }
 /** @return Bodies of a session: those of the model, then the predictor for 1 to mostDrafting() requests, and its KV for the rows of each body of the model. */
@@ -1466,14 +1501,20 @@ SERVING_PAGE_RULE std::uint32_t caseCount(const State &s) { return bodyCount(bod
 /** @return The body for one token of @p requests requests and @p drafts drafts of each (uniform-width mode). */
 SERVING_PAGE_RULE std::uint32_t decodeBody(const State &s, std::uint32_t requests, std::uint32_t drafts)
 {
-    return requests - 1u + (drafts ? modelBodyCount(bodyLimits(s), drafts - 1u) : 0u);
+    const auto l = bodyLimits(s);
+    const std::uint32_t width = drafts + 1u;
+    const std::uint32_t exact = exactDecodeRequests(l, width);
+    const std::uint32_t slot = requests <= exact ? (requests - 1u) : exact;
+    return slot + (drafts ? modelBodyCount(l, drafts - 1u) : 0u);
 }
 /** @return The model body for @p total_rows live rows packed across heterogeneous requests (mixed_block_verify mode). */
 SERVING_PAGE_RULE std::uint32_t mixedDecodeBody(const State &s, std::uint32_t total_rows)
 {
     const auto l = bodyLimits(s);
-    const std::uint32_t plain_decode = mostRequests(l, 1u);
+    const std::uint32_t plain_decode = plainDecodeBodyCount(l);
     if (total_rows <= plain_decode) return total_rows - 1u;
+    if (l.counted_decode_min && total_rows >= l.counted_decode_min)
+        return plainBodyCount(l) + (l.counted_decode_min - 1u - plain_decode);
     return plainBodyCount(l) + (total_rows - plain_decode - 1u);
 }
 /** @return The predictor for one draft of @p requests requests, or for all drafts of one. */
@@ -1490,7 +1531,7 @@ SERVING_PAGE_RULE std::uint32_t followingBody(const State &s, std::uint32_t body
 SERVING_PAGE_RULE std::uint32_t pieceBody(const BodyLimits &l, std::uint32_t rows)
 {
     if (rows <= 1u && !l.counted_pieces) return 0u;
-    std::uint32_t body = mostRequests(l, 1u);
+    std::uint32_t body = plainDecodeBodyCount(l);
     for (std::uint32_t size = l.leastPiece(); size < rows; size *= 2u) ++body;
     return body;
 }

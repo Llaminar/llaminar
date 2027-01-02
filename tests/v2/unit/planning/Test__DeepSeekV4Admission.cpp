@@ -293,7 +293,20 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     EXPECT_EQ(session->cards, 2u);
     EXPECT_EQ(session->most_body_rows, 4u) << "dynamically computed from seats * (1 + drafts)";
     EXPECT_EQ(session->mostRows(), 4u);
+    EXPECT_EQ(session->counted_decode_min, deepseek4::decode_flow::PreAttentionRowsSchedule::kMaxRows + 1u);
     EXPECT_EQ(session->refusal(), "");
+    // With seats=16 on TP2 Hopper, counted_decode_min=9 collapses 16 plain decode bodies into 9 (8 exact + 1 counted).
+    {
+        auto cards16 = cardsWith(64 * GiB, 40 * GiB, false);
+        for (auto &c : cards16) c.gpu_serving_request->seats = 16;
+        const auto plan16 = MemoryPlanner::plan(profile, cards16);
+        const auto s16 = plan16.gpuServing();
+        ASSERT_TRUE(s16);
+        EXPECT_EQ(s16->most_body_rows, 16u);
+        EXPECT_EQ(s16->counted_decode_min, 9u);
+        EXPECT_EQ(serving_step::plainDecodeBodyCount(s16->bodyLimits()), 9u);
+        EXPECT_LT(serving_step::modelBodyCount(s16->bodyLimits(), 0u), 16u + 5u);
+    }
     const auto state = profile.deepseek_v4->withIndexerStorage(deepseek4::indexerStorage(deepseek4::CountedRoutedArithmetic::GroupedBF16)).servingState();
     EXPECT_EQ(session->pages.sections.size(), state.sections.size());
     EXPECT_EQ(session->state_spans, state.regions.size());
@@ -400,6 +413,10 @@ TEST(DeepSeekV4Admission, ServingSessionOnTwoCardsHasOneSize)
     // Smooth graph_body_budget step-down (never below most_drafts + 1).
     EXPECT_EQ(computeServingBodyRows(profile, 8u, 5u, true, 32u), 32u);
     EXPECT_EQ(computeServingBodyRows(profile, 8u, 5u, true, 2u), 6u);
+    // Counted wide decode bodies (Issue #163 Stage 2): collapsing rows >= 9 into 1 graph lets
+    // seats=16, drafts=5 keep the full 64-row body budget even under a tight graph-body cap of 12.
+    EXPECT_EQ(computeServingBodyRows(profile, 16u, 5u, true, 12u, 9u), 64u);
+    EXPECT_EQ(computeServingBodyRows(profile, 16u, 0u, false, 12u, 9u), 16u);
     // Uniform-width budget step-down (seats=8, drafts=2 -> decode bodies = min(8,B) + min(8,B/2) + min(8,B/3)).
     EXPECT_EQ(computeServingBodyRows(profile, 8u, 2u, false, 16u), 11u);
     // QFN 16-row hardware kernel cap still bounds demand cleanly.

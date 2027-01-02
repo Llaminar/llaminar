@@ -25,6 +25,7 @@ std::string validatePagedBodyBinding(const PagedBodyBinding &b)
     if (b.width <= 0 || b.rows % b.width || (b.piece && b.width != 1)) return "a serving body has the same number of rows for each request";
     if ((b.row_req_first != nullptr) != (b.row_req_width != nullptr)) return "a mixed-width serving body needs both row_req_first and row_req_width";
     if (b.row_req_first && (b.piece || b.width != 1)) return "a mixed-width serving body must be a decode body with width 1";
+    if (b.live_rows && b.piece) return "only a decode body takes a separate live-row count word";
     if (b.decode && b.rows > paged_attention::DecodeWork::kMaxRows) return "a serving body has more requests than one step can hold";
     if (b.decode && b.attends && !b.model && (!b.summaries.sum || !b.summaries.highest || !b.summaries.total)) return "a decode body needs its summary bank";
     if (!b.seats) return "a serving body needs the seats of its requests";
@@ -59,11 +60,12 @@ public:
         if (piece) b_.piece = &piece_; else b_.decode = &decode_;
         b_.seats = &seat_;
     }
-    DeclaredPagedBody(PagedModelState model, int rows, bool piece, int width, bool attends, bool predictor, bool mixed)
+    DeclaredPagedBody(PagedModelState model, int rows, bool piece, int width, bool attends, bool predictor, bool mixed, bool counted)
         : DeclaredPagedBody(std::vector<paged_attention::Layer>{}, rows, piece, width, attends, predictor)
     {
         b_.model = std::move(model);
         if (mixed) { b_.row_req_first = &req_first_; b_.row_req_width = &req_width_; }
+        if (counted) b_.live_rows = &live_rows_;
     }
     const PagedBodyBinding &binding() const noexcept override { return b_; }
     std::string append(int, const float *, const float *, void *) override { return "a declared body cannot be recorded"; }
@@ -77,6 +79,7 @@ private:
     paged_attention::PrefillWork piece_{};
     std::uint32_t seat_ = 0;
     std::uint8_t req_first_ = 0, req_width_ = 1;
+    std::int32_t live_rows_ = 1;
     PagedBodyBinding b_;
 };
 } // namespace
@@ -86,10 +89,10 @@ std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention
     if (layers.empty() || rows <= 0) throw std::invalid_argument("a declared body needs attention layers and rows");
     return std::make_unique<DeclaredPagedBody>(std::move(layers), rows, piece, width, attends, predictor);
 }
-std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width, bool attends, bool predictor, bool mixed)
+std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width, bool attends, bool predictor, bool mixed, bool counted)
 {
-    if (model.sections.empty() || model.regions.empty() || rows <= 0 || width <= 0 || rows % width || (piece && width != 1) || (mixed && (piece || width != 1)))
+    if (model.sections.empty() || model.regions.empty() || rows <= 0 || width <= 0 || rows % width || (piece && width != 1) || (mixed && (piece || width != 1)) || (counted && piece))
         throw std::invalid_argument("a declared body needs the state of its model and rows");
-    return std::make_unique<DeclaredPagedBody>(std::move(model), rows, piece, width, attends, predictor, mixed);
+    return std::make_unique<DeclaredPagedBody>(std::move(model), rows, piece, width, attends, predictor, mixed, counted);
 }
 } // namespace llaminar2

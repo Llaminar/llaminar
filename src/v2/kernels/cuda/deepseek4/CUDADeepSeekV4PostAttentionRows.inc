@@ -82,11 +82,13 @@ struct PackedDecodePostAttentionRowsProgram::Impl
     void *wideTableDevice = nullptr;               ///< First argument of wide/grouped entry (global memory).
     void *groupedScratchDevice = nullptr;          ///< Shared WideGroupScratch for grouped entry.
     unsigned grid = decode_flow::PostAttentionRowsSchedule::kGrid; ///< Resident grid width (up to 528 on H100).
+    const std::uint32_t *liveRows = nullptr;       ///< Optional device live-row count word (grouped entry only).
 };
 
 PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepare(DeviceId device,
     std::span<const PackedDecodePostAttentionBinding> rows, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve,
-    void *wideTableDevice, std::size_t wideTableBytes, void *stream, void *groupedScratchDevice, std::size_t groupedScratchBytes)
+    void *wideTableDevice, std::size_t wideTableBytes, void *stream, void *groupedScratchDevice, std::size_t groupedScratchBytes,
+    const std::uint32_t *liveRows)
 {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     using S = decode_flow::PostAttentionRowsSchedule;
@@ -108,9 +110,11 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
     }
     const bool wide = count > S::kMaxRows;
     const bool isHosted = sealed[0].impl_->args.ticket.outbound.valid();
-    const bool grouped = !isHosted && count >= kGroupedMinRows && wideTableDevice &&
+    const bool grouped = !isHosted && (count >= kGroupedMinRows || liveRows != nullptr) && wideTableDevice &&
         wideTableBytes >= static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments) && stream &&
         groupedScratchDevice && groupedScratchBytes >= PackedDecodePostAttentionRowsProgram::groupedScratchBytes(count);
+    if (liveRows && !grouped)
+        throw std::invalid_argument("DeepSeek-V4 device-counted post-attention rows require the grouped megakernel scratch and device table");
     if (wide && !grouped && (rows[0].staticExperts || isHosted || !wideTableDevice ||
         wideTableBytes < static_cast<std::size_t>(count) * sizeof(PackedDecodePostArguments) || !stream))
         throw std::invalid_argument("DeepSeek-V4 wide post-attention rows: needs non-hosted placed experts, device table and stream");
@@ -139,10 +143,10 @@ PackedDecodePostAttentionRowsProgram PackedDecodePostAttentionRowsProgram::prepa
             throw std::runtime_error("DeepSeek-V4 wide post-attention rows: failed to upload argument table");
     }
     return PackedDecodePostAttentionRowsProgram(std::make_shared<Impl>(Impl{admitted, table, rows[0].flow, count, std::move(sealed),
-        (wide || grouped) ? wideTableDevice : nullptr, grouped ? groupedScratchDevice : nullptr, grid}));
+        (wide || grouped) ? wideTableDevice : nullptr, grouped ? groupedScratchDevice : nullptr, grid, liveRows}));
 #else
     (void)device, (void)rows, (void)workspaceGeneration, (void)reserve, (void)wideTableDevice, (void)wideTableBytes, (void)stream,
-        (void)groupedScratchDevice, (void)groupedScratchBytes;
+        (void)groupedScratchDevice, (void)groupedScratchBytes, (void)liveRows;
     throw std::invalid_argument("DeepSeek-V4 post-attention rows: the Hopper entry was not built");
 #endif
 }
@@ -155,10 +159,11 @@ void PackedDecodePostAttentionRowsProgram::record(void *stream, std::uint64_t wo
     {
         const auto *tablePtr = static_cast<const PackedDecodePostArguments *>(impl_->wideTableDevice);
         auto *planPtr = impl_->groupedScratchDevice;
+        auto *liveRows = impl_->liveRows;
         for (unsigned r = 0; r < rows; ++r)
             if (!admitsPostAttentionArguments(impl_->sealed[r].impl_->args, decode_flow::PostAttentionRowsSchedule::kGrid))
                 throw std::logic_error("DeepSeek-V4 grouped post-attention rows would be launched with arguments that the dataflow does not compute");
-        void *params[] = {&tablePtr, &banks, &planPtr, &rows};
+        void *params[] = {&tablePtr, &banks, &planPtr, &rows, &liveRows};
         NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::launch(impl_->admitted, params, impl_->grid, stream, workspaceGeneration);
         return;
     }

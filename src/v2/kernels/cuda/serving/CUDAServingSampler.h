@@ -25,6 +25,8 @@ using serving_window::SeatSampling;
 
 /** @brief Record the two kernels for exactly @p rows rows. */
 cudaError_t recordSampler(const SamplerBinding &binding, int rows, cudaStream_t stream);
+/** @brief Record the two kernels with device-sized grids matching @c window->rows (1..max_rows), zero idle blocks. */
+cudaError_t recordCountedSampler(const SamplerBinding &binding, const serving_step::Window *window, int max_rows, cudaStream_t stream);
 /** @brief Copy 1-row compact argmax token id from pairs[1] (__float_as_int) into sampled[0]. */
 cudaError_t recordCompactArgmax(const float *pairs, std::int32_t *sampled, cudaStream_t stream);
 } // namespace llaminar2::cuda::serving

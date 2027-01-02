@@ -1668,10 +1668,17 @@ namespace
         }
     } // namespace post_attention_grouped
 
-    /** @brief 4-CTA/SM grouped unique-expert post-attention megakernel for 4..32 target rows. */
+    /** @brief 4-CTA/SM grouped unique-expert post-attention megakernel for up to 64 target rows (optionally device-counted via @p liveRows). */
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedRowsFlowKernel(
-        const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows)
+        const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows,
+        const std::uint32_t *liveRows)
     {
+        if (liveRows)
+        {
+            const unsigned live = *liveRows;
+            if (!live || live > rows) __trap();
+            rows = live;
+        }
         {
             const PackedDecodePostArguments *tVisit = table;
             asm volatile("" : "+l"(tVisit));
@@ -1684,8 +1691,15 @@ namespace
 
     /** @brief 4-CTA/SM grouped unique-expert post-attention megakernel for batched DSpark draft layers. */
     __global__ __launch_bounds__(decode_flow::kThreads, post_attention_grouped::kGroupedResidents) void postAttentionGroupedDraftRowsFlowKernel(
-        const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows)
+        const PackedDecodePostArguments *table, decode_flow::PostAttentionBank *banks, WideGroupScratch *plan, unsigned rows,
+        const std::uint32_t *liveRows)
     {
+        if (liveRows)
+        {
+            const unsigned live = *liveRows;
+            if (!live || live > rows) __trap();
+            rows = live;
+        }
         {
             const PackedDecodePostArguments *tVisit = table;
             asm volatile("" : "+l"(tVisit));
