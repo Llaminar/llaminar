@@ -199,10 +199,18 @@ on it is the new reference.
 | - payloads to the second rank were hashed byte by byte (FNV-1a) | 850 ms | 125 ms | XXH64, 32 bytes per step |
 | - planning built the complete placement once per tried swap | 750 ms | 95 ms | Trials use only the edges, the placement is built once |
 | The idle transfer service slowed decode by 3.4%, without any move | 23.9 s per 1,024 tokens | 23.4 s (off: 23.3 s, same binary) | It reads one doorbell word, and leaves a decode graph that has nothing to transfer |
+| One decode step per wave stalled, up to 190 ms instead of 21 ms | almost the whole cost of a wave in decode | measured in step 6 | A transfer pass outside the graph now leaves when inference starts, and takes one processor instead of four |
 | The price of a move was a guess | see below | measured | `MoEOverlayMovementPace.h` |
 
 Ruled out as the cause of the idle cost: checks and empty proposals, the reserved GPU block, and the limit of 64 CPUs. Ruled
-out as the cause of the cost while moving: sharing cores with the compute threads (30 instead of 32 threads gain only 4%).
+out as the cause of the cost while moving: sharing cores with the compute threads (30 instead of 32 threads save 4% of the decode time and 1% of the whole run).
+
+**How the stall was found:** a run with constant movement logged every decode step and every stage of its 224 waves (on the
+merge of #148). Steps in the first stage of a wave, while the experts are copied, took 68 ms on average instead of 21. Steps
+during preparation, publication and after the wave took 23 to 25 ms. Copies start between two tokens as a
+pass of their own. That pass held its processors until everything was copied, while the next step already ran its own transfer
+service, and the decode kernels need all processors but one. The cause was read from the code. That the fix removes the stall
+still has to be measured.
 
 **How a move is priced now**
 
@@ -223,7 +231,8 @@ out as the cause of the cost while moving: sharing cores with the compute thread
 graph. So one wave per chunk is the maximum.
 
 **Tests:** `V2_Integration_MoEOverlayMovementPaceReplay` and `V2_Integration_MoEMeasuredMovementPricingReplay`, both in
-`ProductionTestPreflight`. They replay recorded step times and demand windows for 1, 4 and 8 requests: lasting demand moves its
+`ProductionTestPreflight`, as is `V2_Integration_MappedTransferFinitePassGivesWay_CUDA`, which interrupts a copy and checks every
+byte. The first two replay recorded step times and demand windows for 1, 4 and 8 requests: lasting demand moves its
 experts sooner with more requests and then settles, a fitting placement stays, and mixed topics are not swapped back and forth.
 
 **Done when** dynamic movement without moves is as fast as movement off (done), B is no worse than A on every workload, and the
