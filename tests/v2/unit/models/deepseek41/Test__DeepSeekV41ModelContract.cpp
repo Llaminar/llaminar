@@ -193,7 +193,17 @@ TEST(DeepSeekV41ModelContract, PrefixCacheKeepsConversationsOnTheDevices)
         EXPECT_EQ(chosen.slots, 5);
     }
     EXPECT_EQ(prefix({"--prefix-cache-slots", "7"}).slots, 7);
-    EXPECT_FALSE(prefix({"--prefix-cache-slots", "0"}).enabled);
+    // No slot is no cache, in every order of the options.
+    for (const auto &arguments : std::vector<std::vector<std::string>>{{"--prefix-cache-slots", "0"}, {"--prefix-cache-slots", "0", "--prefix-cache"}, {"--prefix-cache", "--prefix-cache-slots", "0"}})
+        EXPECT_FALSE(prefix(arguments).enabled) << arguments.front();
+    for (const char *const yaml : {"prefix_cache:\n  slots: 0\n  enabled: true\n", "prefix_cache:\n  enabled: true\n  slots: 0\n"})
+    {
+        auto config = OrchestrationConfigParser{}.parseYamlString(yaml);
+        ModelMemoryProfile model;
+        model.architecture = kDeepSeekV41Architecture;
+        resolveModelPlacementStartupPolicy(config, model);
+        EXPECT_FALSE(config.prefix_cache.enabled) << yaml;
+    }
     EXPECT_FALSE(prefix({"--no-prefix-cache"}).enabled);
     for (const char *const storage : {"ram", "disk", "tiered"})
         EXPECT_EQ(rejection([&] { (void)prefix({"--prefix-cache-storage", storage}); }), modelCapabilitiesOf(kDeepSeekV41Architecture).prefix_slots_message) << storage;
@@ -208,6 +218,29 @@ TEST(DeepSeekV41ModelContract, PrefixCacheKeepsConversationsOnTheDevices)
     EXPECT_EQ(other.prefix_cache.storage_mode, PrefixCacheStorageMode::Tiered);
     other.prefix_cache.slots = 2;
     EXPECT_NE(rejection([&] { resolveModelPlacementStartupPolicy(other, qwen); }).find("--prefix-cache-slots"), std::string::npos);
+}
+
+/** @brief Such an assignment aligns a prompt to windows, and a saved conversation cannot be shortened to one. */
+TEST(DeepSeekV41ModelContract, RowsOfAnExpertGoToItsOwnerOnly)
+{
+    std::vector<std::string> arguments{"llaminar2", "-m", "tiny.gguf", "--expert-tier", "cards=cuda:0,cuda:1;priority=0", "--expert-tier", "memory=cpu:0;priority=10"};
+    std::vector<char *> argv;
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    const auto admitted = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+    ModelMemoryProfile model;
+    for (const auto policy : {&RoutedExpertDomain::routed_prefill_assignment_policy, &RoutedExpertDomain::routed_decode_assignment_policy})
+    {
+        auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(*admitted.moe_routed_expert_plan);
+        plan->domains.front().*policy = RoutedExpertAssignmentPolicy::LeastLoadedResident;
+        for (const auto architecture : {kDeepSeekV41Architecture, kDeepSeekV4Architecture})
+        {
+            auto config = admitted;
+            config.moe_routed_expert_plan = plan;
+            model.architecture = architecture;
+            const auto refused = rejection([&] { resolveModelPlacementStartupPolicy(config, model); });
+            EXPECT_EQ(refused == modelCapabilitiesOf(kDeepSeekV41Architecture).reassigned_routed_rows_message, architecture == kDeepSeekV41Architecture) << refused;
+        }
+    }
 }
 
 TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherRequest)

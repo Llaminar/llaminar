@@ -90,9 +90,9 @@ TEST(DeepSeekV41AuxiliaryState, SavedConversationsComeBackByteForByte)
     auto *const slots = owner->auxiliaryState()->sequenceSlots();
     ASSERT_NE(slots, nullptr);
     EXPECT_EQ(slots->count(), kSlots);
-    EXPECT_THROW(slots->save(kSlots, 4, nullptr), std::invalid_argument);
-    EXPECT_THROW(slots->save(0, 0, nullptr), std::invalid_argument);
-    EXPECT_THROW(slots->save(0, kContext + 1, nullptr), std::invalid_argument);
+    EXPECT_THROW(slots->save(kSlots, 4, {}, nullptr), std::invalid_argument);
+    EXPECT_THROW(slots->save(0, 0, {}, nullptr), std::invalid_argument);
+    EXPECT_THROW(slots->save(0, kContext + 1, {}, nullptr), std::invalid_argument);
     EXPECT_EQ(slots->liveBytes(kContext), (layout.ringBankWords() + layout.kvPoolBankWords() + layout.indexPoolBankWords() + 2 * layout.carryBankElements() + 3) * 4);
     EXPECT_LT(slots->liveBytes(1), slots->liveBytes(2));
 
@@ -103,8 +103,8 @@ TEST(DeepSeekV41AuxiliaryState, SavedConversationsComeBackByteForByte)
         for (const std::size_t bank : {1u, 2u}) std::ranges::fill(live(bank), 0);
         compute(s + 1, lengths[s]);
         saved.push_back(state());
-        slots->save(s, lengths[s], nullptr);
-        std::ranges::fill(std::span(static_cast<std::int32_t *>(slots->terminalLogits(s).data), 20), 77 + s);
+        const std::vector<std::int32_t> logits(20, 77 + s);
+        slots->save(s, lengths[s], std::as_bytes(std::span(logits)), nullptr);
     }
     for (const int s : {1, 2, 0, 1})
     {
@@ -114,6 +114,8 @@ TEST(DeepSeekV41AuxiliaryState, SavedConversationsComeBackByteForByte)
         EXPECT_EQ(state(), saved[static_cast<std::size_t>(s)]) << "slot " << s;
     }
     EXPECT_EQ(slots->terminalLogits(1).capacity, 80u);
+    const std::vector<std::int32_t> tooMany(21);
+    EXPECT_THROW(slots->save(0, 4, std::as_bytes(std::span(tooMany)), nullptr), std::invalid_argument);
     EXPECT_EQ(static_cast<const std::int32_t *>(slots->terminalLogits(1).data)[19], 78) << "no copy reaches into the logits";
 }
 

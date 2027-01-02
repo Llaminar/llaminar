@@ -76,6 +76,8 @@ namespace llaminar2
             storage = ImmutableRowStoragePreference::RAM;
         if (auto &prefix = config.prefix_cache; caps.prefix_slots == 0 && prefix.slots)
             throw std::invalid_argument("--prefix-cache-slots: only DeepSeek V4.1 keeps whole conversations on its devices; the budgets --prefix-cache-*-budget-mb size the prefix cache of this model");
+        else if (caps.prefix_slots > 0 && prefix.slots == 0)
+            prefix.enabled = false; // No slot is no cache, whichever option came last.
         else if (caps.prefix_slots > 0 && prefix.enabled)
         {
             if (prefix.storage_authored && prefix.storage_mode != PrefixCacheStorageMode::Device) throw std::invalid_argument(std::string(caps.prefix_slots_message));
@@ -95,6 +97,11 @@ namespace llaminar2
                 config.moe_routed_expert_plan = std::move(plan);
             }
         }
+        if (!caps.reassigned_routed_rows && config.moe_routed_expert_plan)
+            for (const auto &domain : config.moe_routed_expert_plan->domains)
+                if (domain.routed_prefill_assignment_policy == RoutedExpertAssignmentPolicy::LeastLoadedResident ||
+                    domain.routed_decode_assignment_policy == RoutedExpertAssignmentPolicy::LeastLoadedResident)
+                    throw std::invalid_argument(std::string(caps.reassigned_routed_rows_message));
         if (!caps.sharded_routed_experts)
         {
             const auto whole = [](RoutedExpertComputePolicy policy) {

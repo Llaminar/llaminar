@@ -148,13 +148,19 @@ namespace llaminar2
         }
     } // namespace
 
-    std::optional<std::size_t> parseNodeLowWatermarkBytes(
+    std::optional<std::size_t> parseNodeReserveBytes(
         std::string_view zoneinfo, int numa_node, std::size_t page_bytes)
     {
-        // "Node 0, zone   Normal" opens the lines of a zone; "        low      76944" is one of them.
+        // "Node 0, zone   Normal" opens the lines of a zone; "  pages free     280343", "        low      76944" and
+        // "        protection: (0, 0, 255985, 255985, 255985)" are some of them.
         std::istringstream lines(std::string{zoneinfo});
         std::optional<std::size_t> bytes;
-        bool own = false;
+        std::size_t free = 0, low = 0;
+        bool own = false, counted = false;
+        const auto closeZone = [&](std::size_t protection) {
+            // Ordinary allocations leave the protected pages of a lower zone alone. They are only missing when they are free.
+            bytes = saturatedAdd(bytes.value_or(0), (low + std::min(free - std::min(free, low), protection)) * page_bytes);
+        };
         for (std::string line; std::getline(lines, line);)
         {
             std::istringstream words(line);
@@ -162,18 +168,31 @@ namespace llaminar2
             words >> name;
             if (name == "Node")
             {
+                if (own && counted) closeZone(0); // A kernel that prints no protection.
                 int node = -1;
                 own = static_cast<bool>(words >> node) && node == numa_node;
+                counted = false;
+                free = low = 0;
             }
-            std::size_t pages = 0;
-            if (own && name == "low" && words >> pages)
-                bytes = saturatedAdd(bytes.value_or(0), pages * page_bytes);
+            if (!own) continue;
+            if (std::string field; name == "pages" && words >> field && field == "free") (void)(words >> free);
+            else if (name == "low") counted = static_cast<bool>(words >> low);
+            else if (name == "protection:" && counted)
+            {
+                std::ranges::replace_if(line, [](unsigned char c) { return !std::isdigit(c); }, ' ');
+                std::istringstream zones(line);
+                std::size_t protection = 0;
+                for (std::size_t pages = 0; zones >> pages;) protection = std::max(protection, pages);
+                closeZone(protection);
+                counted = false;
+            }
         }
+        if (own && counted) closeZone(0);
         return bytes;
     }
 
     HostMemoryCapacityObservation parseLinuxHostMemoryInfo(
-        std::string_view text, std::optional<std::size_t> low_watermark_bytes)
+        std::string_view text, std::optional<std::size_t> reserve_bytes)
     {
         HostMemoryCapacityObservation observation;
         bool saw_file_lru = false;
@@ -237,8 +256,8 @@ namespace llaminar2
             dirty_bytes,
             writeback_bytes,
             // Another process may be using the mapped pages.
-            low_watermark_bytes && mapped_bytes
-                ? std::optional(saturatedAdd(*low_watermark_bytes, *mapped_bytes)) : std::nullopt);
+            reserve_bytes && mapped_bytes
+                ? std::optional(saturatedAdd(*reserve_bytes, *mapped_bytes)) : std::nullopt);
         return observation;
     }
 
@@ -252,7 +271,7 @@ namespace llaminar2
             std::to_string(numa_node) + "/meminfo";
         const long page_bytes = ::sysconf(_SC_PAGESIZE);
         auto observation = parseLinuxHostMemoryInfo(readTextFile(path), page_bytes > 0
-            ? parseNodeLowWatermarkBytes(readTextFile("/proc/zoneinfo"), numa_node, static_cast<std::size_t>(page_bytes)) : std::nullopt);
+            ? parseNodeReserveBytes(readTextFile("/proc/zoneinfo"), numa_node, static_cast<std::size_t>(page_bytes)) : std::nullopt);
         if (observation.valid())
             return observation;
 

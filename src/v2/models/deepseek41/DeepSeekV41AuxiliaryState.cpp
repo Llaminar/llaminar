@@ -84,13 +84,15 @@ std::vector<DeepSeekV41AuxiliaryState::Section> DeepSeekV41AuxiliaryState::secti
     return all;
 }
 
-void DeepSeekV41AuxiliaryState::copy(int slot, int tokens, bool saving, void *stream)
+void DeepSeekV41AuxiliaryState::copy(int slot, int tokens, bool saving, std::span<const std::byte> logits, void *stream)
 {
     requireReady(stream);
     require(slot >= 0 && slot < slots_->count, "there is no such slot");
     auto &saved = bank(BufferId::DSV41_PREFIX_SLOTS);
     auto *const copies = address(saved) + static_cast<std::size_t>(slot) * DeepSeekV41PrefixSlotLayout(slots_->state).words * 4;
     const auto all = sections(tokens);
+    const auto room = terminalLogits(slot);
+    require(logits.size() <= room.capacity, "the logits do not fit a slot");
     auto *const backend = device_.is_gpu() ? getBackendFor(device_) : nullptr;
     if (device_.is_gpu())
     {
@@ -108,6 +110,12 @@ void DeepSeekV41AuxiliaryState::copy(int slot, int tokens, bool saving, void *st
         else if (!backend->deviceCopyAsync(to, from, section.words * 4, device_.gpu_ordinal(), stream))
             throw std::runtime_error(std::string("DeepSeek-V4.1 state: the card refused a copy of ") + bufferIdName(section.bank));
     }
+    if (!logits.empty())
+    {
+        if (!backend) std::memcpy(room.data, logits.data(), logits.size());
+        else if (!backend->deviceCopyAsync(room.data, logits.data(), logits.size(), device_.gpu_ordinal(), stream))
+            throw std::runtime_error("DeepSeek-V4.1 state: the card refused to copy the logits of a finished prompt");
+    }
     if (!backend) return;
     if (saving) TransferEngine::publishDeviceWrite(&saved, device_, stream);
     else
@@ -122,8 +130,8 @@ std::size_t DeepSeekV41AuxiliaryState::liveBytes(int tokens) const
     return words * 4;
 }
 
-void DeepSeekV41AuxiliaryState::save(int slot, int tokens, void *stream) { copy(slot, tokens, true, stream); }
-void DeepSeekV41AuxiliaryState::restore(int slot, int tokens, void *stream) { copy(slot, tokens, false, stream); }
+void DeepSeekV41AuxiliaryState::save(int slot, int tokens, std::span<const std::byte> logits, void *stream) { copy(slot, tokens, true, logits, stream); }
+void DeepSeekV41AuxiliaryState::restore(int slot, int tokens, void *stream) { copy(slot, tokens, false, {}, stream); }
 
 CacheAuxiliaryMemory DeepSeekV41AuxiliaryState::terminalLogits(int slot) const
 {

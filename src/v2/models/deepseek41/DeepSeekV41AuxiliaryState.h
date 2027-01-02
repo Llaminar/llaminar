@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace llaminar2
@@ -78,12 +79,12 @@ private:
     };
     int count() const noexcept override { return slots_->count; }
     std::size_t liveBytes(int tokens) const override;
-    void save(int slot, int tokens, void *exactStream) override;
+    void save(int slot, int tokens, std::span<const std::byte> logits, void *exactStream) override;
     void restore(int slot, int tokens, void *exactStream) override;
     CacheAuxiliaryMemory terminalLogits(int slot) const override;
 
     std::vector<Section> sections(int tokens) const;
-    void copy(int slot, int tokens, bool saving, void *exactStream);
+    void copy(int slot, int tokens, bool saving, std::span<const std::byte> logits, void *exactStream);
     TensorBase &bank(BufferId id) const;
     std::byte *address(TensorBase &tensor) const;
 

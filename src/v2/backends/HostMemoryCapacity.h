@@ -65,23 +65,24 @@ namespace llaminar2
      * Unknown fields and malformed lines are ignored.
      *
      * @param text Complete contents of a Linux memory-information file.
-     * @param low_watermark_bytes Free memory that the kernel restores in the same
-     *        scope by reclaiming, from parseNodeLowWatermarkBytes(). Without it, or
+     * @param reserve_bytes Free memory that the kernel keeps in the same scope
+     *        from an ordinary allocation, from parseNodeReserveBytes(). Without it, or
      *        without a `Mapped` field, half of the clean active file cache counts.
      * @return Parsed observation, or an invalid zero observation when no
      *         physical total was present.
      */
     [[nodiscard]] HostMemoryCapacityObservation parseLinuxHostMemoryInfo(
-        std::string_view text, std::optional<std::size_t> low_watermark_bytes = std::nullopt);
+        std::string_view text, std::optional<std::size_t> reserve_bytes = std::nullopt);
 
     /**
-     * @brief Sum the low watermarks of the zones of one node.
+     * @brief Sum what the zones of one node keep from an ordinary allocation.
+     * @details That is the low watermark of each zone, which reclaiming restores, and the free pages of a lower zone up to its `protection`.
      * @param zoneinfo Text of `/proc/zoneinfo`.
      * @param numa_node Node whose zones count.
      * @param page_bytes Size of a base page, the unit of the file.
      * @return Bytes, or nothing when the text has no watermark of this node.
      */
-    [[nodiscard]] std::optional<std::size_t> parseNodeLowWatermarkBytes(
+    [[nodiscard]] std::optional<std::size_t> parseNodeReserveBytes(
         std::string_view zoneinfo, int numa_node, std::size_t page_bytes);
 
     /**

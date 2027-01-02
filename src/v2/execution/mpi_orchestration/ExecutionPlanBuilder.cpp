@@ -575,7 +575,7 @@ namespace llaminar2
             if (!caps.routed_expert_ssd_storage && plan.runtime.moe_expert_storage_policy.enabled())
                 throw std::invalid_argument(std::string(caps.routed_expert_storage_message));
         }
-        if (caps.prefix_slots > 0 && config.prefix_cache.enabled && (config.prefix_cache.storage_mode != PrefixCacheStorageMode::Device || !config.prefix_cache.slots))
+        if (caps.prefix_slots > 0 && config.prefix_cache.enabled && (config.prefix_cache.storage_mode != PrefixCacheStorageMode::Device || config.prefix_cache.slots.value_or(0) < 1))
             throw std::invalid_argument(std::string(caps.prefix_slots_message));
         if (caps.participants == ModelParticipants::CardsWithCPUExperts && !isCardsWithCPUExperts(plans, config.moe_routed_expert_plan.get()))
             throw std::invalid_argument(std::string(caps.participants_message));

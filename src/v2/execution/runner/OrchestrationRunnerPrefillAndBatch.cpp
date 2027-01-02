@@ -1116,6 +1116,11 @@ namespace llaminar2
 
                 if (matched_tokens > 0)
                 {
+                    // A saved state that cannot be shortened, such as a whole conversation, holds nothing for a shorter match.
+                    // Without this check the prompt would go on behind an empty state.
+                    if (common_hit.cached_tokens != matched_tokens)
+                        return setError("Prefix cache holds " + std::to_string(common_hit.cached_tokens) + " restorable tokens for an admitted match of " +
+                                        std::to_string(matched_tokens));
                     if (!runner_->populatePrefix(common_hit))
                     {
                         std::ostringstream error;

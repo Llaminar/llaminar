@@ -32,6 +32,7 @@
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -296,6 +297,28 @@ TEST_P(CUDADeepSeekV41SavedConversations, GiveTheBytesOfAFullRead)
     conversations.expectAnyOrderToGiveTheSameBytes({1, 5, 8, 9, 14, 22, 31, 44}, 4, 120, 1);
     for (const int shared : {7, 8, 13}) conversations.expectConversationsToShareTheirBeginning(shared, 11);
     std::cout << conversations.compared << " requests compared" << std::endl;
+
+    // A prompt that is saved as a whole computes nothing: its first token is drawn from the restored logits, not from those of the request between.
+    runner->setStopTokens({});
+    conversations.forget();
+    const SamplingParams drawn{.temperature = 1.0f, .top_p = 1.0f, .seed = 11};
+    std::set<std::vector<std::int32_t>> answers;
+    for (const int length : {9, 20, 33})
+    {
+        const auto answer = [&](int tokens) {
+            runner->clearCache();
+            const auto result = runner->generate({kTokens, kTokens + tokens}, 6, drawn);
+            EXPECT_EQ(result.error, "");
+            return result.tokens;
+        };
+        const auto first = answer(length);
+        EXPECT_EQ(first.size(), 6u);
+        answers.insert(first);
+        (void)answer(length - 3);
+        EXPECT_EQ(answer(length), first) << "prompt of " << length;
+        EXPECT_EQ(conversations.reused(), length);
+    }
+    EXPECT_EQ(answers.size(), 3u) << "the prompts must have different answers to tell them apart";
 
     // Only computed rows are routes.
     using Access = OrchestrationRunnerResolvedAdmissionTestAccess;

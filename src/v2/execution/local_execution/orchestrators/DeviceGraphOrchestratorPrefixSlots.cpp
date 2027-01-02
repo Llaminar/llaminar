@@ -114,23 +114,18 @@ bool DeviceGraphOrchestrator::savePrefixSlot(const PrefixLookupResult &admission
     // The slot is empty until its copy was submitted without an error.
     const auto content = prompt_token_count == prefix_slot_shared_tokens_ ? PrefixSlotContent::SharedBeginning : PrefixSlotContent::Conversation;
     const int slot = prefix_slots_->claim(prompt, content);
-    copies.save(slot, prompt_token_count, stream);
-    bool logits = false;
+    std::span<const std::byte> logits;
     if (prefix_layout_.includes_terminal_logits)
     {
         const auto row = currentPrefixArchiveLogits();
         if (!row) throw std::logic_error("A finished prompt has no logits for its prefix slot");
-        const auto room = copies.terminalLogits(slot);
-        const auto *const source = static_cast<const std::uint8_t *>(state_.device_id.is_gpu() ? row->tensor->gpu_data_ptr() : row->tensor->raw_data());
-        if (!source || row->slice.byteCount() > room.capacity) throw std::logic_error("The logits of a finished prompt do not fit its prefix slot");
-        if (!state_.device_id.is_gpu()) std::memcpy(room.data, source + row->slice.byteOffset(), row->slice.byteCount());
-        else if (auto *const backend = getBackendFor(state_.device_id);
-                 !backend || !backend->deviceCopyAsync(room.data, source + row->slice.byteOffset(), row->slice.byteCount(), state_.device_id.gpu_ordinal(), stream))
-            throw std::runtime_error("The device refused to copy the logits of a finished prompt");
-        logits = true;
+        const auto *const source = static_cast<const std::byte *>(state_.device_id.is_gpu() ? row->tensor->gpu_data_ptr() : row->tensor->raw_data());
+        if (!source) throw std::logic_error("The logits of a finished prompt are not where it ran");
+        logits = {source + row->slice.byteOffset(), row->slice.byteCount()};
     }
+    copies.save(slot, prompt_token_count, logits, stream);
     if (!recordPrefixHarvestArchiveReady(stream, "save_prefix_slot")) return false;
-    prefix_slots_->publish(slot, prompt, logits, content);
+    prefix_slots_->publish(slot, prompt, !logits.empty(), content);
     auto &stats = prefix_cache_stats_;
     ++stats.stores;
     ++stats.inserts;

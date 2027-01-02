@@ -191,6 +191,9 @@ struct ModelCapabilities
     bool sharded_routed_experts = true, moving_routed_experts = true;
     /** @brief Admission diagnostics for the two, and for observing routes without a tier that places the experts. */
     std::string_view sharded_routed_experts_message{}, moving_routed_experts_message{}, observed_routes_message{};
+    /** @brief Whether the rows of an expert may go to the least loaded of several participants that hold it, or only to its owner. */
+    bool reassigned_routed_rows = true;
+    std::string_view reassigned_routed_rows_message{};
     /** @brief One resident grid per layer on the logical root card exchanges the rows of every CPU expert, for all cards; no other stage carries them. */
     bool root_grid_serves_cpu_experts = false;
     /** @brief CUDA objects this binary must contain for a given device capability. */
@@ -317,6 +320,8 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
         caps.sharded_routed_experts = false;
         caps.sharded_routed_experts_message = "DeepSeek V4.1: every routed expert stays whole; remove tensor-sharded expert computation";
+        caps.reassigned_routed_rows = false;
+        caps.reassigned_routed_rows_message = "DeepSeek V4.1: the owner of an expert computes all of its rows; remove least-loaded-resident from the expert domain";
         caps.moving_routed_experts = false;
         caps.root_grid_serves_cpu_experts = true;
         caps.moving_routed_experts_message = "DeepSeek V4.1: routed experts stay where they were loaded; add --moe-residency-maintenance off, or observe to count their routes";

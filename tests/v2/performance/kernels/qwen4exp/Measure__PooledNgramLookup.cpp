@@ -675,7 +675,6 @@ public:
             {"trace_schedule",ngram_replay::Schedule},{"trajectory_index",ngram_replay::PreludeFrames+index},
             {"tokens_per_consumer",ids.size()/16},{"capacity_tokens_per_consumer",o.shape.capacity_tokens},
             {"query_heads_per_consumer",16},{"format","IQ4_NL"},{"width",file_->columns},{"row_bytes",file_->row_bytes},
-            
             {"table_rows",file_->rows},{"full_qfn_table",false},{"gpu_slots_per_consumer",o.gpu_slots},{"shared_ram_slots",o.ram_slots},
             {"channels",channels},{"group_wall_us",std::chrono::duration<double,std::micro>(complete-start).count()},
             {"scope","all_original_enqueues_through_all_native_completion_excluding_inputs_oracles_and_terminal"},
@@ -717,7 +716,6 @@ public:
         const auto source=provider_->sourceStats();
         std::cout<<"NGRAM_GROUP_TERMINAL "<<nlohmann::json{{"schema",1},{"participant_count",programs_.size()},{"channels",channels},{"shared_source",true},
             {"source_backing",o.sourceBacking==AdaptiveImmutableRowBacking::RAM?"ram":"ssd"},
-            
             {"shared_cache",true},{"same_pma",true},{"all_original_channel_terminals_retired",true},
             {"source_requests_cumulative",source.requests},{"source_rows_cumulative",source.rows},
             {"source_copied_bytes_cumulative",source.copied_bytes},{"source_ready_rows_cumulative",source.ready_rows},

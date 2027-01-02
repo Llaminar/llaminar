@@ -11,6 +11,7 @@
 #include "../../backends/DeviceId.h"
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace llaminar2
 {
@@ -49,8 +50,11 @@ public:
     virtual int count() const noexcept = 0;
     /** @return Bytes that a copy of @p tokens tokens moves. */
     virtual std::size_t liveBytes(int tokens) const = 0;
-    /** @brief Copy the live state of @p tokens tokens into @p slot, behind earlier work of @p exactStream. */
-    virtual void save(int slot, int tokens, void *exactStream) = 0;
+    /**
+     * @brief Copy the live state of @p tokens tokens and the logits behind the last one into @p slot, behind earlier work of @p exactStream.
+     * @param logits Memory of the same participant, at most terminalLogits(slot).capacity bytes; empty for none.
+     */
+    virtual void save(int slot, int tokens, std::span<const std::byte> logits, void *exactStream) = 0;
     /** @brief Replace the live state by the copy in @p slot, which was saved with @p tokens tokens. */
     virtual void restore(int slot, int tokens, void *exactStream) = 0;
     /** @return Room for the logits behind the last saved token. */

@@ -268,28 +268,36 @@ namespace llaminar2::test
             "Node 0, zone  Movable\n  pages free     0\n        min      0\n        low      0\n        high     0\n"
             "Node 1, zone      DMA\n  pages free     0\n        min      0\n        low      0\n        high     0\n"
             "Node 1, zone   Normal\n  pages free     11800724\n        min      11501\n        low      77542\n        high     143583\n        managed  66044014\n";
-        constexpr std::size_t kLow0 = (352 + 76944) * 4 * kKiB, kLow1 = std::size_t{77542} * 4 * kKiB;
+        constexpr std::size_t kReserve0 = (352 + 255985 + 76944) * 4 * kKiB, kReserve1 = std::size_t{77542} * 4 * kKiB;
     } // namespace
 
-    TEST(Test__HostMemoryCapacity, ReadsTheLowWatermarkOfANode)
+    TEST(Test__HostMemoryCapacity, ReadsWhatANodeKeepsForItself)
     {
-        EXPECT_EQ(parseNodeLowWatermarkBytes(kZones, 0, 4096), kLow0);
-        EXPECT_EQ(parseNodeLowWatermarkBytes(kZones, 1, 4096), kLow1);
-        EXPECT_EQ(parseNodeLowWatermarkBytes(kZones, 2, 4096), std::nullopt);
-        EXPECT_EQ(parseNodeLowWatermarkBytes("", 0, 4096), std::nullopt);
-        EXPECT_EQ(parseNodeLowWatermarkBytes("Node 0, zone Normal\n        low\n", 0, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeReserveBytes(kZones, 0, 4096), kReserve0);
+        EXPECT_EQ(parseNodeReserveBytes(kZones, 1, 4096), kReserve1);
+        EXPECT_EQ(parseNodeReserveBytes(kZones, 2, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeReserveBytes("", 0, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeReserveBytes("Node 0, zone Normal\n        low\n", 0, 4096), std::nullopt);
+        // The protected pages of a lower zone count once, and only as far as they are free.
+        const auto lower = [](const char *free, const char *protection) {
+            return parseNodeReserveBytes(std::string("Node 0, zone DMA32\n  pages free     ") + free + "\n        low      352\n        protection: " + protection + "\n", 0, 4096).value() / 4096;
+        };
+        EXPECT_EQ(lower("280343", "(0, 0, 255985, 255985, 255985)"), 352u + 255985u);
+        EXPECT_EQ(lower("2816", "(0, 1172, 257158, 257158, 257158)"), 2816u);
+        EXPECT_EQ(lower("100", "(0, 0, 257158)"), 352u);
+        EXPECT_EQ(lower("280343", "(0, 0, 0)"), 352u);
     }
 
     /**
      * Regression: the complete DeepSeek-V4.1 model was refused after other models had been read, although their cache was clean.
-     * The kernel reclaims it for a bound allocation, so all of it counts but the mapped pages and the low watermark.
+     * The kernel reclaims it for a bound allocation, so all of it counts but the mapped pages, the low watermark and the protected pages of lower zones.
      */
-    TEST(Test__HostMemoryCapacity, AdmitsCleanActiveFileCacheDownToTheLowWatermark)
+    TEST(Test__HostMemoryCapacity, AdmitsCleanActiveFileCacheDownToTheReserve)
     {
         const auto before = parseLinuxHostMemoryInfo(kNode0).admission_available_bytes + parseLinuxHostMemoryInfo(kNode1).admission_available_bytes;
-        const auto first = parseLinuxHostMemoryInfo(kNode0, kLow0).admission_available_bytes, second = parseLinuxHostMemoryInfo(kNode1, kLow1).admission_available_bytes;
-        EXPECT_EQ(first, (60782976ull + 44545188ull + 102697420ull - 88ull - 635464ull) * kKiB - kLow0);
-        EXPECT_EQ(second, (32368772ull + 45274728ull + 111744604ull - 1008ull - 1447584ull) * kKiB - kLow1);
+        const auto first = parseLinuxHostMemoryInfo(kNode0, kReserve0).admission_available_bytes, second = parseLinuxHostMemoryInfo(kNode1, kReserve1).admission_available_bytes;
+        EXPECT_EQ(first, (60782976ull + 44545188ull + 102697420ull - 88ull - 635464ull) * kKiB - kReserve0);
+        EXPECT_EQ(second, (32368772ull + 45274728ull + 111744604ull - 1008ull - 1447584ull) * kKiB - kReserve1);
         // What the two ranks of a refused start planned. Its log has only the sums of the nodes (189 and 158 GB); the files above are of a later
         // moment on the same host, which would have been refused as well.
         constexpr std::size_t kPlanned = 281537800032ull + 65698460928ull;
@@ -307,7 +315,7 @@ namespace llaminar2::test
         EXPECT_EQ(available(mapped, std::nullopt), 35000u) << "no /proc/zoneinfo";
         EXPECT_EQ(available("", 1000 * kKiB), 35000u) << "no Mapped field";
         EXPECT_EQ(available(mapped, 1000 * kKiB), 50000u);
-        EXPECT_EQ(available(many, 1000 * kKiB), 35000u) << "never less than without the watermark";
+        EXPECT_EQ(available(many, 1000 * kKiB), 35000u) << "never less than without the reserve";
         EXPECT_EQ(available(mapped + dirty, 1000 * kKiB), 20000u) << "dirty pages are not clean";
         EXPECT_EQ(available(mapped + dirty, 90000 * kKiB), 20000u);
         EXPECT_EQ(available(mapped, 1u << 30), 35000u);

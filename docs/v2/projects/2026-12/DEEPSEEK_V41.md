@@ -142,7 +142,8 @@ it fits; two ranks plan it once. `--no-mmap` is accepted, but the cards then cop
 contains these copies. Leave mapping on for this model.
 
 **File cache of other models.** Admission counts the free memory of a node, its inactive file cache, and the clean active one without the mapped pages
-and the low watermark of the node (`/proc/zoneinfo`; half of it when that file cannot be read). Before, it counted half, and the table was refused after
+and what the node keeps for itself: the low watermark of every zone, and the free pages of the lower zones that ordinary allocations may not use (`protection`), 1.0 GiB on
+the first node here (`/proc/zoneinfo`; half of the active cache when that file cannot be read). Before, it counted half, and the table was refused after
 another large model had been read. Measured on Linux 4.18 with 3 GiB free, 64 GiB inactive and 132 GiB active cache: a bound allocation of 157 GiB, 23 GiB more
 than the old rule allowed, took no swap, and 102 GiB of the active cache went. Reclaiming costs about 0.1 s per GiB. The last 41 GiB below the new limit were
 not touched. `--ngram-storage mmap` starts with less memory.
@@ -275,7 +276,7 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
 - **The system message is the one place inside a prompt that is saved**, when it has at least 2,048 tokens and there are three or more slots. The server names the token that
   ends it, `<｜User｜>`. The prompt is then read in two parts, and layers 21-39 compute up to 2,414 more rows at the border: the work of about 600 rows,
   once per system message. One slot keeps it, and only another system message takes its place.
-- Options: `--prefix-cache-slots` (default 5) and `--no-prefix-cache`. The storage tiers of the other models are refused: they find a prompt by its blocks and
+- Options: `--prefix-cache-slots` (default 5; 0 is off, whatever else is set) and `--no-prefix-cache`. The storage tiers of the other models are refused: they find a prompt by its blocks and
   pass every entry through the host, and here no block can be resumed.
 - **Cost:** 31 MiB per slot and card at 32,704 tokens, so 154 MiB for five. In the plan of `2xCUDA + 2xCPU` that is 224.0 instead of 224.4 experts per layer on
   the cards. Fewer slots take less. A saved prompt of 8,000 tokens is back after 0.5 ms, its logits read by the host included. Requests without reuse keep
