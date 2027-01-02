@@ -21,6 +21,7 @@
 #include "MoEExpertOwnerMap.h"
 #include "MoEOverlayRouteTarget.h"
 #include "MoEOverlayMigrationTargetCoordinate.h"
+#include "MoEOverlayMovementPace.h"
 #include "MoELayeredExpertOwnership.h"
 #include "MoEOptimizationStatus.h"
 #include "MoEOverlayNoPeerResidency.h"
@@ -298,7 +299,10 @@ namespace llaminar2
     {
         uint32_t historical_window_weight = 3;
         uint32_t current_window_weight = 1;
-        /** Expected routed-token lifetime over which movement must amortize. */
+        /**
+         * Tokens over which movement must pay off. 0 derives them, the real size of a gain and the cost of
+         * moving from completed inference steps, see MoEOverlayMovementPace.h. Only the host authority can.
+         */
         uint64_t payoff_horizon_tokens =
             moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens;
         uint64_t minimum_net_benefit_ns = 0;
@@ -1387,6 +1391,12 @@ namespace llaminar2
         [[nodiscard]] bool optimizationDemandActive() const noexcept;
 
         /**
+         * @return Observer of real inference steps. Inference progress and the maintenance worker feed it, and
+         *         proposals without a configured payoff horizon are priced from it.
+         */
+        [[nodiscard]] MoEOverlayMovementPaceObserver &movementPace() noexcept { return movement_pace_; }
+
+        /**
          * @brief Activate sealed economics at the next public request boundary.
          *
          * Installation and demand admission are intentionally separate. The
@@ -1886,6 +1896,7 @@ namespace llaminar2
         std::vector<std::unique_ptr<PendingRetirement>> pending_retirements_;
         std::vector<std::unique_ptr<PendingAbort>> pending_aborts_;
         mutable std::mutex economy_mutex_;
+        MoEOverlayMovementPaceObserver movement_pace_; ///< Has its own lock; inference never waits for planning.
         std::unique_ptr<EconomyState> economy_state_;
         std::atomic<EconomyActivationState> economy_activation_state_{
             EconomyActivationState::CollectingEvidence};

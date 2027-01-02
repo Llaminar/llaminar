@@ -2993,10 +2993,28 @@ add_v2_test(V2_Integration_MoERoutedExpertStartupSeedingReplay
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERoutedExpertStartupSeedingReplay)
 add_v2_routed_expert_policy_unit(
+    v2_unit_moe_overlay_movement_pace
+    V2_Unit_MoEOverlayMovementPace
+    unit/execution/moe/Test__MoEOverlayMovementPace.cpp
+)
+add_v2_test(V2_Integration_MoEOverlayMovementPaceReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_movement_pace>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayMovementPaceReplay)
+add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_residency_authority
     V2_Unit_MoEOverlayResidencyAuthority
     unit/execution/moe/Test__MoEOverlayResidencyAuthority.cpp
 )
+add_v2_test(V2_Integration_MoEMeasuredMovementPricingReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_residency_authority>
+        --gtest_filter=Test__MoEOverlayResidencyAuthority.MeasuredPricing*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEMeasuredMovementPricingReplay)
 add_v2_test(V2_Integration_MoETypedMigrationInterferenceReplay
     COMMAND $<TARGET_FILE:v2_unit_moe_overlay_residency_authority>
         --gtest_filter=Test__MoEOverlayResidencyAuthority.TypedMigrationInterferencePreservesAcceptanceAndPayoff

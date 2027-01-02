@@ -4440,6 +4440,130 @@ namespace llaminar2::test
         }
     }
 
+    namespace
+    {
+        /** @brief What one replay of demand windows through the observed-pace planner did. */
+        struct MeasuredPricingReplay
+        {
+            std::vector<int> moves_by_window; ///< Published expert moves after each window.
+            bool cost_measured = false;
+
+            /** @return Moves from window @p first on. */
+            [[nodiscard]] int movesFrom(std::size_t first) const
+            { return std::accumulate(moves_by_window.begin() + static_cast<std::ptrdiff_t>(first), moves_by_window.end(), 0); }
+            /** @return Index of the first window that moved experts, or the window count. */
+            [[nodiscard]] std::size_t firstMove() const
+            {
+                return static_cast<std::size_t>(std::find_if(moves_by_window.begin(), moves_by_window.end(),
+                    [](int moves) { return moves != 0; }) - moves_by_window.begin());
+            }
+        };
+
+        /**
+         * @brief Replay demand windows through the production planner, with prices from completed steps.
+         * @param windows Calls per expert and request. The GPU starts with experts 0 and 1 of eight.
+         * @param requests Parallel requests. Each window then carries that many times the calls and tokens.
+         *
+         * One window is one step of 25 us per request. A step beside a wave takes 5% longer. A swap costs
+         * 200 us of calibrated transfer, ten times what one window of one request can gain from it.
+         */
+        MeasuredPricingReplay replayMeasuredPricing(
+            const std::vector<std::vector<uint64_t>> &windows, std::uint64_t requests)
+        {
+            auto histogram = fourParticipantHistogram();
+            MoEOverlayResidencyAuthority authority({
+                .initial_plan = twoTierThreeCpuParticipantPlan(),
+                .model_metadata = eightExpertMetadata(),
+                .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                .histogram = histogram.get(),
+                .phase_service_profile = twoTierServiceProfile(4),
+                .migration_cost_profile = fourParticipantMigrationProfile(200'000, 0),
+                .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{.payoff_horizon_tokens = 0},
+                .participant_rebalance_policy = {.enabled = false},
+                .shadow_slots_per_endpoint_layer = 2,
+                .max_concurrent_cycles = 2,
+                .perf_device = "measured-pricing-replay",
+            });
+            RecordingTransport transport(&authority);
+            auto &pace = authority.movementPace();
+            MeasuredPricingReplay result;
+            std::uint64_t now = 1'000'000u;
+            pace.beginRequest(now);
+            for (std::size_t index = 0; index < windows.size(); ++index)
+            {
+                SCOPED_TRACE(index);
+                auto counts = windows[index];
+                for (auto &count : counts) count *= requests;
+                const auto tokens = std::accumulate(counts.begin(), counts.end(), std::uint64_t{0});
+                const std::uint64_t step_ns = 25'000u * requests;
+                pace.completeStep(ExpertHistogramSource::PrefillChunk, tokens, now += step_ns);
+                const auto transaction = authority.proposeFromFrozenHistogramWindow(
+                    observedPrefillLayers(index + 1u, {counts}));
+                EXPECT_TRUE(transaction.valid());
+                result.moves_by_window.push_back(static_cast<int>(transaction.migrations.size()));
+                if (transaction.empty()) continue;
+                EXPECT_EQ(authority.beginApply(transaction, transport).status, MoEOverlayResidencyApplyStatus::Started);
+                pace.beginWave();
+                pace.completeStep(ExpertHistogramSource::PrefillChunk, tokens, now += step_ns + step_ns / 20u);
+                for (const auto expected : {MoEOverlayResidencyApplyStatus::Preparing, MoEOverlayResidencyApplyStatus::Publishing,
+                                            MoEOverlayResidencyApplyStatus::Published, MoEOverlayResidencyApplyStatus::Idle})
+                    EXPECT_EQ(authority.advanceBackground().status, expected);
+                pace.endWave(transaction.economy.projected_transfer_and_repack_ns);
+                pace.completeStep(ExpertHistogramSource::PrefillChunk, tokens, now += step_ns);
+            }
+            result.cost_measured = pace.pace().cost_measured;
+            return result;
+        }
+
+        const std::vector<uint64_t> kTopicOfGpuExperts{60, 50, 5, 5, 5, 5, 3, 3};
+        const std::vector<uint64_t> kTopicOfCpuExperts{3, 3, 60, 50, 5, 5, 5, 5};
+    }
+
+    /** More requests bring the same demand faster, so the same move pays sooner. Then the placement settles. */
+    TEST(Test__MoEOverlayResidencyAuthority, MeasuredPricingConvergesForOneFourAndEightRequests)
+    {
+        std::size_t previous_first = 100u;
+        for (const std::uint64_t requests : {1u, 4u, 8u})
+        {
+            SCOPED_TRACE(requests);
+            const auto replay = replayMeasuredPricing(std::vector<std::vector<uint64_t>>(60, kTopicOfCpuExperts), requests);
+            EXPECT_LT(replay.firstMove(), 20u) << "Lasting demand must move its experts to the GPU";
+            EXPECT_LT(replay.firstMove(), previous_first);
+            previous_first = replay.firstMove();
+            EXPECT_TRUE(replay.cost_measured);
+            EXPECT_EQ(replay.movesFrom(30u), 0) << "A settled placement must stay";
+        }
+    }
+
+    /** Demand that the GPU already serves causes no move at all. */
+    TEST(Test__MoEOverlayResidencyAuthority, MeasuredPricingKeepsAFittingPlacement)
+    {
+        for (const std::uint64_t requests : {1u, 4u, 8u})
+            EXPECT_EQ(replayMeasuredPricing(std::vector<std::vector<uint64_t>>(40, kTopicOfGpuExperts), requests).movesFrom(0u), 0);
+    }
+
+    /** Requests of two topics, in turn or in the same step, must not exchange the same experts again and again. */
+    TEST(Test__MoEOverlayResidencyAuthority, MeasuredPricingDoesNotSwapMixedTopicsBackAndForth)
+    {
+        for (const std::uint64_t requests : {1u, 4u, 8u})
+        {
+            SCOPED_TRACE(requests);
+            std::vector<std::vector<uint64_t>> in_turn, together;
+            for (int i = 0; i < 60; ++i)
+            {
+                in_turn.push_back(i % 2 ? kTopicOfCpuExperts : kTopicOfGpuExperts);
+                auto mixed = kTopicOfGpuExperts;
+                for (std::size_t expert = 0; expert < mixed.size(); ++expert)
+                    mixed[expert] = (mixed[expert] + kTopicOfCpuExperts[expert]) / 2u;
+                mixed[i % 2 ? 2u : 0u] += 2u; // The leading expert changes with every window.
+                together.push_back(std::move(mixed));
+            }
+            EXPECT_EQ(replayMeasuredPricing(in_turn, requests).movesFrom(0u), 0);
+            // Expert 3 is called once more than expert 1 in every window, so one swap may pay in the end.
+            EXPECT_LE(replayMeasuredPricing(together, requests).movesFrom(0u), 2);
+        }
+    }
+
     /**
      * @brief An uneconomical layer must not hide a profitable later layer.
      *

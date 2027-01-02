@@ -75,6 +75,12 @@ namespace llaminar2
         for (const auto &binding : moe_pipeline_stage_bindings_)
             if (const auto &owner = binding->owners().host_maintenance; owner)
                 owner->notify({.phase = phase, .completed_logical_tokens = completed_logical_tokens});
+        if (phase == MoEOverlayInferenceProgressPhase::Prefill)
+        {
+            // The transaction layer may have reported the chunks of this prompt one by one.
+            const auto reported = host_retired_prefill_tokens_.exchange(0u, std::memory_order_acq_rel);
+            completed_logical_tokens -= std::min(completed_logical_tokens, reported);
+        }
         if (!moe_expert_overlay_maintenance_service_ ||
             completed_logical_tokens == 0u)
         {

@@ -2361,6 +2361,8 @@ namespace llaminar2
          */
         std::atomic<std::uint64_t>
             hosted_device_generation_decode_progress_retired_{0u};
+        /** Prompt tokens whose chunks the host movement authority has already seen in the current command. */
+        std::atomic<std::uint64_t> host_retired_prefill_tokens_{0u};
         /**
          * @brief Per-request state initialized by prefillBatch().
          *

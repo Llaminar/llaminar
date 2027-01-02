@@ -44,7 +44,7 @@ namespace llaminar2::moe_rebalance_policy
     /** Maximum device-authored command records retained for one wave. */
     constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 32u;
     constexpr uint64_t kDefaultDynamicMinWindowActivations = 64u;
-    /** Expected interactive routed-token horizon used by the payoff test. */
+    /** Routed-token horizon of the payoff test in device-resident controllers, which cannot observe step times. */
     constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 256u;
     /** Portable physical migration-cycle capacity retained by default. */
     constexpr uint32_t kDefaultMigrationTransferSlots = 16u;

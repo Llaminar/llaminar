@@ -128,7 +128,6 @@ namespace llaminar2
                static_cast<uint64_t>(historical_window_weight) +
                        static_cast<uint64_t>(current_window_weight) <=
                    std::numeric_limits<uint32_t>::max() &&
-               payoff_horizon_tokens > 0 &&
                admission_min_seen <= 3u;
     }
 
@@ -1663,6 +1662,8 @@ namespace llaminar2
     {
         if (!migrationEnabled())
             return MoEOverlayDemandActivationResult::NotReady;
+        // The server may have been idle before this request. That time belongs to no step.
+        movement_pace_.beginRequest(moeOverlaySteadyNanoseconds());
 
         /*
          * Active is terminal for this authority's lifetime. The release store

@@ -441,7 +441,7 @@ namespace llaminar2
             else if (normalized_key == "migration_payoff_horizon_tokens")
             {
                 config.moe_rebalance.migration_payoff_horizon_tokens =
-                    parsePositiveUint64Value(
+                    parseNonNegativeUint64Value(
                         value,
                         "moe.migration_payoff_horizon_tokens");
             }
@@ -2246,16 +2246,16 @@ namespace llaminar2
             .category = "MoE Configuration",
             .value_label = "<tokens>",
             .description =
-                std::string(
-                    "Expected routed-token residency lifetime used to amortize measured expert migration cost (default: ") +
+                "Tokens over which an expert move must pay off. 0 derives this, the gain and the cost of moving from "
+                "completed inference steps (default: 0). Placements without CPU experts use " +
                 std::to_string(
                     moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens) +
-                ")",
+                " instead of 0",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
                     c.moe_rebalance.migration_payoff_horizon_tokens =
-                        parsePositiveUint64Value(
+                        parseNonNegativeUint64Value(
                             v,
                             "--moe-migration-payoff-horizon-tokens");
                 }),
@@ -4553,7 +4553,7 @@ namespace llaminar2
             else if (normalized_key == "moe_migration_payoff_horizon_tokens")
             {
                 config.moe_rebalance.migration_payoff_horizon_tokens =
-                    parsePositiveUint64Value(
+                    parseNonNegativeUint64Value(
                         value,
                         "moe_migration_payoff_horizon_tokens");
             }
