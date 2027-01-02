@@ -10306,6 +10306,34 @@ namespace
         EXPECT_EQ(mock->forwardCallCount(), 0);
     }
 
+    TEST_F(Test__PrefillDecodeTransition,
+           MTPDraftDepthGreaterThanOneBypassesCleanlyWhenTopologyDeclaresMTPUnsupported)
+    {
+        // Mirrors CPU Global PP where GlobalOrchestrator::mtpDecodeUnsupportedReason()
+        // is non-empty and GlobalOrchestrator::supportsChainedMTPDrafts() consequently
+        // returns false: prefill and decode must bypass MTP to ordinary decode rather
+        // than hard-failing on chained sidecar support.
+        auto [runner, mock] = createRunner(
+            /*mtp_enabled=*/true,
+            /*mtp_accept=*/true,
+            /*mtp_unsupported_reason=*/
+            "MTP global pipeline requires original GPU stage owners and captured rank transport",
+            /*mpi_ctx=*/nullptr,
+            /*mtp_token_coordination=*/false,
+            /*hide_local_logits=*/false,
+            DeviceId::cpu(),
+            /*mtp_draft_tokens=*/2);
+
+        ASSERT_TRUE(runner->prefill({1, 2, 3, 4, 5})) << runner->lastError();
+        const GenerationResult step = runner->decodeStep();
+        ASSERT_TRUE(step.success()) << step.error;
+        EXPECT_THAT(step.tokens, ElementsAre(MockInferenceRunner::PREFILL_ARGMAX_TOKEN));
+        EXPECT_EQ(mock->forwardMTPCount(), 0);
+        const auto probe = runner->prefixStateProbe();
+        EXPECT_TRUE(probe.mtp_bypassed);
+        EXPECT_EQ(probe.mtp_bypasses, 1u);
+    }
+
     TEST_F(Test__PrefillDecodeTransition, MTPChainedDraftCapturesOnlyFirstPostSidecarCheckpoint)
     {
         const std::filesystem::path export_path =

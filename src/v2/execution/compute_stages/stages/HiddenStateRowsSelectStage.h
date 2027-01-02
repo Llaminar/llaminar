@@ -144,6 +144,10 @@ namespace llaminar2
         ~HiddenStateRowsSelectStage() override;
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return params_.device_id.is_cpu() ? CPURetainedTeamMode::MasterSingle : CPURetainedTeamMode::None;
+        }
         /** @return Immutable model-origin policy contribution to existing capture invalidation. */
         uint64_t graphCaptureVariantSignature() const override
         {

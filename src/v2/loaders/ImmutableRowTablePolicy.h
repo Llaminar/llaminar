@@ -30,7 +30,8 @@ enum class ImmutableRowLookupExecution : std::uint8_t
     HostProvider, ///< Complete host provider, including bounded adaptive RAM/SSD.
     ResidentGPU, ///< One complete original-source native GPU copy.
     FixedHeadShardGPU, ///< One checked partial native range; requires explicit fixed-head routing.
-    AdaptiveGPUCache ///< Explicit GPU-coordinated native cache over one subordinate rank-local RAM/SSD source.
+    AdaptiveGPUCache, ///< Explicit GPU-coordinated native cache over one subordinate rank-local RAM/SSD source.
+    FixedHeadShardCPU ///< One checked partial native host RAM range; requires explicit CPU fixed-head allgather.
 };
 /**
  * @brief Classify physical native ownership without erasing whole/range lookup semantics.
@@ -46,7 +47,7 @@ ImmutableRowLookupExecution immutableRowLookupExecution(ImmutableRowStorage stor
 enum class ImmutableRowTableDistribution : std::uint8_t { Replicated, FixedHeadSharded };
 /** @brief Planner provenance of the actual declaration, not a selectable topology. */
 enum class ImmutableRowTableTPTopology : std::uint8_t {
-    None, HomogeneousFullMainRankLocal, HomogeneousPipelineRankLocal
+    None, HomogeneousFullMainRankLocal, HomogeneousPipelineRankLocal, HomogeneousFullMainGlobalCPU
 };
 
 /** @brief Requested setup preference; Automatic is never a runtime/kernel storage kind. */
@@ -236,6 +237,12 @@ struct ImmutableRowTablePolicy
 
     /** @return Whether the request explicitly selects fixed native head shards. */
     bool isFixedHeadSharded() const noexcept { return distribution == ImmutableRowTableDistribution::FixedHeadSharded; }
+    /** @return Whether the request explicitly selects GPU VRAM fixed native head shards. */
+    bool isGPUFixedHeadSharded() const noexcept
+    { return isFixedHeadSharded() && storage == ImmutableRowStoragePreference::VRAM; }
+    /** @return Whether the request explicitly selects cross-node CPU RAM fixed native head shards. */
+    bool isCPUFixedHeadSharded() const noexcept
+    { return isFixedHeadSharded() && storage == ImmutableRowStoragePreference::RAM; }
     /** @return Whether this checked request chooses explicit CPU-owned adaptive RAM/SSD. */
     bool isHostAdaptive() const noexcept { return storage == ImmutableRowStoragePreference::HostAdaptiveRAMSSD; }
     /** @return Whether this request explicitly selects GPU-coordinated mixed native caching. */

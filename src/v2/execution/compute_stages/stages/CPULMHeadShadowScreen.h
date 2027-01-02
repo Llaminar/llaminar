@@ -25,6 +25,7 @@
 #include "collective/ITPContext.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeights.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedTraits.h"
 #include "tensors/AlignedVector.h"
 #include "tensors/BlockStructures.h"
 #include "utils/CPUFeatures.h"
@@ -79,10 +80,34 @@ namespace llaminar2::cpu::lm_head_shadow
     enum class CPULMHeadShadowMode : std::uint8_t
     {
         Disabled = 0,
-        ShortlistQ4Shadow = 1, ///< Track 77 Lever B: prefix + special + prompt-active shortlist + Top-K native refine.
-        UnrefinedQ4Shadow = 2, ///< Track 77 Lever A: full-shard Q4_0 screen + Top-K native refine.
-        ExactCertified = 3,    ///< Track 70 exact 0-ULP certified Q4_0 upper-bound screen + survivor native refine.
+        ShortlistQ4Shadow = 1,   ///< Track 77 Lever B: prefix + special + prompt-active shortlist + Top-K native refine.
+        UnrefinedQ4Shadow = 2,   ///< Track 77 Lever A: full-shard Q4_0 screen + Top-K native refine.
+        ExactCertified = 3,      ///< Track 70 exact 0-ULP certified Q4_0 upper-bound screen + survivor native refine.
+        NativeCompactArgmax = 4, ///< Native GEMV + in-team SIMD argmax + 8B TP allgather (no Q4_0 shadow slab).
     };
+
+    /** @brief True iff `mode` scans a Q4_0 shadow slab rather than native weights directly. */
+    [[nodiscard]] inline constexpr bool isShadowModeUsingQ4Slab(std::uint8_t mode) noexcept
+    {
+        return mode == static_cast<std::uint8_t>(CPULMHeadShadowMode::ShortlistQ4Shadow) ||
+               mode == static_cast<std::uint8_t>(CPULMHeadShadowMode::UnrefinedQ4Shadow) ||
+               mode == static_cast<std::uint8_t>(CPULMHeadShadowMode::ExactCertified);
+    }
+
+    /**
+     * @brief True iff native quant payload width strictly exceeds the Q4_0 shadow slab
+     *        (`18 B / 32 weights`, `payload_bytes == 16`).
+     *
+     * Screening a `Q4_K` (`payload_bytes == 16`) or narrower weight through a `Q4_0` shadow
+     * slab reads `>= 100%` of native bytes before Pass-2 refinement, wastes ~298 MB RAM + L3
+     * capacity, and slows decode; strictly wider formats (`Q5_*`, `Q6_K`, `Q8_0`) genuinely
+     * reduce memory bandwidth.
+     */
+    [[nodiscard]] inline bool isNativeQuantWiderThanQ4Shadow(const char *quant_name) noexcept
+    {
+        const auto *fmt = quant_name ? native_quantised_formats::forQuantType(quant_name) : nullptr;
+        return fmt != nullptr && fmt->payload_bytes > 16;
+    }
 
     /**
      * @brief Workspace that the output stage of a CPU participant keeps between graphs.

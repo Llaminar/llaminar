@@ -239,24 +239,8 @@ namespace llaminar2
             return CPURetainedTeamMode::None;
         }
 
-        /** @brief Cache raw host FP32 pointer once on master before entering a retained CPU team. */
-        void prepareForRetainedTeam(IDeviceContext *ctx) override
-        {
-            (void)ctx;
-            cached_cpu_allreduce_data_ = nullptr;
-            cached_cpu_allreduce_count_ = 0;
-            if (cpuRetainedTeamMode() == CPURetainedTeamMode::MasterSingle &&
-                params_.tensor && params_.tensor->native_type() == TensorType::FP32 &&
-                params_.tp_ctx && params_.tp_ctx->degree() > 1)
-            {
-                const size_t cnt = (params_.count > 0) ? params_.count : params_.tensor->numel();
-                if (cnt > 0 && cnt <= params_.tensor->numel())
-                {
-                    cached_cpu_allreduce_data_ = params_.tensor->mutable_data();
-                    cached_cpu_allreduce_count_ = cnt;
-                }
-            }
-        }
+        /** @brief Cache raw host FP32 pointer and wire precision once on master before entering a retained CPU team. */
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
         /**
          * @brief TP allreduce sidebands reuse buffers declared by producer stages.
@@ -408,6 +392,7 @@ namespace llaminar2
         DeviceWorkspaceManager *bound_workspace_ = nullptr;
         float *cached_cpu_allreduce_data_ = nullptr;
         size_t cached_cpu_allreduce_count_ = 0;
+        std::string cached_cpu_allreduce_precision_;
         bool inline_bank_ = false; ///< As inline_transport_, for the bulk form.
         bool inline_transport_ = false; ///< Set once while the graph is lowered, before any capture.
     };

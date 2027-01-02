@@ -29,8 +29,53 @@ namespace llaminar2
     {
     }
 
+    IComputeStage::CPURetainedTeamMode ResidualAddStage::cpuRetainedTeamMode() const noexcept
+    {
+        if (params_.device_id.is_gpu() || !params_.input || !params_.residual || !params_.output)
+            return CPURetainedTeamMode::None;
+        if (params_.input->native_type() == TensorType::FP32 &&
+            params_.residual->native_type() == TensorType::FP32 &&
+            params_.output->native_type() == TensorType::FP32)
+        {
+            return CPURetainedTeamMode::CollectiveTeam;
+        }
+        return CPURetainedTeamMode::None;
+    }
+
+    void ResidualAddStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        auto *input_base = dynamic_cast<const TensorBase *>(params_.input);
+        if (!input_base)
+            return;
+        (void)getOrRefreshKernelByTensorType(
+            cached_kernel_,
+            cached_kernel_tensor_type_,
+            input_base,
+            [&]()
+            {
+                return llaminar::v2::kernels::KernelFactory::getOrCreateResidualAdd(input_base, params_.device_id);
+            });
+    }
+
     bool ResidualAddStage::execute(IDeviceContext *ctx)
     {
+        if (::llaminar::v2::inLexicalWorkshare() &&
+            cpuRetainedTeamMode() == CPURetainedTeamMode::CollectiveTeam &&
+            cached_kernel_)
+        {
+            auto *input_base = dynamic_cast<const TensorBase *>(params_.input);
+            auto *residual_base = dynamic_cast<const TensorBase *>(params_.residual);
+            auto *output_base = dynamic_cast<TensorBase *>(params_.output);
+            if (!input_base || !residual_base || !output_base)
+                return false;
+            const size_t num_elements = params_.num_elements > 0 ? params_.num_elements : params_.input->numel();
+            return cached_kernel_->apply_tensor(
+                input_base, residual_base, output_base, num_elements,
+                params_.mpi_ctx, params_.device_id.toKernelDeviceIndex());
+        }
+
         if (!ensureContext(ctx, "ResidualAddStage"))
         {
             return false;

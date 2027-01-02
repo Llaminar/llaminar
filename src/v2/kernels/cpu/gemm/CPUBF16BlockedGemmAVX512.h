@@ -361,6 +361,106 @@ namespace llaminar2::gemm::bf16_avx512
     }
 
     /**
+     * @brief Exact 0-ULP K=256 Hold-A AVX-512 stripe kernel (`[q_begin, q_end)` quads of 4 rows).
+     *
+     * Loads `activations[0..255]` ONCE into 16 ZMM registers for the entire thread stripe
+     * (eliminating 517K redundant activation loads per `markov_w2 [129280, 256]` call),
+     * collapses 4 output columns per iteration via `reduce4x16ExactBinaryTreeAVX512`, and
+     * issues dual-distance L2 (`T1`, +10 quads = 20 KiB) + L1 (`T0`, +3 quads = 6 KiB) prefetches.
+     */
+    template <TensorType WeightType, bool HalfRNE, bool HalfStorage, bool NormalizeNegZero>
+    __attribute__((noinline)) void runStripeExact256K256HoldAAVX512(
+        const std::conditional_t<HalfStorage, std::uint16_t, float> *activations,
+        const void *weights,
+        float *output,
+        int q_begin,
+        int q_end,
+        int total_quads) noexcept
+    {
+        constexpr std::size_t elem_sz = (WeightType == TensorType::FP32) ? 4u : 2u;
+        constexpr std::size_t row_bytes = 256u * elem_sz;
+        const char *const wb = static_cast<const char *>(weights);
+        const __m512 z = _mm512_setzero_ps();
+        const __m128 z128 = _mm_setzero_ps();
+        const __m512 a0  = loadAct16Full<HalfRNE, HalfStorage>(activations,   0);
+        const __m512 a1  = loadAct16Full<HalfRNE, HalfStorage>(activations,  16);
+        const __m512 a2  = loadAct16Full<HalfRNE, HalfStorage>(activations,  32);
+        const __m512 a3  = loadAct16Full<HalfRNE, HalfStorage>(activations,  48);
+        const __m512 a4  = loadAct16Full<HalfRNE, HalfStorage>(activations,  64);
+        const __m512 a5  = loadAct16Full<HalfRNE, HalfStorage>(activations,  80);
+        const __m512 a6  = loadAct16Full<HalfRNE, HalfStorage>(activations,  96);
+        const __m512 a7  = loadAct16Full<HalfRNE, HalfStorage>(activations, 112);
+        const __m512 a8  = loadAct16Full<HalfRNE, HalfStorage>(activations, 128);
+        const __m512 a9  = loadAct16Full<HalfRNE, HalfStorage>(activations, 144);
+        const __m512 a10 = loadAct16Full<HalfRNE, HalfStorage>(activations, 160);
+        const __m512 a11 = loadAct16Full<HalfRNE, HalfStorage>(activations, 176);
+        const __m512 a12 = loadAct16Full<HalfRNE, HalfStorage>(activations, 192);
+        const __m512 a13 = loadAct16Full<HalfRNE, HalfStorage>(activations, 208);
+        const __m512 a14 = loadAct16Full<HalfRNE, HalfStorage>(activations, 224);
+        const __m512 a15 = loadAct16Full<HalfRNE, HalfStorage>(activations, 240);
+
+        auto eval_row = [&](std::size_t r) __attribute__((always_inline)) -> __m512 {
+            const __m512 t0 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a0,  loadWeight16Full<WeightType>(weights, r +   0u), z),
+                              _mm512_fmadd_ps(a8,  loadWeight16Full<WeightType>(weights, r + 128u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a4,  loadWeight16Full<WeightType>(weights, r +  64u), z),
+                              _mm512_fmadd_ps(a12, loadWeight16Full<WeightType>(weights, r + 192u), z)));
+            const __m512 t2 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a2,  loadWeight16Full<WeightType>(weights, r +  32u), z),
+                              _mm512_fmadd_ps(a10, loadWeight16Full<WeightType>(weights, r + 160u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a6,  loadWeight16Full<WeightType>(weights, r +  96u), z),
+                              _mm512_fmadd_ps(a14, loadWeight16Full<WeightType>(weights, r + 224u), z)));
+            const __m512 u0 = _mm512_add_ps(t0, t2);
+            const __m512 t1 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a1,  loadWeight16Full<WeightType>(weights, r +  16u), z),
+                              _mm512_fmadd_ps(a9,  loadWeight16Full<WeightType>(weights, r + 144u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a5,  loadWeight16Full<WeightType>(weights, r +  80u), z),
+                              _mm512_fmadd_ps(a13, loadWeight16Full<WeightType>(weights, r + 208u), z)));
+            const __m512 t3 = _mm512_add_ps(
+                _mm512_add_ps(_mm512_fmadd_ps(a3,  loadWeight16Full<WeightType>(weights, r +  48u), z),
+                              _mm512_fmadd_ps(a11, loadWeight16Full<WeightType>(weights, r + 176u), z)),
+                _mm512_add_ps(_mm512_fmadd_ps(a7,  loadWeight16Full<WeightType>(weights, r + 112u), z),
+                              _mm512_fmadd_ps(a15, loadWeight16Full<WeightType>(weights, r + 240u), z)));
+            return _mm512_add_ps(u0, _mm512_add_ps(t1, t3));
+        };
+
+#pragma GCC unroll 1
+        for (int q = q_begin; q < q_end; ++q)
+        {
+            if (q + 10 < total_quads)
+            {
+                const char *const p1 = wb + static_cast<std::size_t>((q + 10) * 4) * row_bytes;
+                for (int c = 0; c < 4; ++c)
+                {
+                    const char *const pr = p1 + static_cast<std::size_t>(c) * row_bytes;
+                    _mm_prefetch(pr + 0u, _MM_HINT_T1);
+                    _mm_prefetch(pr + 256u, _MM_HINT_T1);
+                }
+            }
+            if (q + 3 < total_quads)
+            {
+                const char *const p0 = wb + static_cast<std::size_t>((q + 3) * 4) * row_bytes;
+                for (int c = 0; c < 4; ++c)
+                {
+                    const char *const pr = p0 + static_cast<std::size_t>(c) * row_bytes;
+                    _mm_prefetch(pr + 0u, _MM_HINT_T0);
+                    _mm_prefetch(pr + 256u, _MM_HINT_T0);
+                }
+            }
+            const int col0 = q * 4;
+            const std::size_t r0 = static_cast<std::size_t>(col0) * 256u;
+            const __m512 v0 = eval_row(r0 + 0u * 256u);
+            const __m512 v1 = eval_row(r0 + 1u * 256u);
+            const __m512 v2 = eval_row(r0 + 2u * 256u);
+            const __m512 v3 = eval_row(r0 + 3u * 256u);
+            __m128 out4 = reduce4x16ExactBinaryTreeAVX512(v0, v1, v2, v3);
+            if constexpr (NormalizeNegZero)
+                out4 = _mm_add_ps(out4, z128);
+            _mm_storeu_ps(output + col0, out4);
+        }
+    }
+
+    /**
      * @brief Exact 0-ULP K=256 4x4 AVX-512 kernel holding all 16 weight vectors per col in 16 ZMMs.
      *
      * Eliminates both the 16 KiB `partials[4][4][256]` stack-clash probe and redundant BF16/FP16
@@ -450,6 +550,7 @@ namespace llaminar2::gemm::bf16_avx512
         alignas(64) float partials[4][kLanes];
 
         // base == 0: branch-free initial product store + next-segment 64B cache-line prefetch.
+        const __m512 z = _mm512_setzero_ps();
         for (int lane = 0; lane < kLanes; lane += kVectorLanes)
         {
             const __m512 a = loadAct16Full<HalfRNE, HalfStorage>(activations, lane);
@@ -462,10 +563,10 @@ namespace llaminar2::gemm::bf16_avx512
                 _mm_prefetch(wb + (pwk + 2u * stride_k) * elem_sz, _MM_HINT_T0);
                 _mm_prefetch(wb + (pwk + 3u * stride_k) * elem_sz, _MM_HINT_T0);
             }
-            _mm512_store_ps(partials[0] + lane, _mm512_mul_ps(a, loadWeight16Full<WeightType>(weights, wk + 0u * stride_k)));
-            _mm512_store_ps(partials[1] + lane, _mm512_mul_ps(a, loadWeight16Full<WeightType>(weights, wk + 1u * stride_k)));
-            _mm512_store_ps(partials[2] + lane, _mm512_mul_ps(a, loadWeight16Full<WeightType>(weights, wk + 2u * stride_k)));
-            _mm512_store_ps(partials[3] + lane, _mm512_mul_ps(a, loadWeight16Full<WeightType>(weights, wk + 3u * stride_k)));
+            _mm512_store_ps(partials[0] + lane, _mm512_fmadd_ps(a, loadWeight16Full<WeightType>(weights, wk + 0u * stride_k), z));
+            _mm512_store_ps(partials[1] + lane, _mm512_fmadd_ps(a, loadWeight16Full<WeightType>(weights, wk + 1u * stride_k), z));
+            _mm512_store_ps(partials[2] + lane, _mm512_fmadd_ps(a, loadWeight16Full<WeightType>(weights, wk + 2u * stride_k), z));
+            _mm512_store_ps(partials[3] + lane, _mm512_fmadd_ps(a, loadWeight16Full<WeightType>(weights, wk + 3u * stride_k), z));
         }
 
         // base >= 256: branch-free ascending-K FMA pass with 1.0x activation reuse across 4 columns.

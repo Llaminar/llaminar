@@ -32,6 +32,25 @@ namespace llaminar2
         if (comm == MPI_COMM_NULL || world_size <= 1)
             return nullptr; // No aggregation needed for single-rank
 
+        // Passive-target MPI_Win_allocate RMA windows require all communicator
+        // ranks to share a single host (Open MPI over TCP without RDMA aborts
+        // with MPI_ERR_WIN on cross-host communicators). Skip remote progress
+        // aggregation cleanly on multi-host runs; each rank still loads normally.
+        MPI_Comm shared_comm = MPI_COMM_NULL;
+        int shared_size = 0;
+        if (MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &shared_comm) == MPI_SUCCESS &&
+            shared_comm != MPI_COMM_NULL)
+        {
+            MPI_Comm_size(shared_comm, &shared_size);
+            MPI_Comm_free(&shared_comm);
+        }
+        if (shared_size != world_size)
+        {
+            LOG_DEBUG("[ProgressAggregator] Skipping MPI RMA progress window for cross-host communicator ("
+                      << shared_size << "/" << world_size << " ranks on local host)");
+            return nullptr;
+        }
+
         // Allocate window memory — each rank exposes one RankWindow
         RankWindow *local_mem = nullptr;
         MPI_Win win = MPI_WIN_NULL;

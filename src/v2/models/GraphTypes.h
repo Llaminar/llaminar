@@ -1385,6 +1385,8 @@ namespace llaminar2
         bool kv_cache_only = false;
         /** When true on ROCm native local-TP sidecars, reduce local shard to 8B (val, id) pair before AllGather. */
         bool compact_shard_argmax = false;
+        /** When true on CPU M=1 unpenalized greedy draft steps, exact-certified shadow argmax screening is allowed. */
+        bool cpu_greedy_shadow_argmax = false;
         float *argmax_partial_values_device = nullptr;
         int32_t *argmax_partial_indices_device = nullptr;
         int argmax_partial_capacity = 0;

@@ -77,6 +77,13 @@ struct DeepSeekV4MemoryGeometry
     std::vector<uint32_t> compress_ratios; ///< Of every layer in order: 0 (window only), 4 or 128.
     /** @brief Project an authenticated config. */
     static DeepSeekV4MemoryGeometry fromConfig(const DeepSeekV4Config &model);
+    /**
+     * @brief Project this model geometry to an inclusive PP stage layer interval [first_layer, last_layer].
+     * @details Recomputes layers, csa_layers, hca_layers, and compress_ratios for the stage; clears
+     *          image_bank_rows for non-embedding stages (first_layer > 0) so arena admission matches
+     *          DeepSeekV4Graph's stage-local banks byte-for-byte.
+     */
+    [[nodiscard]] DeepSeekV4MemoryGeometry slice(int first_layer, int last_layer) const;
     /** @brief Packed attention record of the raw ring and compressed pools. */
     deepseek4::PackedKVEntryFormat kvFormat() const
     {
@@ -195,6 +202,7 @@ struct DeepSeekV4BufferDeclaration
  */
 struct DeepSeekV4StateLayout
 {
+    int firstLayer = 0;           ///< First global model layer owned by this stage's banks.
     int sequences = 1;            ///< Sequence slots of every bank.
     int window = 0;               ///< Raw ring rows per sequence.
     int csaPoolRows = 0;          ///< Compressed pool rows of a ratio-4 layer.
@@ -231,7 +239,7 @@ void applyDeepSeekV4RequestContext(GraphResolverConfig &resolver, const DeepSeek
 
 /** @brief Resolve the state-bank geometry from the admitted row and context envelope. */
 DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,
-    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4);
+    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4, int firstLayer = 0);
 
 /**
  * @brief Prefix-archive geometry of one layer with compression @p ratio.
@@ -246,9 +254,12 @@ deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim,
  * @brief Prefix-archive geometry of the live banks, in model layer order.
  * @param model Authenticated configuration whose per-layer ratios own the banks.
  * @param contextTokens Admitted per-request context.
+ * @param storage Indexer quantization layout.
+ * @param firstLayer First global model layer owned by this stage.
+ * @param layerCount Number of layers owned by this stage (-1 = all remaining layers).
  */
 deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens,
-    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4);
+    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4, int firstLayer = 0, int layerCount = -1);
 
 /**
  * @brief The same archive extents from planning geometry, before any graph exists.

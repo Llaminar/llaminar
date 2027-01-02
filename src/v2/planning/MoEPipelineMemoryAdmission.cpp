@@ -276,7 +276,7 @@ namespace llaminar2
         std::map<int, FixedRankInputs> selected_source_free;
         std::string last_capacity_error;
         auto prefill_policy = policy.prefill;
-        prefill_policy.exact_fixed_pipeline_widths = !global && parent.runtime.ngram_table_policy.isFixedHeadSharded();
+        prefill_policy.exact_fixed_pipeline_widths = !global && parent.runtime.ngram_table_policy.isGPUFixedHeadSharded();
         const auto fixed_for=[&](const ResolvedRankOrchestration& owner_topology,
             const std::vector<AdmittedMoEPipelineStage>& declarations,int rows) {
             std::vector<MoEOverlayLocalCapacityPlannerInput> inputs;

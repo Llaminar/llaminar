@@ -594,7 +594,6 @@ TEST_F(Test__CPUEmbeddingGroupedVerifier, ParallelPrefillRowBatchMatchesSerialDe
     verifyBitExact(*q8_0_table, "Q8_0");
     verifyBitExact(*q6_k_table, "Q6_K");
 }
-
 /**
  * @test Regression: MasterSingle invocation on Thread 0 inside a retained OpenMP team
  *       must run serially without deadlocking worker threads waiting outside workshare.

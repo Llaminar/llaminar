@@ -52,7 +52,11 @@ namespace llaminar2
                 const size_t vocab_full = full_shape[1];
                 if (seq_len >= 1 && seq_len <= 16 &&
                     vocab_full == vocab_local * static_cast<size_t>(params_.tp_ctx->degree()))
-                    return CPURetainedTeamMode::CollectiveTeam;
+                {
+                    return params_.tp_ctx->hasFastInTeamShmemAllgather()
+                               ? CPURetainedTeamMode::CollectiveTeam
+                               : CPURetainedTeamMode::MasterSingle;
+                }
             }
         }
         return CPURetainedTeamMode::None;
@@ -66,7 +70,7 @@ namespace llaminar2
         retained_seq_len_ = 0;
         retained_send_count_ = 0;
         retained_full_stride_ = 0;
-        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+        if (cpuRetainedTeamMode() == CPURetainedTeamMode::None)
             return;
         auto *input_fp32 = dynamic_cast<FP32Tensor *>(params_.local_input);
         auto *output_fp32 = dynamic_cast<FP32Tensor *>(params_.full_output);
@@ -85,6 +89,8 @@ namespace llaminar2
     {
         if (retained_in_ptr_ && retained_out_ptr_ && ::llaminar::v2::inLexicalWorkshare())
         {
+            if (!params_.tp_ctx->hasFastInTeamShmemAllgather() && omp_get_thread_num() != 0)
+                return true;
             for (size_t r = 0; r < retained_seq_len_; ++r)
             {
                 if (!params_.tp_ctx->allgatherFloats(

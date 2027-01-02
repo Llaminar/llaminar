@@ -100,6 +100,18 @@ namespace llaminar2::deepseek4
             // unresolved/device-resident authority is never a hosted composite.
             const bool hosted_authority =
                 plan.authority_execution == MoEOverlayAuthorityExecutionKind::HostResident;
+            const auto continuation = std::find_if(plan.domains.begin(), plan.domains.end(),
+                [&](const auto &domain) { return domain.name == plan.continuation_domain; });
+            // OrdinaryResidentRequest::hostedTopology() governs the CUDA continuation ->
+            // colocated CPU ticket publisher. Pure-CPU continuations execute host-resident
+            // routed experts directly (including cross-host MPI CPU tiers) without CUDA tickets.
+            if (continuation != plan.domains.end() &&
+                !continuation->participants.empty() &&
+                std::all_of(continuation->participants.begin(), continuation->participants.end(),
+                    [](const auto &member) { return member.isCPU(); }))
+            {
+                return std::nullopt;
+            }
             // Mapped F shards have their own rank-batch packet, placement epoch
             // and canonical return. Never quote a second colocated directory.
             if (hosted_authority)
@@ -121,8 +133,6 @@ namespace llaminar2::deepseek4
                 return std::nullopt;
             }
             const bool hosted_cpu_intent = hosted_authority && planHostsCPUExpertMembers(plan);
-            const auto continuation = std::find_if(plan.domains.begin(), plan.domains.end(),
-                [&](const auto &domain) { return domain.name == plan.continuation_domain; });
             if (continuation == plan.domains.end())
             {
                 if (hosted_cpu_intent)

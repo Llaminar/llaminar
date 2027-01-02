@@ -11,6 +11,7 @@
 #include "planning/PlanningAdmissionPreparation.h"
 #include "planning/PlanningMemoryQuoteReuse.h"
 #include "planning/PhysicalMemoryCapacityExhausted.h"
+#include "planning/PlanningImmutableLookupWork.h"
 #include "planning/ObservedPeerGrouping.h"
 #include "utils/Logger.h"
 #include <sstream>
@@ -392,7 +393,24 @@ namespace llaminar2
             auto &candidate=slot.admitted;
             // Evaluation and callbacks stay on the original caller, outside
             // admission's capacity catch, with exactly serial source ordering.
-            auto cost = evaluate(*candidate, workload);
+            std::optional<OrchestrationCostEstimate> evaluated_cost;
+            try
+            {
+                evaluated_cost.emplace(evaluate(*candidate, workload));
+            }
+            catch (const MissingImmutableStorageReadServiceError &error)
+            {
+                if (request.ngram_table_policy.storage == ImmutableRowStoragePreference::Automatic &&
+                    candidate->config().ngram_table_policy.isHostAdaptive())
+                {
+                    ++counts.capacity_rejected;
+                    last_capacity_error = error.what();
+                    if (rejected) rejected(slot.strategy, last_capacity_error);
+                    return;
+                }
+                throw;
+            }
+            auto cost = std::move(*evaluated_cost);
             if (cost.workload() != workload)
                 throw std::invalid_argument("Automatic candidate cost describes a different workload");
             ++counts.evaluated;

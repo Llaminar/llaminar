@@ -11,6 +11,7 @@
 #include "../PooledKVBlockForward.h"
 #include "../../../../kernels/KernelFactory.h"
 #include "../../../../tensors/Tensors.h"
+#include "../../../../utils/OpenMPUtils.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4CountedHC.h"
 #endif
@@ -290,6 +291,15 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
         }}, params_.operation);
     validateAliases();
     kernels_ = llaminar::v2::kernels::KernelFactory::createDeepSeekV4(params_.device_id);
+    if (device().is_cpu())
+    {
+        if (const auto *gp = std::get_if<GroupedProjection>(&params_.operation))
+        {
+            grouped_scratch_ = std::make_unique<deepseek4::cpu_grouped_fast::Scratch>();
+            deepseek4::cpu_grouped_fast::prepareScratch(
+                *grouped_scratch_, params_.rows.capacity, gp->groups, gp->groupWidth, formatOf(*gp->weight.tensor), gp->rank);
+        }
+    }
 }
 
 void DeepSeekV4PrimitiveStage::validateAliases() const
@@ -423,7 +433,21 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
             eachRequest([&](deepseek4::RowExtent extent, std::size_t first, const ServingState *request) {
                 const auto *own = request ? &compressorOf(*request, a.geometry) : nullptr;
                 const auto at = first * static_cast<std::size_t>(a.geometry.projectionWidth());
-                const auto pages = own ? request->seat->openRows(sectionOf(*own)) : CPUPagedRows{};
+                CPUPagedRows pages{};
+                if (own)
+                {
+                    if (::llaminar::v2::inLexicalWorkshare())
+                    {
+#pragma omp single copyprivate(pages)
+                        {
+                            pages = request->seat->openRows(sectionOf(*own));
+                        }
+                    }
+                    else
+                    {
+                        pages = request->seat->openRows(sectionOf(*own));
+                    }
+                }
                 const deepseek4::CompressorPoolArgs pool{extent, a.geometry, intInput(a.positions) + first, f(a.kv) + at,
                     f(a.score) + at, w32(a.ape), own ? own->kv : f(a.stateKV), own ? own->score : f(a.stateScore),
                     w32(a.gain), a.eps, a.rope, own ? nullptr : bytesOut(a.pool), own ? &pages : nullptr};
@@ -431,7 +455,10 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                     kernels_->compressorCommitSingleRow(pool, out(a.stateKV), out(a.stateScore), stream);
                 else
                     kernels_->compressorPool(pool, stream);
-                if (own) request->seat->completeRows(sectionOf(*own));
+                if (own)
+                {
+                    OMP_SINGLE([&]() { request->seat->completeRows(sectionOf(*own)); });
+                }
             });
         },
         [&](const RawStore &a) {
@@ -468,7 +495,7 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                     w32(a.sinks), out(a.output) + at, a.splitDecodePartial ? out(*a.splitDecodePartial) : nullptr,
                     a.splitDecodePartial ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
                     a.tokens ? intInput(*a.tokens) + first : nullptr,
-                    a.imageIds, 0, nullptr, paged ? &pages : nullptr}, stream);
+                    a.imageIds, 0, nullptr, paged ? &pages : nullptr, 0, {}, a.arithmetic}, stream);
             });
         },
         [&](const AdvanceSequenceFrontier &a) {
@@ -478,8 +505,12 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                 throw std::runtime_error("DeepSeekV4 stage: cache rejected the sequence frontier publication");
         },
         [&](const GroupedProjection &a) {
-            kernels_->groupedProjection({rows, a.groups, a.rank, a.groupWidth, formatOf(*a.weight.tensor),
-                                         weightPointer(a.weight.tensor), f(a.input), out(a.output)}, stream);
+            const deepseek4::GroupedProjectionArgs args{rows, a.groups, a.rank, a.groupWidth, formatOf(*a.weight.tensor),
+                                                        weightPointer(a.weight.tensor), f(a.input), out(a.output)};
+            if (device().is_cpu() && grouped_scratch_ &&
+                deepseek4::cpu_grouped_fast::execute(args, *grouped_scratch_))
+                return;
+            kernels_->groupedProjection(args, stream);
         },
         [&](const Route &a) {
             const int vocab = a.hashTable ? static_cast<int>(a.hashTable->tensor->rows()) : 0;
@@ -489,6 +520,28 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                              pointer<std::int32_t>(a.ids, Access::Output), out(a.weights)}, stream);
         }}, params_.operation);
     return true;
+}
+
+IComputeStage::CPURetainedTeamMode DeepSeekV4PrimitiveStage::cpuRetainedTeamMode() const noexcept
+{
+    if (!device().is_cpu())
+        return CPURetainedTeamMode::None;
+    if (std::holds_alternative<AdvanceSequenceFrontier>(params_.operation))
+        return CPURetainedTeamMode::MasterSingle;
+    return CPURetainedTeamMode::CollectiveTeam;
+}
+
+void DeepSeekV4PrimitiveStage::prepareForRetainedTeam(IDeviceContext *)
+{
+    if (!device().is_cpu())
+        return;
+    if (const auto *gp = std::get_if<GroupedProjection>(&params_.operation))
+    {
+        if (!grouped_scratch_)
+            grouped_scratch_ = std::make_unique<deepseek4::cpu_grouped_fast::Scratch>();
+        deepseek4::cpu_grouped_fast::prepareScratch(
+            *grouped_scratch_, params_.rows.capacity, gp->groups, gp->groupWidth, formatOf(*gp->weight.tensor), gp->rank);
+    }
 }
 
 bool DeepSeekV4PrimitiveStage::allowsZeroOutput() const
@@ -714,6 +767,8 @@ std::uint64_t DeepSeekV4PrimitiveStage::graphCaptureVariantSignature() const
             mix(a.tokens.has_value() ? 1u : 0u);
             mix(static_cast<std::uint64_t>(a.imageIds.base));
             mix(static_cast<std::uint64_t>(a.imageIds.count));
+            if (a.arithmetic != deepseek4::DeepSeekV4AttentionArithmetic::FixedFP32)
+                mix(static_cast<std::uint64_t>(a.arithmetic));
         },
         [&](const AdvanceSequenceFrontier &a) {
             mixPtr(a.cache);

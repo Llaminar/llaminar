@@ -2079,7 +2079,10 @@ inline void cpuQ8ResidualProjectionWorkshare(const CPUNativeQuantisedPackedWeigh
      std::copy_n(tail0, valid, destination0);
    }
   }
-  ::llaminar2::cpu::retainedTeamBarrier();
+  if (!no_barrier)
+  {
+   ::llaminar2::cpu::retainedTeamBarrier();
+  }
   return;
  }
 #endif
@@ -2966,7 +2969,8 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
  int branch_chunks,
  int chunk_offset,
  int local_chunks_per_branch,
- bool already_private) noexcept
+ bool already_private,
+ bool use_avx512 = true) noexcept
 {
  const int bpr = packed.blocks_per_row;
  const int team_nt = std::max(1, omp_get_num_threads());
@@ -2989,7 +2993,11 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
   primary_base = local_primary;
   residual_base = local_residual;
  }
-#if !defined(__aarch64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if !defined(__aarch64__) && (defined(__AVX512F__) || defined(__AVX2__))
+ const bool is_q8_0_direct =
+     packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+     !packed.is_superblock && !packed.is_asymmetric &&
+     packed.usesSignedInt8SingleScale();
  const int total_chunks = 4 * local_chunks_per_branch;
  const int full_per_thread = total_chunks / team_nt;
  const int f_begin = tid * full_per_thread;
@@ -2999,6 +3007,12 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
   const int b = g / local_chunks_per_branch;
   const int lc = g % local_chunks_per_branch;
   const int chunk = b * branch_chunks + chunk_offset + lc;
+  if (!is_q8_0_direct)
+  {
+   cpuNativeResidualChunk(packed, primary_base, residual_base, nullptr, nullptr,
+       local_up_out + static_cast<size_t>(g) * 64u, nullptr, chunk, 64, use_avx512);
+   continue;
+  }
   int next_c = -1;
   if (g + 1 < f_end)
   {
@@ -3006,15 +3020,47 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
    const int nlc = (g + 1) % local_chunks_per_branch;
    next_c = nb * branch_chunks + chunk_offset + nlc;
   }
-  gemm_2row_non_nibble_chunk<true>(
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+  if (use_avx512)
+  {
+   gemm_2row_non_nibble_chunk<true>(
+       packed, primary_base, residual_base,
+       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+       chunk, 0, bpr, false, 64, next_c);
+   continue;
+  }
+#endif
+#if defined(__AVX2__)
+  const uint8_t *const next_data = (next_c >= 0)
+      ? (packed.interleavedBase() + packed.blockOffset(next_c, 0))
+      : nullptr;
+  gemm_2row_non_nibble_chunk_avx2<true>(
       packed, primary_base, residual_base,
       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
-      chunk, 0, bpr, false, 64, next_c);
+      chunk, 0, bpr, false, 64, next_data);
+#else
+  (void)next_c;
+  (void)use_avx512;
+#endif
  }
  const int rem_chunks = total_chunks - full_per_thread * team_nt;
  if (rem_chunks > 0)
  {
   const int tail_chunk_base = full_per_thread * team_nt;
+  if (!is_q8_0_direct)
+  {
+   if (tid < rem_chunks)
+   {
+    const int g = tail_chunk_base + tid;
+    const int b = g / local_chunks_per_branch;
+    const int lc = g % local_chunks_per_branch;
+    const int chunk = b * branch_chunks + chunk_offset + lc;
+    cpuNativeResidualChunk(packed, primary_base, residual_base, nullptr, nullptr,
+        local_up_out + static_cast<size_t>(g) * 64u, nullptr, chunk, 64, use_avx512);
+   }
+  }
+  else
+  {
   const int rem_halves = rem_chunks * 2;
   const int h_base = rem_halves / team_nt;
   const int h_rem = rem_halves % team_nt;
@@ -3036,14 +3082,32 @@ inline void cpuQ8ResidualProjectionBranchSliceFull4ZWorkshare(
     const int nlc = ng % local_chunks_per_branch;
     next_c = nb * branch_chunks + chunk_offset + nlc;
    }
-   gemm_2row_q8_halfchunk_avx512<true>(
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+   if (use_avx512)
+   {
+    gemm_2row_q8_halfchunk_avx512<true>(
+        packed, primary_base, residual_base,
+        local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+        chunk, half, 0, bpr, false, next_c);
+    continue;
+   }
+#endif
+#if defined(__AVX2__)
+   (void)next_c;
+   gemm_2row_q8_subchunk_avx2<true>(
        packed, primary_base, residual_base,
        local_up_out + static_cast<size_t>(g) * 64u, nullptr,
-       chunk, half, 0, bpr, false, next_c);
+       chunk, half * 2 + 0, 0, bpr, false);
+   gemm_2row_q8_subchunk_avx2<true>(
+       packed, primary_base, residual_base,
+       local_up_out + static_cast<size_t>(g) * 64u, nullptr,
+       chunk, half * 2 + 1, 0, bpr, false);
+#endif
+  }
   }
  }
 #else
- (void)local_up_out; (void)branch_chunks; (void)chunk_offset; (void)local_chunks_per_branch;
+ (void)local_up_out; (void)branch_chunks; (void)chunk_offset; (void)local_chunks_per_branch; (void)use_avx512;
 #endif
  ::llaminar2::cpu::retainedTeamBarrier();
 }
@@ -3141,6 +3205,115 @@ struct HCDownQ8Publication { float* activated; };
   const __m128i ri8_0 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(r0, rvinv)));
   const __m128i ri8_1 = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(r1, rvinv)));
   const __m256i ri8_all = _mm256_set_m128i(ri8_1, ri8_0);
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.qs), ri8_all);
+  const __m256i sum_r_v = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, ri8_all), ones_i16);
+  __m128i sr = _mm_add_epi32(_mm256_castsi256_si128(sum_r_v), _mm256_extracti128_si256(sum_r_v, 1));
+  sr = _mm_add_epi32(sr, _mm_shuffle_epi32(sr, _MM_SHUFFLE(1, 0, 3, 2)));
+  sr = _mm_add_epi32(sr, _mm_shuffle_epi32(sr, _MM_SHUFFLE(0, 0, 0, 1)));
+  residual.sum_qs = static_cast<int16_t>(_mm_cvtsi128_si32(sr));
+  return true;
+ }
+#endif
+#if defined(__AVX2__) && defined(__F16C__)
+ if (policy == CPUProjectionNumericalPolicy::BackendNative) {
+  // Single-pass in-register AVX2+F16C TwoTermQ8 quantization: loads `source[0..31]`
+  // once, checks finiteness, publishes primary Q8_1, computes exact residual in YMM
+  // registers (with fp-contract barrier matching `quantizeResidualBlock`), and
+  // publishes residual Q8_1 with zero stack roundtrips and zero `activeISALevel()` calls.
+  const __m256 v0 = _mm256_loadu_ps(source + 0);
+  const __m256 v1 = _mm256_loadu_ps(source + 8);
+  const __m256 v2 = _mm256_loadu_ps(source + 16);
+  const __m256 v3 = _mm256_loadu_ps(source + 24);
+  const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  const __m256 abs0 = _mm256_and_ps(v0, abs_mask);
+  const __m256 abs1 = _mm256_and_ps(v1, abs_mask);
+  const __m256 abs2 = _mm256_and_ps(v2, abs_mask);
+  const __m256 abs3 = _mm256_and_ps(v3, abs_mask);
+  const __m256 inf_v = _mm256_set1_ps(std::numeric_limits<float>::infinity());
+  const int m0 = _mm256_movemask_ps(_mm256_cmp_ps(abs0, inf_v, _CMP_LT_OQ));
+  const int m1 = _mm256_movemask_ps(_mm256_cmp_ps(abs1, inf_v, _CMP_LT_OQ));
+  const int m2 = _mm256_movemask_ps(_mm256_cmp_ps(abs2, inf_v, _CMP_LT_OQ));
+  const int m3 = _mm256_movemask_ps(_mm256_cmp_ps(abs3, inf_v, _CMP_LT_OQ));
+  if (__builtin_expect((m0 & m1 & m2 & m3) != 0xff, 0)) {
+   primary.d = 0x7c00u;
+   return false;
+  }
+  auto hmax256 = [](__m256 x) noexcept -> float {
+   __m128 hi = _mm256_extractf128_ps(x, 1);
+   __m128 lo = _mm256_castps256_ps128(x);
+   lo = _mm_max_ps(lo, hi);
+   lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
+   lo = _mm_max_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+   return _mm_cvtss_f32(lo);
+  };
+  auto pack_i32x4_to_i8 = [](__m256i q0, __m256i q1, __m256i q2, __m256i q3) noexcept -> __m256i {
+   const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), _MM_SHUFFLE(3, 1, 2, 0));
+   const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), _MM_SHUFFLE(3, 1, 2, 0));
+   return _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), _MM_SHUFFLE(3, 1, 2, 0));
+  };
+  const float max_abs = hmax256(_mm256_max_ps(_mm256_max_ps(abs0, abs1), _mm256_max_ps(abs2, abs3)));
+  constexpr float kMinScaleThreshold = 1e-10f;
+  if (__builtin_expect(max_abs < kMinScaleThreshold, 0)) {
+   primary.d = 0;
+   primary.sum_qs = 0;
+   std::memset(primary.qs, 0, 32);
+   residual.d = 0;
+   residual.sum_qs = 0;
+   std::memset(residual.qs, 0, 32);
+   return true;
+  }
+  const float d = max_abs / 127.0f;
+  const float id = 1.0f / d;
+  const __m128i v_h = _mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT);
+  const std::uint16_t d_fp16 = static_cast<std::uint16_t>(_mm_cvtsi128_si32(v_h));
+  primary.d = d_fp16;
+  const __m256 vinv = _mm256_set1_ps(id);
+  const __m256i i8_all = pack_i32x4_to_i8(
+      _mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv)),
+      _mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv)),
+      _mm256_cvtps_epi32(_mm256_mul_ps(v2, vinv)),
+      _mm256_cvtps_epi32(_mm256_mul_ps(v3, vinv)));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(primary.qs), i8_all);
+  const __m256i ones_u8 = _mm256_set1_epi8(1);
+  const __m256i ones_i16 = _mm256_set1_epi16(1);
+  const __m256i sum_p_v = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, i8_all), ones_i16);
+  __m128i sp = _mm_add_epi32(_mm256_castsi256_si128(sum_p_v), _mm256_extracti128_si256(sum_p_v, 1));
+  sp = _mm_add_epi32(sp, _mm_shuffle_epi32(sp, _MM_SHUFFLE(1, 0, 3, 2)));
+  sp = _mm_add_epi32(sp, _mm_shuffle_epi32(sp, _MM_SHUFFLE(0, 0, 0, 1)));
+  primary.sum_qs = static_cast<int16_t>(_mm_cvtsi128_si32(sp));
+  if (__builtin_expect((d_fp16 & 0x7c00u) == 0x7c00u, 0))
+   return false;
+
+  const __m256 p_scale = _mm256_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(v_h)));
+  const __m128i i8_lo = _mm256_castsi256_si128(i8_all);
+  const __m128i i8_hi = _mm256_extracti128_si256(i8_all, 1);
+  __m256 dec0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(i8_lo)), p_scale);
+  __m256 dec1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(i8_lo, 8))), p_scale);
+  __m256 dec2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(i8_hi)), p_scale);
+  __m256 dec3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(i8_hi, 8))), p_scale);
+  asm volatile("" : "+x"(dec0), "+x"(dec1), "+x"(dec2), "+x"(dec3));
+  const __m256 r0 = _mm256_sub_ps(v0, dec0);
+  const __m256 r1 = _mm256_sub_ps(v1, dec1);
+  const __m256 r2 = _mm256_sub_ps(v2, dec2);
+  const __m256 r3 = _mm256_sub_ps(v3, dec3);
+  const float r_max_abs = hmax256(_mm256_max_ps(
+      _mm256_max_ps(_mm256_and_ps(r0, abs_mask), _mm256_and_ps(r1, abs_mask)),
+      _mm256_max_ps(_mm256_and_ps(r2, abs_mask), _mm256_and_ps(r3, abs_mask))));
+  if (__builtin_expect(r_max_abs < kMinScaleThreshold, 0)) {
+   residual.d = 0;
+   residual.sum_qs = 0;
+   std::memset(residual.qs, 0, 32);
+   return true;
+  }
+  const float rd = r_max_abs / 127.0f;
+  const float rid = 1.0f / rd;
+  residual.d = static_cast<std::uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(rd), _MM_FROUND_TO_NEAREST_INT)));
+  const __m256 rvinv = _mm256_set1_ps(rid);
+  const __m256i ri8_all = pack_i32x4_to_i8(
+      _mm256_cvtps_epi32(_mm256_mul_ps(r0, rvinv)),
+      _mm256_cvtps_epi32(_mm256_mul_ps(r1, rvinv)),
+      _mm256_cvtps_epi32(_mm256_mul_ps(r2, rvinv)),
+      _mm256_cvtps_epi32(_mm256_mul_ps(r3, rvinv)));
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.qs), ri8_all);
   const __m256i sum_r_v = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, ri8_all), ones_i16);
   __m128i sr = _mm_add_epi32(_mm256_castsi256_si128(sum_r_v), _mm256_extracti128_si256(sum_r_v, 1));

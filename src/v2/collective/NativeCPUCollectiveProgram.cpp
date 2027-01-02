@@ -108,6 +108,10 @@ CollectiveBackendType NativeCPUCollectiveProgram::resolveBoundExpertShardBackend
         });
     if (same_node_multi_rank)
         return CollectiveBackendType::UPI;
+    if (members.size() > 1u &&
+        std::all_of(members.begin(), members.end(),
+                    [](const Participant &p) { return p.address.isCPU(); }))
+        return CollectiveBackendType::MPI;
     const std::vector<DeviceId> devices(members.size(), DeviceId::cpu());
     return BackendSelector::resolve(backend, devices);
 }

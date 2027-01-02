@@ -51,6 +51,7 @@ namespace llaminar2
         int d_model = 0;
         int expert_intermediate = 0;
         int top_k = 0;
+        bool has_gate = true; ///< False for non-gated 2-matrix MoE (up + down, e.g. NemoChonk).
         CPUProjectionNumericalPolicy numerical_policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
 
         std::string gate_name;
@@ -75,7 +76,7 @@ namespace llaminar2
 
         [[nodiscard]] std::size_t totalPreparedBytesPerExpert() const noexcept
         {
-            return gate_prepared_bytes_per_expert +
+            return (has_gate ? gate_prepared_bytes_per_expert : std::size_t{0}) +
                    up_prepared_bytes_per_expert +
                    down_prepared_bytes_per_expert;
         }
@@ -84,7 +85,7 @@ namespace llaminar2
     /**
      * @brief Immutable size-class geometry and exact PMA BOM for a storage-backed CPU expert cache.
      *
-     * Grouping layers by exact `(gate_type, up_type, down_type, d_model, expert_intermediate,
+     * Grouping layers by exact `(has_gate, gate_type, up_type, down_type, d_model, expert_intermediate,
      * numerical_policy)` eliminates slot fragmentation on mixed-precision UD quants (e.g.
      * DeepSeek-V4-Flash UD-Q2_K_XL mixing IQ2_XS/IQ3_XXS and MXFP4 layers) while preserving
      * zero-allocation in-place slot reuse.
@@ -94,6 +95,7 @@ namespace llaminar2
     public:
         struct SizeClass
         {
+            bool has_gate = true;
             TensorType gate_type = TensorType::FP32;
             TensorType up_type = TensorType::FP32;
             TensorType down_type = TensorType::FP32;
@@ -123,7 +125,8 @@ namespace llaminar2
             TensorType gate_type,
             TensorType up_type,
             TensorType down_type,
-            CPUProjectionNumericalPolicy numerical_policy = CPUProjectionNumericalPolicy::GPUAlignedExpert);
+            CPUProjectionNumericalPolicy numerical_policy = CPUProjectionNumericalPolicy::GPUAlignedExpert,
+            bool has_gate = true);
 
         /**
          * @brief Discover routed-layer specs directly from an open loader without reading expert payloads.
@@ -296,6 +299,16 @@ namespace llaminar2
 
             [[nodiscard]] bool empty() const noexcept;
             [[nodiscard]] PinnedExpertBatch wait();
+            /**
+             * @brief Incrementally drain a micro-wave of completed experts while remaining I/O stays in flight.
+             *
+             * Blocks until at least `min(min_batch, remaining)` experts finish reading and repacking
+             * (helping drain the demand repack queue while waiting), then returns up to `max_batch`
+             * completed experts in a `PinnedExpertBatch` so compute can overlap the remaining NVMe reads.
+             */
+            [[nodiscard]] PinnedExpertBatch waitNextBatch(
+                std::size_t min_batch = 8u,
+                std::size_t max_batch = 32u);
             void release() noexcept;
 
         private:
@@ -471,6 +484,26 @@ namespace llaminar2
 
         /** @brief Test-only helper: inspect whether `(layer_idx, expert_id)` is currently resident in RAM. */
         [[nodiscard]] bool isResidentForTest(int layer_idx, int expert_id) const noexcept;
+
+        /** @brief Live portable per-step SSD I/O latency estimate for adaptive speculative stopping. */
+        struct LiveStepIoEstimate
+        {
+            double base_step_io_us = 0.0;    ///< Estimated SSD I/O wall time (us) for 1 decode row (d=0).
+            double marginal_row_io_us = 0.0; ///< Estimated incremental SSD I/O wall time (us) per extra verifier row.
+            double miss_rate = 0.0;          ///< Live decode+verifier miss rate in [0, 1].
+            double avg_expert_io_us = 0.0;   ///< Live mean NVMe+repack time per missed expert (us).
+            double row_dedup_factor = 0.75;  ///< Live measured incremental unique experts per extra row / top_k.
+            int max_safe_draft_depth = 15;   ///< Cache-capacity-safe verifier draft cap avoiding single-step thrashing.
+            bool valid = false;              ///< True once live storage latency observations exist.
+        };
+
+        /**
+         * @brief Estimate live SSD I/O latency per 1-row step and per marginal verifier row.
+         *
+         * Derived strictly from runtime-measured storage wait/repack timings, live cache miss
+         * rate, and measured cross-row expert deduplication (zero hardcoded device constants).
+         */
+        [[nodiscard]] LiveStepIoEstimate liveStepIoEstimate() const noexcept;
 
         /** @return Coherent snapshot of lifetime storage, cache, and prefetch telemetry. */
         [[nodiscard]] CpuRoutedExpertStorageStats stats() const;

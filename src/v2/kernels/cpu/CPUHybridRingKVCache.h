@@ -366,6 +366,11 @@ namespace llaminar2
             return Base::truncateSequence(seq_idx, cached_tokens, stream);
         }
 
+        bool advanceExternalSequenceMetadata(int seq_idx, int added_tokens) override
+        {
+            return Base::advanceExternalSequenceMetadata(seq_idx, added_tokens);
+        }
+
         int gather_kv_batched(int layer, int num_sequences,
                               TensorBase *out_k, TensorBase *out_v,
                               std::vector<int> &out_kv_lens) override

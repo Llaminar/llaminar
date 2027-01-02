@@ -752,10 +752,11 @@ namespace llaminar2
                 const bool cpu = domain.participants.front().isCPU();
                 if (cpu)
                 {
-                    if (domain.scope != ExecutionDomainScope::NODE_LOCAL ||
+                    if ((domain.scope != ExecutionDomainScope::NODE_LOCAL &&
+                         domain.scope != ExecutionDomainScope::GLOBAL) ||
                         domain.world_ranks.size() != domain.participants.size())
                         throw std::invalid_argument(
-                            "CPU tensor-shard admission requires original node-local ranks");
+                            "CPU tensor-shard admission requires original node-local or global ranks");
                 }
                 else
                 {
@@ -791,7 +792,8 @@ namespace llaminar2
                         std::make_shared<const MoEExpertShardCohort>(
                             cpu ? MoEExpertShardCohort::checked(layer, num_experts, members,
                                       MoEExpertShardCohort::balancedIntervals(
-                                          layer, static_cast<int>(members.size())))
+                                          layer, static_cast<int>(members.size())),
+                                      domain.scope == ExecutionDomainScope::GLOBAL)
                                 : MoEExpertShardCohort::checkedRankLocalGPU(layer, num_experts, members,
                                       MoEExpertShardCohort::gpuIntervals(
                                           layer, static_cast<int>(members.size()), layer.layer_idx,

@@ -278,6 +278,12 @@ namespace llaminar2
          * timeline. Direct tensor bindings instead require the preceding GPU
          * executable to have completed before host execution begins.
          */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (device().is_cpu() && params_.seq_len == 1 && !params_.ticket_storage)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
+        }
         ManualGraphBoundaryScheduling
         manualGraphBoundaryScheduling() const noexcept override
         {

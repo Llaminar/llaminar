@@ -164,11 +164,14 @@ int deepSeekV4IndexerScoreRows(int rows, int contextTokens)
 }
 
 DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,
-    deepseek4::IndexerStorage storage)
+    deepseek4::IndexerStorage storage, int firstLayer)
 {
     if (maxRows <= 0 || contextTokens <= 0)
         throw std::invalid_argument("DeepSeek-V4 state layout requires positive row and context envelopes");
+    if (firstLayer < 0 || firstLayer >= model.layers())
+        throw std::invalid_argument("DeepSeek-V4 state layout firstLayer is outside the model");
     DeepSeekV4StateLayout layout;
+    layout.firstLayer = firstLayer;
     layout.sequences = static_cast<int>(kSequences);
     layout.window = model.window();
     layout.csaPoolRows = ceilDiv(contextTokens, 4);
@@ -185,29 +188,36 @@ DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int m
 
 std::size_t DeepSeekV4StateLayout::rawRingWordOffset(int layer, int sequence) const
 {
+    if (layer < firstLayer)
+        throw std::out_of_range("DeepSeek-V4 rawRingWordOffset layer precedes stage firstLayer");
+    const std::size_t local_layer = static_cast<std::size_t>(layer - firstLayer);
     const std::size_t region = product(product(static_cast<std::size_t>(sequences), window), kv.entryWords());
-    return sum(product(static_cast<std::size_t>(layer), region),
+    return sum(product(local_layer, region),
                product(product(static_cast<std::size_t>(sequence), window), kv.entryWords()));
 }
 
 std::size_t DeepSeekV4StateLayout::compStateElementOffset(const DeepSeekV4Config &model, int layer, int sequence) const
 {
+    if (layer < firstLayer)
+        throw std::out_of_range("DeepSeek-V4 compStateElementOffset layer precedes stage firstLayer");
     const auto region = [&](int ratio) {
         return product(2ull * ratio, ratio == 4 ? 2ull * model.headDim() : static_cast<std::size_t>(model.headDim()));
     };
     std::size_t offset = 0;
-    for (int il = 0; il < layer; ++il)
+    for (int il = firstLayer; il < layer; ++il)
         if (const int ratio = model.layer(il).ratio) offset = sum(offset, product(sequences, region(ratio)));
     return sum(offset, product(static_cast<std::size_t>(sequence), region(model.layer(layer).ratio)));
 }
 
 std::size_t DeepSeekV4StateLayout::compPoolWordOffset(const DeepSeekV4Config &model, int layer, int sequence) const
 {
+    if (layer < firstLayer)
+        throw std::out_of_range("DeepSeek-V4 compPoolWordOffset layer precedes stage firstLayer");
     const auto region = [&](int ratio) {
         return product(static_cast<std::size_t>(ratio == 4 ? csaPoolRows : hcaPoolRows), kv.entryWords());
     };
     std::size_t offset = 0;
-    for (int il = 0; il < layer; ++il)
+    for (int il = firstLayer; il < layer; ++il)
         if (const int ratio = model.layer(il).ratio) offset = sum(offset, product(sequences, region(ratio)));
     return sum(offset, product(static_cast<std::size_t>(sequence), region(model.layer(layer).ratio)));
 }
@@ -215,18 +225,22 @@ std::size_t DeepSeekV4StateLayout::compPoolWordOffset(const DeepSeekV4Config &mo
 std::size_t DeepSeekV4StateLayout::indexerStateElementOffset(const DeepSeekV4Config &model, int layer,
                                                              int sequence) const
 {
+    if (layer < firstLayer)
+        throw std::out_of_range("DeepSeek-V4 indexerStateElementOffset layer precedes stage firstLayer");
     const std::size_t region = product(8, 2ull * model.indexerHeadDim());
     std::size_t offset = 0;
-    for (int il = 0; il < layer; ++il)
+    for (int il = firstLayer; il < layer; ++il)
         if (model.layer(il).ratio == 4) offset = sum(offset, product(sequences, region));
     return sum(offset, product(static_cast<std::size_t>(sequence), region));
 }
 
 std::size_t DeepSeekV4StateLayout::indexerPoolWordOffset(const DeepSeekV4Config &model, int layer, int sequence) const
 {
+    if (layer < firstLayer)
+        throw std::out_of_range("DeepSeek-V4 indexerPoolWordOffset layer precedes stage firstLayer");
     const std::size_t region = product(static_cast<std::size_t>(csaPoolRows), indexer.entryWords());
     std::size_t offset = 0;
-    for (int il = 0; il < layer; ++il)
+    for (int il = firstLayer; il < layer; ++il)
         if (model.layer(il).ratio == 4) offset = sum(offset, product(sequences, region));
     return sum(offset, product(static_cast<std::size_t>(sequence), region));
 }
@@ -243,15 +257,18 @@ deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim,
 }
 
 deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens,
-    deepseek4::IndexerStorage storage)
+    deepseek4::IndexerStorage storage, int firstLayer, int layerCount)
 {
-    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens, storage);
+    const int count = layerCount < 0 ? model.layers() - firstLayer : layerCount;
+    if (firstLayer < 0 || count <= 0 || firstLayer + count > model.layers())
+        throw std::invalid_argument("DeepSeek-V4 archive layer slice is outside the model");
+    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens, storage, firstLayer);
     deepseek4::DeepSeekV4ArchiveGeometry geometry;
     geometry.window = layout.window;
     geometry.contextTokens = contextTokens;
     geometry.kvEntryBytes = static_cast<std::size_t>(layout.kv.entryBytes());
     geometry.indexerEntryBytes = static_cast<std::size_t>(layout.indexer.entryBytes());
-    for (int il = 0; il < model.layers(); ++il)
+    for (int il = firstLayer; il < firstLayer + count; ++il)
         geometry.layers.push_back(deepSeekV4LayerArchive(model.layer(il).ratio, model.headDim(), model.indexerHeadDim()));
     geometry.validate();
     return geometry;
@@ -290,6 +307,27 @@ DeepSeekV4MemoryGeometry DeepSeekV4MemoryGeometry::fromConfig(const DeepSeekV4Co
                 for (int layer = 0; layer < m.layers(); ++layer) ratios.push_back(u(m.layer(layer).ratio));
                 return ratios;
             }()};
+}
+
+DeepSeekV4MemoryGeometry DeepSeekV4MemoryGeometry::slice(int first_layer, int last_layer) const
+{
+    const int total = static_cast<int>(layers);
+    if (first_layer < 0 || last_layer < first_layer || last_layer >= total)
+        throw std::invalid_argument("DeepSeek-V4 layer slice is outside [0, layers)");
+    if (first_layer == 0 && last_layer == total - 1)
+        return *this;
+    if (compress_ratios.size() != layers)
+        throw std::invalid_argument("DeepSeek-V4 PP layer slice requires per-layer compression ratios");
+    DeepSeekV4MemoryGeometry sliced = *this;
+    const auto begin = compress_ratios.begin() + first_layer;
+    const auto end = compress_ratios.begin() + last_layer + 1;
+    sliced.compress_ratios.assign(begin, end);
+    sliced.layers = static_cast<uint32_t>(sliced.compress_ratios.size());
+    sliced.csa_layers = static_cast<uint32_t>(std::count(sliced.compress_ratios.begin(), sliced.compress_ratios.end(), 4u));
+    sliced.hca_layers = static_cast<uint32_t>(std::count(sliced.compress_ratios.begin(), sliced.compress_ratios.end(), 128u));
+    if (first_layer > 0)
+        sliced.image_bank_rows = 0u;
+    return sliced;
 }
 
 DeepSeekV4MemoryGeometry::ServingLayer DeepSeekV4MemoryGeometry::servingLayer(int layer) const

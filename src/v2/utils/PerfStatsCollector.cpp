@@ -19,6 +19,7 @@
 #include "PerfStatsCollector.h"
 
 #include "DebugEnv.h"
+#include "LlaminarPaths.h"
 #include "Logger.h"
 #include "ProfilingContext.h"
 #include "fort.hpp"
@@ -281,8 +282,8 @@ namespace llaminar2
 
         bool isExportRequested()
         {
-            return exportPathFromEnv("LLAMINAR_PERF_STATS_JSON", "/tmp/llaminar_perf_stats.json").size() > 0 ||
-                   exportPathFromEnv("LLAMINAR_PERF_STATS_CSV", "/tmp/llaminar_perf_stats.csv").size() > 0 ||
+            return exportPathFromEnv("LLAMINAR_PERF_STATS_JSON", paths::defaultPerfStatsJsonPath().c_str()).size() > 0 ||
+                   exportPathFromEnv("LLAMINAR_PERF_STATS_CSV", paths::defaultPerfStatsCsvPath().c_str()).size() > 0 ||
                    isSummaryRequested();
         }
 
@@ -392,12 +393,12 @@ namespace llaminar2
             const bool json_requested =
                 !exportPathFromEnv(
                      "LLAMINAR_PERF_STATS_JSON",
-                     "/tmp/llaminar_perf_stats.json")
+                     paths::defaultPerfStatsJsonPath().c_str())
                      .empty();
             const bool csv_requested =
                 !exportPathFromEnv(
                      "LLAMINAR_PERF_STATS_CSV",
-                     "/tmp/llaminar_perf_stats.csv")
+                     paths::defaultPerfStatsCsvPath().c_str())
                      .empty();
 
             PerfStatsCollectionPolicy policy;
@@ -1371,7 +1372,7 @@ namespace llaminar2
     std::string PerfStatsCollector::jsonExportPath()
     {
         const int rank = Logger::getInstance().getRank();
-        auto path = exportPathFromEnv("LLAMINAR_PERF_STATS_JSON", "/tmp/llaminar_perf_stats.json");
+        auto path = exportPathFromEnv("LLAMINAR_PERF_STATS_JSON", paths::defaultPerfStatsJsonPath().c_str());
         if (rank > 0 && !hasRankToken(path))
             return {};
         return expandRankToken(std::move(path), rank);
@@ -1401,7 +1402,7 @@ namespace llaminar2
 
         const std::string json_path = jsonExportPath();
         std::string csv_path =
-            exportPathFromEnv("LLAMINAR_PERF_STATS_CSV", "/tmp/llaminar_perf_stats.csv");
+            exportPathFromEnv("LLAMINAR_PERF_STATS_CSV", paths::defaultPerfStatsCsvPath().c_str());
         const bool csv_is_rank_qualified = hasRankToken(csv_path);
         if (rank > 0)
         {

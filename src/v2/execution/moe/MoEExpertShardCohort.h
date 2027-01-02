@@ -90,18 +90,24 @@ public:
      * @throws std::invalid_argument For missing/foreign/duplicate endpoints or incompatible source cuts.
      */
     static MoEExpertShardCohort checked(MoEOverlayLayerWeightManifest layer,int experts,
-        std::vector<Participant> participants,std::vector<Interval> intervals) {
+        std::vector<Participant> participants,std::vector<Interval> intervals,
+        bool allow_cross_host_numa = false) {
         if(participants.size()<2 || participants.size()>static_cast<size_t>(std::numeric_limits<int>::max()) || intervals.size()!=participants.size())
             throw std::invalid_argument("CPU expert shard cohort requires complete ordered membership and intervals");
         // NODE_LOCAL inventory binding belongs to the caller's original topology.
-        // Hostname spellings are retained identity labels, never a locality proof.
+        // GLOBAL CPU cohorts may span distinct physical hosts that each report NUMA 0.
         std::set<int> ids,ranks,numa;
+        std::set<std::pair<std::string,int>> host_numa;
         for(std::size_t p=0;p<participants.size();++p){
             const auto& member=participants[p];
+            const bool duplicate_endpoint = allow_cross_host_numa
+                ? (!member.address.hostname.empty() &&
+                   !host_numa.insert({member.address.hostname, member.address.numa_node}).second)
+                : !numa.insert(member.address.numa_node).second;
             if(member.participant_id<0 || member.world_rank<0 || !member.address.isCPU() ||
                !member.address.hasValidNuma() || member.address.device_ordinal!=0 ||
                !ids.insert(member.participant_id).second || !ranks.insert(member.world_rank).second ||
-               !numa.insert(member.address.numa_node).second)
+               duplicate_endpoint)
                 throw std::invalid_argument("CPU expert shard cohort requires distinct original rank/NUMA endpoints");
         }
         auto fragments = sourceFragments(layer, experts, intervals);

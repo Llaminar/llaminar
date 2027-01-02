@@ -23,6 +23,7 @@
  */
 
 #include "RetainedCPUMTP0DraftStage.h"
+#include "RetainedCPUMoEHelpers.h"
 
 #include "collective/ITPContext.h"
 #include "execution/compute_stages/stages/AttentionComputeStage.h"
@@ -57,6 +58,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "kernels/cpu/gemm/CPUQ8ResidualCorrection.h"
+#include "kernels/cpu/primitives/SIMDFastExp.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #include "kernels/cpu/moe/CPUMoEKernel.h"
 #include "kernels/cpu/primitives/RMSNormPrimitives.h"
@@ -532,12 +534,21 @@ namespace
         if (total_local_chunks <= 0)
             return;
 
-        constexpr int kMaxLocalQ8Blocks = 192;
+        constexpr int kMaxLocalQ8Blocks = 384;
+        static const size_t l1d_bytes = []() noexcept -> size_t {
+            const auto &obs = cpu_cache_observation();
+            const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                    : static_cast<size_t>(cpu_l1_cache_size());
+            return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+        }();
+        const int l1_block_cap = std::min(
+            kMaxLocalQ8Blocks,
+            static_cast<int>((l1d_bytes / 2u) / sizeof(Q8_1Block)));
         alignas(64) Q8_1Block local_q8[kMaxLocalQ8Blocks];
         const Q8_1Block *active_q8 = input_q8;
         const int nt = std::max(1, omp_get_num_threads());
         const int tid = omp_get_thread_num();
-        if (nt > 1 && max_k_blocks > 0 && max_k_blocks <= kMaxLocalQ8Blocks)
+        if (nt > 1 && max_k_blocks > 0 && max_k_blocks <= l1_block_cap)
         {
             const int start = (tid * max_k_blocks) / nt;
             for (int step = 0; step < max_k_blocks; ++step)
@@ -728,12 +739,21 @@ namespace
     {
         if (num_descs <= 0)
             return;
-        constexpr int kMaxLocalQ8Blocks = 192;
+        constexpr int kMaxLocalQ8Blocks = 384;
+        static const size_t l1d_bytes = []() noexcept -> size_t {
+            const auto &obs = cpu_cache_observation();
+            const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                    : static_cast<size_t>(cpu_l1_cache_size());
+            return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+        }();
+        const int l1_block_cap = std::min(
+            kMaxLocalQ8Blocks,
+            static_cast<int>((l1d_bytes / 2u) / sizeof(Q8_1Block)));
         alignas(64) Q8_1Block local_q8[kMaxLocalQ8Blocks];
         const Q8_1Block *active_q8 = input_q8;
         const int k_blocks = descs[0].packed ? descs[0].packed->blocks_per_row : 0;
         const int nt = std::max(1, omp_get_num_threads());
-        if (nt > 1 && k_blocks > 0 && k_blocks <= kMaxLocalQ8Blocks)
+        if (nt > 1 && k_blocks > 0 && k_blocks <= l1_block_cap)
         {
             const int tid = omp_get_thread_num();
             const int start = (tid * k_blocks) / nt;
@@ -936,7 +956,7 @@ namespace
                 }
             }
         }
-        OMP_SINGLE([&]() {
+        OMP_SINGLE_SERIALIZED([&]() {
             const bool ok_call = proj.engine->multiply_tensor(
                 input_tensor, output_tensor, 1, N, K, proj.transpose_b,
                 1.0f, 0.0f, nullptr, nullptr, -1, workspace);
@@ -1460,7 +1480,6 @@ namespace
                 (!inject_params_ || !inject_.isSingleQ8Native() || share_norm_q8);
             const bool fuse_norm_two_term_q8 =
                 !fuse_norm_q8 && down_.isTwoTermQ8Native() && down_two_term_validated_ &&
-                !down_.native_engine->packedWeights().usesNibbleLUT() &&
                 (norm_op_.hidden % 64) == 0 &&
                 (!inject_params_ || !inject_.isSingleQ8Native());
 
@@ -1658,20 +1677,59 @@ namespace
                             }
                             if (fuse_norm_two_term_q8)
                             {
+                                const bool fused_pair_ok =
+                                    !down_nibble &&
+                                    !down_packed.usesCompactMultiScale() &&
+                                    !down_packed.usesQ6KNativeDualScale() &&
+                                    (down_packed.usesSignedInt8SingleScale() ||
+                                     down_packed.encoding ==
+                                         cpu::native_quantised::CPUNativeQuantisedEncoding::Q5NativeSingleScale);
+                                if (fused_pair_ok)
+                                {
+                                    if (use_avx512)
+                                    {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                                        cpu::native_quantised::gemm_2row_non_nibble_chunk<true>(
+                                            down_packed, a_q8, a_res_q8, dest, nullptr,
+                                            chunk_idx, kb_start, kb_end, false, 64, -1);
+#endif
+                                    }
+                                    else
+                                    {
+                                        cpu::native_quantised::gemm_2row_non_nibble_chunk_avx2<true>(
+                                            down_packed, a_q8, a_res_q8, dest, nullptr,
+                                            chunk_idx, kb_start, kb_end, false);
+                                    }
+                                    return;
+                                }
+                                alignas(64) float res_dest[64];
                                 if (use_avx512)
                                 {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                                    cpu::native_quantised::gemm_2row_non_nibble_chunk<true>(
-                                        down_packed, a_q8, a_res_q8, dest, nullptr,
-                                        chunk_idx, kb_start, kb_end, false, 64, -1);
+                                    if (down_nibble)
+                                        cpu::native_quantised::gemm_2row_native_chunk<false>(
+                                            down_packed, a_q8, a_res_q8, dest, res_dest,
+                                            chunk_idx, kb_start, kb_end, decode_lut_512, false);
+                                    else
+                                        cpu::native_quantised::gemm_2row_non_nibble_chunk<false>(
+                                            down_packed, a_q8, a_res_q8, dest, res_dest,
+                                            chunk_idx, kb_start, kb_end, false, 64, -1);
 #endif
+                                }
+                                else if (down_nibble)
+                                {
+                                    cpu::native_quantised::gemm_2row_native_chunk_avx2(
+                                        down_packed, a_q8, a_res_q8, dest, res_dest,
+                                        chunk_idx, kb_start, kb_end, decode_lut_256, false);
                                 }
                                 else
                                 {
-                                    cpu::native_quantised::gemm_2row_non_nibble_chunk_avx2<true>(
-                                        down_packed, a_q8, a_res_q8, dest, nullptr,
+                                    cpu::native_quantised::gemm_2row_non_nibble_chunk_avx2<false>(
+                                        down_packed, a_q8, a_res_q8, dest, res_dest,
                                         chunk_idx, kb_start, kb_end, false);
                                 }
+                                for (int c = 0; c < 64; ++c)
+                                    dest[c] += res_dest[c];
                                 return;
                             }
                             if (use_avx512)
@@ -2454,48 +2512,53 @@ namespace
                 const int local_n = tp_sharded_fc_ ? (H / tp_degree_) : H;
                 float *dst_base = tp_sharded_fc_ ? local_fc_out_.data() : p.projected_out;
 
-                // Fused 4-row K-tiled AVX-512 path: reads EVERY weight chunk ONCE for all 4 branch
-                // rows simultaneously and splits K across all 28 cores (zero idle cores, 4x weight reuse!).
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                const bool fast_4row_avx512 =
-                    (isa >= ISALevel::AVX512) &&
-                    ((chunk_start + local_chunks) * 64 <= H);
-                if (fast_4row_avx512)
+                // Fused 4-row K-tiled x86 path across ALL 21 NativeQuantised codebooks & AMX/AVX-512/AVX2:
+                // reads EVERY weight chunk ONCE for all 4 branch rows simultaneously with 0-ULP parity.
+#if defined(__AVX2__)
+                if (isa >= ISALevel::AVX2 && ((chunk_start + local_chunks) * 64 <= H))
                 {
                     const int k_blocks = packed.blocks_per_row;
+                    const Q8_1Block *rows4[4] = {
+                        fc_q8_.data(),
+                        fc_q8_.data() + static_cast<size_t>(blocks_k),
+                        fc_q8_.data() + static_cast<size_t>(2 * blocks_k),
+                        fc_q8_.data() + static_cast<size_t>(3 * blocks_k),
+                    };
+                    // Split K across workers only when exact serial k_tiles > 1 (or BackendNative under-saturated),
+                    // preserving exact ascending K-tile reduction order.
                     int k_sub = 1;
-                    if (nt > 1 && k_blocks >= 32 && local_chunks < nt)
+                    if (nt > 1 && local_chunks < nt)
                     {
-                        while (k_sub < 4 && local_chunks * k_sub < nt && (k_blocks / (k_sub * 2)) >= 16)
-                            k_sub *= 2;
+                        if (k_tiles > 1)
+                        {
+                            k_sub = k_tiles;
+                        }
+                        else if (packed.numerical_policy == CPUProjectionNumericalPolicy::BackendNative &&
+                                 k_blocks >= 32)
+                        {
+                            while (k_sub < 4 && local_chunks * k_sub < nt && (k_blocks / (k_sub * 2)) >= 16)
+                                k_sub *= 2;
+                        }
                     }
                     const size_t need_p = static_cast<size_t>(local_chunks * k_sub) * 256u;
                     if (k_sub > 1 && partials.size() < need_p)
                         k_sub = 1;
-                    const Q8_1Block *a0 = fc_q8_.data();
-                    const Q8_1Block *a1 = fc_q8_.data() + static_cast<size_t>(blocks_k);
-                    const Q8_1Block *a2 = fc_q8_.data() + static_cast<size_t>(2 * blocks_k);
-                    const Q8_1Block *a3 = fc_q8_.data() + static_cast<size_t>(3 * blocks_k);
-                    const bool nibble = packed.usesNibbleLUT();
-                    const __m512i lut = nibble
-                        ? cpu::native_quantised::build_decode_lut(packed.codebook_id)
-                        : _mm512_setzero_si512();
                     if (k_sub <= 1)
                     {
+                        const int bpt = (k_blocks + k_tiles - 1) / k_tiles;
 #pragma omp for schedule(static) nowait
                         for (int lc = 0; lc < local_chunks; ++lc)
                         {
                             const int chunk = chunk_start + lc;
-                            float *c0 = dst_base + static_cast<size_t>(lc) * 64u;
-                            float *c1 = c0 + static_cast<size_t>(local_n);
-                            float *c2 = c1 + static_cast<size_t>(local_n);
-                            float *c3 = c2 + static_cast<size_t>(local_n);
-                            if (nibble)
-                                cpu::native_quantised::gemm_4row_native_1z_chunk<false>(
-                                    packed, a0, a1, a2, a3, c0, c1, c2, c3, chunk, 0, k_blocks, lut, false);
-                            else
-                                cpu::native_quantised::gemm_4row_non_nibble_2z_chunk<false, false>(
-                                    packed, a0, a1, a2, a3, c0, c1, c2, c3, chunk, 0, k_blocks, false);
+                            alignas(64) float out4[4][64];
+                            CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
+                                packed, rows4, 4, out4, chunk, 64, k_tiles, bpt, isa);
+                            for (int row = 0; row < 4; ++row)
+                            {
+                                float *row_dst = dst_base + static_cast<size_t>(row) * static_cast<size_t>(local_n) +
+                                                 static_cast<size_t>(lc) * 64u;
+                                std::memcpy(row_dst, out4[row], 64u * sizeof(float));
+                            }
                         }
                         cpu::retainedTeamBarrier();
                     }
@@ -2512,75 +2575,41 @@ namespace
                             const int chunk = chunk_start + lc;
                             const int kb0 = kt * bpt;
                             const int kb1 = std::min(kb0 + bpt, k_blocks);
-                            float *p0 = pbase + static_cast<size_t>(task) * 256u;
-                            float *p1 = p0 + 64u;
-                            float *p2 = p0 + 128u;
-                            float *p3 = p0 + 192u;
+                            alignas(64) float out4[4][64];
                             if (kb0 >= kb1)
                             {
-                                std::memset(p0, 0, 256u * sizeof(float));
-                                continue;
+                                std::memset(out4, 0, sizeof(out4));
                             }
-                            if (nibble)
-                                cpu::native_quantised::gemm_4row_native_1z_chunk<false>(
-                                    packed, a0, a1, a2, a3, p0, p1, p2, p3, chunk, kb0, kb1, lut, false);
                             else
-                                cpu::native_quantised::gemm_4row_non_nibble_2z_chunk<false, false>(
-                                    packed, a0, a1, a2, a3, p0, p1, p2, p3, chunk, kb0, kb1, false);
+                            {
+                                CPUNativeQuantisedGemmKernel::project_multi_row_chunk_krange(
+                                    packed, rows4, 4, out4, chunk, 64, kb0, kb1, isa);
+                            }
+                            for (int row = 0; row < 4; ++row)
+                            {
+                                float *dst_p = pbase +
+                                    (static_cast<size_t>(lc * 4 + row) * static_cast<size_t>(k_sub) +
+                                     static_cast<size_t>(kt)) * 64u;
+                                std::memcpy(dst_p, out4[row], 64u * sizeof(float));
+                            }
                         }
                         cpu::retainedTeamBarrier();
+                        const bool use_avx512 = (isa >= ISALevel::AVX512);
                         const int reduce_tasks = local_chunks * 4;
 #pragma omp for schedule(static) nowait
                         for (int rt = 0; rt < reduce_tasks; ++rt)
                         {
                             const int lc = rt / 4;
                             const int row = rt % 4;
+                            const float *src_p = pbase +
+                                static_cast<size_t>(lc * 4 + row) * static_cast<size_t>(k_sub) * 64u;
                             float *dst = dst_base + static_cast<size_t>(row) * static_cast<size_t>(local_n) +
                                          static_cast<size_t>(lc) * 64u;
-                            for (int z = 0; z < 64; z += 16)
-                            {
-                                __m512 s = _mm512_loadu_ps(
-                                    pbase + static_cast<size_t>(lc * k_sub) * 256u +
-                                    static_cast<size_t>(row) * 64u + z);
-                                for (int kt = 1; kt < k_sub; ++kt)
-                                {
-                                    s = _mm512_add_ps(s, _mm512_loadu_ps(
-                                        pbase + static_cast<size_t>(lc * k_sub + kt) * 256u +
-                                        static_cast<size_t>(row) * 64u + z));
-                                }
-                                _mm512_storeu_ps(dst + z, s);
-                            }
+                            cpu::native_quantised::reduceNativeQuantisedKTilePartialsExact(
+                                src_p, dst, 64, k_sub, use_avx512, packed.numerical_policy);
                         }
                         cpu::retainedTeamBarrier();
                     }
-                }
-                else
-#endif
-#if defined(__AVX2__)
-                if (isa >= ISALevel::AVX2 && ((chunk_start + local_chunks) * 64 <= H))
-                {
-                    const Q8_1Block *rows4[4] = {
-                        fc_q8_.data(),
-                        fc_q8_.data() + static_cast<size_t>(blocks_k),
-                        fc_q8_.data() + static_cast<size_t>(2 * blocks_k),
-                        fc_q8_.data() + static_cast<size_t>(3 * blocks_k),
-                    };
-                    const int bpt = (packed.blocks_per_row + k_tiles - 1) / k_tiles;
-#pragma omp for schedule(static) nowait
-                    for (int lc = 0; lc < local_chunks; ++lc)
-                    {
-                        const int chunk = chunk_start + lc;
-                        alignas(64) float out4[4][64];
-                        CPUNativeQuantisedGemmKernel::project_multi_row_chunk_ordered(
-                            packed, rows4, 4, out4, chunk, 64, k_tiles, bpt, isa);
-                        for (int row = 0; row < 4; ++row)
-                        {
-                            float *row_dst = dst_base + static_cast<size_t>(row) * static_cast<size_t>(local_n) +
-                                             static_cast<size_t>(lc) * 64u;
-                            std::memcpy(row_dst, out4[row], 64u * sizeof(float));
-                        }
-                    }
-                    cpu::retainedTeamBarrier();
                 }
                 else
 #endif
@@ -3140,14 +3169,14 @@ namespace
                     const float prev_m = m_arr[j];
                     if (sc > prev_m)
                     {
-                        const float alpha = (prev_m > neg_inf) ? std::exp(prev_m - sc) : 0.0f;
+                        const float alpha = (prev_m > neg_inf) ? cpu::simd_math::fastExpfScalar(prev_m - sc) : 0.0f;
                         m_arr[j] = sc;
                         l_arr[j] = l_arr[j] * alpha + 1.0f;
                         axpyScaleHead(acc[j], v_fp32, alpha, 1.0f, D, isa);
                     }
                     else
                     {
-                        const float w = std::exp(sc - prev_m);
+                        const float w = cpu::simd_math::fastExpfScalar(sc - prev_m);
                         l_arr[j] += w;
                         axpyScaleHead(acc[j], v_fp32, 1.0f, w, D, isa);
                     }
@@ -3181,7 +3210,7 @@ namespace
                 const float pc_sum = scratch.partial_sum[slot];
                 if (pc_sum <= 0.0f)
                     continue;
-                const float w = std::exp(scratch.partial_max[slot] - m_tot);
+                const float w = cpu::simd_math::fastExpfScalar(scratch.partial_max[slot] - m_tot);
                 l_tot += pc_sum * w;
                 axpyScaleHead(merged, scratch.partial_acc.data() + slot * D, 1.0f, w, D, isa);
             }
@@ -3308,14 +3337,14 @@ namespace
                     const float prev_m = m_arr[j];
                     if (sc > prev_m)
                     {
-                        const float alpha = (prev_m > neg_inf) ? std::exp(prev_m - sc) : 0.0f;
+                        const float alpha = (prev_m > neg_inf) ? cpu::simd_math::fastExpfScalar(prev_m - sc) : 0.0f;
                         m_arr[j] = sc;
                         l_arr[j] = l_arr[j] * alpha + 1.0f;
                         axpyScaleHead(acc[j], vp, alpha, 1.0f, D, isa);
                     }
                     else
                     {
-                        const float w = std::exp(sc - prev_m);
+                        const float w = cpu::simd_math::fastExpfScalar(sc - prev_m);
                         l_arr[j] += w;
                         axpyScaleHead(acc[j], vp, 1.0f, w, D, isa);
                     }
@@ -3346,7 +3375,7 @@ namespace
                 const float pc_sum = scratch.partial_sum[slot];
                 if (pc_sum <= 0.0f)
                     continue;
-                const float w = std::exp(scratch.partial_max[slot] - m_tot);
+                const float w = cpu::simd_math::fastExpfScalar(scratch.partial_max[slot] - m_tot);
                 l_tot += pc_sum * w;
                 axpyScaleHead(merged, scratch.partial_acc.data() + slot * static_cast<size_t>(D), 1.0f, w, D, isa);
             }
@@ -3483,14 +3512,14 @@ namespace
                     const float prev_m = m_arr[h];
                     if (sc > prev_m)
                     {
-                        const float alpha = (prev_m > neg_inf) ? std::exp(prev_m - sc) : 0.0f;
+                        const float alpha = (prev_m > neg_inf) ? cpu::simd_math::fastExpfScalar(prev_m - sc) : 0.0f;
                         m_arr[h] = sc;
                         l_arr[h] = l_arr[h] * alpha + 1.0f;
                         axpyScaleHead(acc[h], v_buf, alpha, 1.0f, D, isa);
                     }
                     else
                     {
-                        const float w = std::exp(sc - prev_m);
+                        const float w = cpu::simd_math::fastExpfScalar(sc - prev_m);
                         l_arr[h] += w;
                         axpyScaleHead(acc[h], v_buf, 1.0f, w, D, isa);
                     }
@@ -3521,7 +3550,7 @@ namespace
                 const float pc_sum = scratch.partial_sum[slot];
                 if (pc_sum <= 0.0f)
                     continue;
-                const float w = std::exp(scratch.partial_max[slot] - m_tot);
+                const float w = cpu::simd_math::fastExpfScalar(scratch.partial_max[slot] - m_tot);
                 l_tot += pc_sum * w;
                 axpyScaleHead(merged, scratch.partial_acc.data() + slot * static_cast<size_t>(D), 1.0f, w, D, isa);
             }
@@ -4453,7 +4482,7 @@ namespace
                         // General in-team fallback for Q16_1/TQ4/TQ8/BF16/kv_rotation/Scalar.
                         // AttentionComputeStage calls CPUFlashAttentionKernelT which uses OMP_WORKSHARE_REGION,
                         // wait: AttentionComputeStage itself updates member state on host, so serialize outer call.
-                        OMP_SINGLE([&]() {
+                        OMP_SINGLE_SERIALIZED([&]() {
                             if (!fallback_attn_.execute(ctx))
                                 ok.store(false, std::memory_order_relaxed);
                         });
@@ -4664,6 +4693,23 @@ namespace
                         }
                         else
 #endif
+#if defined(__AVX2__)
+                        if (r.isa >= ISALevel::AVX2 && (d_model % 256) == 0 && (local_router_experts % 4) == 0)
+                        {
+                            const int n_quads = local_router_experts / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const int e0 = expert_base + q * 4;
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                    act_ptr, r.router_gate_data,
+                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
+                                    d_model, logits_dst + q * 4);
+                            }
+                            cpu::retainedTeamBarrier();
+                        }
+                        else
+#endif
                         {
 #pragma omp for schedule(static) nowait
                             for (int le = 0; le < local_router_experts; ++le)
@@ -4693,6 +4739,23 @@ namespace
                             {
                                 const int e0 = expert_base + q * 4;
                                 gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
+                                    act_ptr, r.router_gate_data,
+                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
+                                    d_model, logits_dst + q * 4);
+                            }
+                            cpu::retainedTeamBarrier();
+                        }
+                        else
+#endif
+#if defined(__AVX2__)
+                        if (r.isa >= ISALevel::AVX2 && (d_model % 256) == 0 && (local_router_experts % 4) == 0)
+                        {
+                            const int n_quads = local_router_experts / 4;
+#pragma omp for schedule(static) nowait
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                const int e0 = expert_base + q * 4;
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
                                     act_ptr, r.router_gate_data,
                                     static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
                                     d_model, logits_dst + q * 4);
@@ -5087,19 +5150,18 @@ namespace
                         {
                             const int off = s * kStrip;
                             const int len = std::min(kStrip, d_model - off);
-                            std::fill_n(r.routed_out_ptr + off, len, 0.0f);
+                            const float *route_ptrs[16];
                             for (int ri = 0; ri < top_k; ++ri)
                             {
-                                const float *src = r.routed_down_ptr +
-                                                   static_cast<size_t>(ri) * static_cast<size_t>(d_model) + off;
-                                primitives::vec_axpy(r.routed_out_ptr + off, src, local_weights[static_cast<size_t>(ri)], len);
+                                route_ptrs[ri] = r.routed_down_ptr +
+                                                 static_cast<size_t>(ri) * static_cast<size_t>(d_model) + off;
                             }
-                            if (run_shared_gate_in_ffn)
-                            {
-                                applySharedGateAddSlice(
-                                    r.shared_out_ptr + off, r.routed_out_ptr + off, r.combined_out_ptr + off,
-                                    team_shared_gate_scalar_, len, r.isa);
-                            }
+                            cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
+                                route_ptrs, local_weights.data(), top_k,
+                                r.routed_out_ptr + off,
+                                run_shared_gate_in_ffn ? (r.shared_out_ptr + off) : nullptr,
+                                run_shared_gate_in_ffn ? (r.combined_out_ptr + off) : nullptr,
+                                team_shared_gate_scalar_, len, r.isa);
                         }
                         cpu::retainedTeamBarrier();
                     }
@@ -5770,7 +5832,7 @@ namespace
                     }
                     else
                     {
-                        OMP_SINGLE([&]() {
+                        OMP_SINGLE_SERIALIZED([&]() {
                             if (!fallback_kv_append_.execute(ctx))
                                 ok.store(false, std::memory_order_relaxed);
                         });

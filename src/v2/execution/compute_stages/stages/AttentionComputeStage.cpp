@@ -27,6 +27,7 @@
 #include "../../../kernels/cpu/CPUKVCache.h"
 #include "../../../kernels/cpu/turboquant/TurboQuantContext.h"
 #include "../../../kernels/cpu/rotation/ActivationRotation.h"
+#include "../../../utils/LlaminarPaths.h"
 #include "../../../utils/Logger.h"
 #include "../../../kernels/KernelFactory.h"
 #include <algorithm>
@@ -1813,7 +1814,7 @@ namespace llaminar2
             if (dump_enabled && (dump_all || params_.layer_idx == 0) && is_decode_mode)
             {
                 static int dump_iteration = 0;
-                const std::string dump_dir = "/tmp/effective_kv_dump/layer" +
+                const std::string dump_dir = paths::defaultEffectiveKVDumpDir() + "/layer" +
                                              std::to_string(params_.layer_idx) +
                                              "_iter" + std::to_string(dump_iteration);
                 std::filesystem::create_directories(dump_dir);
@@ -2060,6 +2061,8 @@ namespace llaminar2
             effective_kv_len > params_.seq_len;
         bool success = false;
         attention::AttentionExecutionPolicy effective_execution_policy = params_.execution_policy;
+        if (small_verifier_decode || (is_decode_mode && params_.seq_len <= attention::kMaxGroupedVerifierAttentionRows))
+            effective_execution_policy.prefill_arithmetic = attention::AttentionPrefillArithmetic::CanonicalFP32;
         if (params_.kv_cache &&
             ((effective_K && effective_K->native_type() == TensorType::Q8_1) ||
              (effective_V && effective_V->native_type() == TensorType::Q8_1)))

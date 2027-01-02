@@ -211,6 +211,15 @@ namespace llaminar2
         bool supportsGraphCaptureAfterLaunchPreparation() const override
         { return params_.gpu_retained_workspace.has_value(); }
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() && params_.kernel &&
+                params_.request_count <= 1 && params_.seq_len >= 1 &&
+                !hasVerifierStateCapture())
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         ComputeStageType type() const override { return ComputeStageType::GDN_RECURRENCE; }
         size_t estimatedFlops() const override;
         size_t estimatedMemoryBytes() const override;

@@ -145,14 +145,40 @@ ResolvedImmutableRowTablePlacement::ResolvedImmutableRowTablePlacement(Immutable
             throw std::invalid_argument("A fixed head owner must retain exactly one complete declared native primary range");
     }
 }
+ResolvedImmutableRowTablePlacement::ResolvedImmutableRowTablePlacement(
+    ImmutableRowTableExtent extent, ImmutableRowTableSourceRange range,
+    PhysicalMemoryAllocatorIdentity owner, ImmutableRowTableHostPlacement locality,
+    CPUFixedHeadCoordinates coordinates)
+    : value_(CPUFixedHeadShard{extent, range, owner, locality, coordinates})
+{
+    if (!owner.valid() || owner.world_rank < 0 || !owner.device.is_cpu() ||
+        range.sourceExtent() != extent || range.rows() == 0 ||
+        coordinates.total_shards < 2 || coordinates.total_shards > 16 ||
+        (16 % coordinates.total_shards) != 0 ||
+        coordinates.shard_index < 0 || coordinates.shard_index >= coordinates.total_shards ||
+        coordinates.head_count != static_cast<std::size_t>(16 / coordinates.total_shards) ||
+        coordinates.first_head != static_cast<std::size_t>(coordinates.shard_index) * coordinates.head_count)
+        throw std::invalid_argument("CPU fixed-head shard placement requires valid host owner, range, and 16-head partition coordinates");
+}
 const ImmutableFixedHeadPipelineProjection* ResolvedImmutableRowTablePlacement::fixedHeadPipeline() const noexcept
 {
     const auto* fixed = std::get_if<FixedHeadShards>(&value_);
     return fixed ? fixed->pipeline.get() : nullptr;
 }
 bool ResolvedImmutableRowTablePlacement::isFixedHeadShards() const noexcept {return std::holds_alternative<FixedHeadShards>(value_);}
+bool ResolvedImmutableRowTablePlacement::isCPUFixedHeadShard() const noexcept {return std::holds_alternative<CPUFixedHeadShard>(value_);}
 bool ResolvedImmutableRowTablePlacement::isHostAdaptive() const noexcept {return std::holds_alternative<HostAdaptive>(value_);}
 bool ResolvedImmutableRowTablePlacement::isGPUAdaptive() const noexcept {return std::holds_alternative<GPUAdaptive>(value_);}
+ImmutableRowTableSourceRange ResolvedImmutableRowTablePlacement::cpuFixedHeadSourceRange() const
+{
+    if (const auto *c = std::get_if<CPUFixedHeadShard>(&value_)) return c->range;
+    throw std::logic_error("This placement does not own a CPU fixed-head shard");
+}
+ResolvedImmutableRowTablePlacement::CPUFixedHeadCoordinates ResolvedImmutableRowTablePlacement::cpuFixedHeadCoordinates() const
+{
+    if (const auto *c = std::get_if<CPUFixedHeadShard>(&value_)) return c->coordinates;
+    throw std::logic_error("This placement does not own a CPU fixed-head shard");
+}
 const ImmutableRowTableStoragePolicy &ResolvedImmutableRowTablePlacement::storagePolicy() const
 {
     if(const auto *w=std::get_if<WholeTier>(&value_))return w->storage;
@@ -162,6 +188,7 @@ ImmutableRowStorage ResolvedImmutableRowTablePlacement::storage() const {return 
 const ImmutableRowTableHostPlacement &ResolvedImmutableRowTablePlacement::hostPlacement() const
 {
     if(isFixedHeadShards())throw std::logic_error("Fixed GPU source ranges have no hosted placement");
+    if(const auto *c=std::get_if<CPUFixedHeadShard>(&value_))return c->locality;
     if(const auto *w=std::get_if<WholeTier>(&value_))return w->locality;
     const auto &layout=isGPUAdaptive()?gpuAdaptiveLayout():hostAdaptiveLayout();
     const auto host=layout.sourceServices().front().allocator;
@@ -173,6 +200,7 @@ const ImmutableRowTableHostPlacement &ResolvedImmutableRowTablePlacement::hostPl
 const ImmutableRowTableExtent &ResolvedImmutableRowTablePlacement::extent() const noexcept
 {
     if(const auto *w=std::get_if<WholeTier>(&value_))return w->extent;
+    if(const auto *c=std::get_if<CPUFixedHeadShard>(&value_))return c->extent;
     if(const auto *f=std::get_if<FixedHeadShards>(&value_))return f->layout.extent();
     if(const auto *a=std::get_if<GPUAdaptive>(&value_))return a->layout.extent();
     return std::get<HostAdaptive>(value_).layout.extent();
@@ -180,6 +208,7 @@ const ImmutableRowTableExtent &ResolvedImmutableRowTablePlacement::extent() cons
 ImmutableRowAllocatorInventory ResolvedImmutableRowTablePlacement::allocators() const noexcept
 {
     if(const auto *w=std::get_if<WholeTier>(&value_))return {w->allocators};
+    if(const auto *c=std::get_if<CPUFixedHeadShard>(&value_))return {{&c->owner,1}};
     // Pipeline stages may retain source shards without performing the PLE
     // lookup. Project every original storage owner directly from the layout;
     // the separate consumer inventory only grants permission to issue reads.
@@ -194,6 +223,7 @@ ImmutableRowAllocatorInventory ResolvedImmutableRowTablePlacement::allocators() 
 std::span<const PhysicalMemoryAllocatorIdentity> ResolvedImmutableRowTablePlacement::consumers() const noexcept
 {
     if(const auto *w=std::get_if<WholeTier>(&value_))return w->consumers;
+    if(const auto *c=std::get_if<CPUFixedHeadShard>(&value_))return {&c->owner,1};
     if(const auto *f=std::get_if<FixedHeadShards>(&value_))return f->layout.consumers();
     if(const auto *a=std::get_if<GPUAdaptive>(&value_))return a->layout.consumers();
     return std::get<HostAdaptive>(value_).layout.consumers();
@@ -210,6 +240,7 @@ ImmutableRowLookupExecution ResolvedImmutableRowTablePlacement::lookupForConsume
 {
     requireConsumer(identity);
     if(isFixedHeadShards())return ImmutableRowLookupExecution::FixedHeadShardGPU;
+    if(isCPUFixedHeadShard())return ImmutableRowLookupExecution::FixedHeadShardCPU;
     if(isGPUAdaptive())return ImmutableRowLookupExecution::AdaptiveGPUCache;
     return isHostAdaptive()?ImmutableRowLookupExecution::HostProvider:immutableRowLookupExecution(storage());
 }
@@ -271,8 +302,14 @@ void ResolvedImmutableRowTablePlacement::requireRequestedPolicy(const ImmutableR
     if(requested.isGPUAdaptive())throw std::invalid_argument("GPU adaptive request cannot reuse another storage arm");
     if(isFixedHeadShards())
     {
-        if(!requested.isFixedHeadSharded())
-            throw std::invalid_argument("Retained fixed head shards require the original explicit distribution request");
+        if(!requested.isGPUFixedHeadSharded())
+            throw std::invalid_argument("Retained fixed head shards require the original explicit VRAM distribution request");
+        return;
+    }
+    if(isCPUFixedHeadShard())
+    {
+        if(!requested.isCPUFixedHeadSharded())
+            throw std::invalid_argument("Retained CPU fixed head shard requires the original explicit RAM distribution request");
         return;
     }
     if(requested.isFixedHeadSharded())

@@ -8,6 +8,8 @@
 #include "kernels/common/PagedBodyRecorder.h"
 #include <chrono>
 #include <iomanip>
+#include "execution/moe/CpuRoutedExpertStorageCache.h"
+#include "models/nemochonk/NemoChonkConfig.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 
@@ -1920,6 +1922,61 @@ namespace llaminar2
                     return false;
                 }
                 ++reused_depths;
+                continue;
+            }
+
+            if (cfg.nemochonk)
+            {
+                const int source_layer = depth.source_layer_index >= 0
+                                             ? depth.source_layer_index
+                                             : cfg.n_layers + depth.depth_index;
+                if (cfg.moe.cpu_expert_storage_cache &&
+                    cfg.moe.cpu_expert_storage_cache->managesLayer(source_layer))
+                {
+                    ++prepared_depths;
+                    continue;
+                }
+                const auto concrete_manager = std::dynamic_pointer_cast<WeightManager>(weight_manager_);
+                if (!concrete_manager || !prepared_weight_store_->physicalMemoryAuthority())
+                {
+                    LOG_ERROR("[DGO] NemoChonk MTP depth " << depth.depth_index
+                                                          << " has no prepared CPU expert registry");
+                    return false;
+                }
+                const int num_experts = static_cast<int>(cfg.nemochonk->moe().expert_count);
+                const int d_latent = static_cast<int>(cfg.nemochonk->moe().latent_dim);
+                const int tp_size = std::max(1, cfg.tp_ctx ? cfg.tp_ctx->degree() : 1);
+                const int full_inter = static_cast<int>(cfg.nemochonk->moe().expert_intermediate);
+                const bool nemochonk_tensor_sharded =
+                    tp_size > 1 && (full_inter % tp_size) == 0 && ((full_inter / tp_size) % 256) == 0;
+                const int expected_inter = nemochonk_tensor_sharded ? (full_inter / tp_size) : full_inter;
+                std::vector<bool> expert_mask;
+                if (!nemochonk_tensor_sharded && tp_size > 1)
+                {
+                    const int owner_count =
+                        cfg.moe.owner_participant_count > 1 ? cfg.moe.owner_participant_count : tp_size;
+                    const int owner_idx =
+                        cfg.moe.owner_participant_count > 1 ? cfg.moe.owner_participant_index : cfg.tp_device_idx;
+                    expert_mask = routed_expert_ownership::expertMaskForParticipant(
+                        num_experts, owner_count, owner_idx, source_layer, cfg.moe.owner_order);
+                }
+                const auto &reg = concrete_manager->expertGemmRegistry();
+                for (int e = 0; e < num_experts; ++e)
+                {
+                    if (!expert_mask.empty() && !expert_mask[static_cast<std::size_t>(e)])
+                        continue;
+                    auto up = reg.getEngineLifetime(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
+                    auto down = reg.getEngineLifetime(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                    if (!up || !up->weights_converted() ||
+                        up->get_n() != expected_inter || up->get_k() != d_latent ||
+                        !down || !down->weights_converted() ||
+                        down->get_n() != d_latent || down->get_k() != expected_inter)
+                    {
+                        throw std::invalid_argument(
+                            "NemoChonk CPU MTP expert registry is missing or replaced an original prepared UP/DOWN projection");
+                    }
+                }
+                ++prepared_depths;
                 continue;
             }
 

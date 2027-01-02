@@ -603,6 +603,7 @@ namespace llaminar2
                         binding.n =
                             hints.resolveTerminalProjectionColumns(
                                 /*participant_columns=*/0);
+                        binding.scales_with_serial_family_rows = false;
                     }
                 }
                 else if (is_lm_head)

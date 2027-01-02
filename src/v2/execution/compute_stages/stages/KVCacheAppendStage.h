@@ -179,6 +179,13 @@ namespace llaminar2
                        ? GraphLaunchPreparationPolicy::CaptureOnly
                        : GraphLaunchPreparationPolicy::None;
         }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() && params_.kv_cache && params_.K && params_.V &&
+                params_.kv_cache->k_precision() != ActivationPrecision::AQ8)
+                return CPURetainedTeamMode::MasterSingle;
+            return CPURetainedTeamMode::None;
+        }
         /**
          * @brief Mark this append replay as consuming device-owned sequence state.
          *

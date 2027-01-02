@@ -3025,8 +3025,44 @@ namespace llaminar2
             mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic &&
             mtp.depth_policy.min_depth > 0 &&
             mtp.depth_policy.use_generated_policy;
+        const auto cpu_ssd_tx_start_tp = std::chrono::steady_clock::now();
+        float cpu_ssd_extra_base_us = 0.0f;
+        float cpu_ssd_extra_marginal_us = 0.0f;
+        int effective_draft_loop_cap = speculative_draft_count;
         if (cpu_mtp2_capture_confidence)
-            mtp_depth_controller_->beginDraftTransaction();
+        {
+            if (auto storage_cache = runner_->cpuExpertStorageCache())
+            {
+                const auto io_est = storage_cache->liveStepIoEstimate();
+                if (io_est.valid && io_est.marginal_row_io_us > 0.0)
+                {
+                    cpu_ssd_extra_base_us = static_cast<float>(io_est.base_step_io_us);
+                    cpu_ssd_extra_marginal_us = static_cast<float>(io_est.marginal_row_io_us);
+                    if (mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic &&
+                        io_est.max_safe_draft_depth >= 1 &&
+                        effective_draft_loop_cap > io_est.max_safe_draft_depth)
+                    {
+                        effective_draft_loop_cap = std::max(
+                            std::max(1, mtp.depth_policy.min_depth),
+                            io_est.max_safe_draft_depth);
+                    }
+                }
+            }
+            mtp_depth_controller_->beginDraftTransaction(
+                cpu_ssd_extra_base_us,
+                cpu_ssd_extra_marginal_us);
+        }
+        if (mpi_coordinated_mode_ && mpi_ctx_ && mpi_ctx_->world_size() > 1)
+        {
+            const int ws = mpi_ctx_->world_size();
+            const int32_t local_cap = static_cast<int32_t>(effective_draft_loop_cap);
+            std::vector<int32_t> rank_caps(static_cast<size_t>(ws), local_cap);
+            mpi_ctx_->allgather_bytes(&local_cap, rank_caps.data(), sizeof(int32_t));
+            int32_t min_cap = local_cap;
+            for (const int32_t c : rank_caps)
+                min_cap = std::min(min_cap, c);
+            effective_draft_loop_cap = std::max(1, static_cast<int>(min_cap));
+        }
 
         // CPU Prompt-Suffix Automaton (Track 77C / H-14, exact GPU parity):
         // Probe the request-owned committed SAM before issuing neural sidecar
@@ -3051,22 +3087,25 @@ namespace llaminar2
             !runner_->primaryDeviceId().is_gpu() &&
             mtpRankRequiresModelCollectives(mtpRankParticipation());
 
+        const double cpu_ssd_base_ms = static_cast<double>(cpu_ssd_extra_base_us) * 1e-3;
+        const double cpu_ssd_marginal_ms = static_cast<double>(cpu_ssd_extra_marginal_us) * 1e-3;
         const auto cpu_prompt_suffix_costs = [&]() -> std::pair<double, double>
         {
             if (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
                 mtp_depth_controller_->mtp2Policy().ledger.valid())
             {
                 const auto &led = mtp_depth_controller_->mtp2Policy().ledger;
-                const double v_ms = static_cast<double>(led.transactionTimeUs(0u)) * 1e-3;
+                const double v_ms = static_cast<double>(led.transactionTimeUs(0u)) * 1e-3 + cpu_ssd_base_ms;
                 const double cn_ms = static_cast<double>(led.draft_hop_us) * 1e-3;
                 if (v_ms > 0.0 && cn_ms > 0.0)
                     return {v_ms, cn_ms};
             }
-            return {24.0, 1.5};
+            return {24.0 + cpu_ssd_base_ms, 1.5};
         };
         const auto cpu_prompt_suffix_verifier_ms =
             [&](uint32_t burst_len) -> double
         {
+            const double ssd_ms = cpu_ssd_base_ms + static_cast<double>(burst_len) * cpu_ssd_marginal_ms;
             if (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
                 mtp_depth_controller_->mtp2Policy().ledger.valid())
             {
@@ -3075,9 +3114,9 @@ namespace llaminar2
                 const double draft_us = static_cast<double>(burst_len) * static_cast<double>(led.draft_hop_us);
                 const double ver_ms = (total_us - draft_us) * 1e-3;
                 if (ver_ms > 0.01)
-                    return ver_ms;
+                    return ver_ms + ssd_ms;
             }
-            return cpu_prompt_suffix_costs().first;
+            return cpu_prompt_suffix_costs().first + static_cast<double>(burst_len) * cpu_ssd_marginal_ms;
         };
         const auto cpu_prompt_suffix_baseline_neural_ms =
             [&](int depth_cap) -> double
@@ -3088,6 +3127,7 @@ namespace llaminar2
                     : std::clamp(cpu_mtp_prompt_suffix_controller_.emaNeuralDepth(),
                                  1.0,
                                  static_cast<double>(std::max(1, depth_cap)));
+            const double ssd_ms = cpu_ssd_base_ms + d_eff * cpu_ssd_marginal_ms;
             if (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
                 mtp_depth_controller_->mtp2Policy().ledger.valid())
             {
@@ -3095,10 +3135,10 @@ namespace llaminar2
                 const uint32_t d_u = static_cast<uint32_t>(std::lround(d_eff));
                 const double tx_ms = static_cast<double>(led.transactionTimeUs(d_u)) * 1e-3;
                 if (tx_ms > 0.01)
-                    return tx_ms;
+                    return tx_ms + ssd_ms;
             }
             const auto [v_ms, cn_ms] = cpu_prompt_suffix_costs();
-            return v_ms + d_eff * cn_ms;
+            return v_ms + d_eff * (cn_ms + cpu_ssd_marginal_ms);
         };
 
         bool used_prompt_suffix_burst = false;
@@ -3115,7 +3155,7 @@ namespace llaminar2
             {
                 const auto [v_ms, cn_ms] = cpu_prompt_suffix_costs();
                 prompt_suffix_baseline_ms_for_tx =
-                    cpu_prompt_suffix_baseline_neural_ms(speculative_draft_count);
+                    cpu_prompt_suffix_baseline_neural_ms(effective_draft_loop_cap);
                 const int32_t provisional_prefix =
                     first_token_is_already_emitted_condition
                         ? kMTPPromptSuffixInvalidToken
@@ -3125,7 +3165,7 @@ namespace llaminar2
                     return (*static_cast<const decltype(cpu_prompt_suffix_verifier_ms) *>(ctx))(k);
                 };
                 suffix_probe = cpu_mtp_prompt_suffix_controller_.probeNextTransaction(
-                    speculative_draft_count,
+                    effective_draft_loop_cap,
                     provisional_prefix,
                     v_ms,
                     cn_ms,
@@ -3176,7 +3216,7 @@ namespace llaminar2
                 prompt_suffix_burst_len = used_prompt_suffix_burst
                     ? std::min<uint32_t>(
                           static_cast<uint32_t>(wire[1]),
-                          static_cast<uint32_t>(speculative_draft_count))
+                          static_cast<uint32_t>(effective_draft_loop_cap))
                     : 0u;
                 for (uint32_t i = 0u; i < prompt_suffix_burst_len; ++i)
                     suffix_probe.tokens[i] = wire[2u + i];
@@ -3240,7 +3280,30 @@ namespace llaminar2
             }
         }
 
-        for (int draft_idx = 0; !used_prompt_suffix_burst && draft_idx < speculative_draft_count; ++draft_idx)
+        struct ScopedCPUMTPGreedyShadowArgmax
+        {
+            IInferenceRunner *runner = nullptr;
+            bool armed = false;
+            ScopedCPUMTPGreedyShadowArgmax(IInferenceRunner *r, bool enable)
+                : runner(r), armed(r != nullptr && enable)
+            {
+                if (armed)
+                    runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(true);
+            }
+            ~ScopedCPUMTPGreedyShadowArgmax()
+            {
+                if (armed && runner)
+                    runner->setCPUOrdinaryGreedyShadowArgmaxEnabled(false);
+            }
+        };
+        const bool use_cpu_mtp_greedy_shadow =
+            !runner_->primaryDeviceId().is_gpu() &&
+            !stochastic_verify &&
+            !use_sampling_penalties;
+        ScopedCPUMTPGreedyShadowArgmax cpu_mtp_greedy_shadow_scope(
+            runner_.get(), use_cpu_mtp_greedy_shadow);
+
+        for (int draft_idx = 0; !used_prompt_suffix_burst && draft_idx < effective_draft_loop_cap; ++draft_idx)
         {
             bool sidecar_ok = false;
             bool used_prelaunched_first_sidecar = false;
@@ -3635,6 +3698,8 @@ namespace llaminar2
             }
             if (sidecar_sample_already_done)
             {
+                if (!runner_->primaryDeviceId().is_gpu())
+                    last_host_draft_confidence_q = runner_->lastMTPDraftConfidenceQ();
                 if (use_greedy_device_draft_slots)
                 {
                     PerfStatsCollector::addCounter(
@@ -4172,12 +4237,26 @@ namespace llaminar2
             {
                 const int verify_depth =
                     std::max(0, static_cast<int>(draft_tokens.size()) - 1);
+                std::array<float, mtp2::kMaxDraftDepth + 1> draft_confidences{};
+                std::size_t conf_count = 0u;
+                if (mtp_depth_controller_ && !draft_tokens.empty())
+                {
+                    const auto &q15 = mtp_depth_controller_->lastDraftConfidencesQ15();
+                    conf_count = std::min<std::size_t>(draft_tokens.size(), draft_confidences.size());
+                    draft_confidences[0] = 1.0f;
+                    for (std::size_t d = 1u; d < conf_count; ++d)
+                    {
+                        const uint16_t packed = (d - 1u < q15.size()) ? q15[d - 1u] : 0u;
+                        draft_confidences[d] = (packed > 0u) ? mtp2::unpackConfidenceQ15(packed) : 1.0f;
+                    }
+                }
                 storage_cache->publishDraftHorizon(
                     ++hopt_horizon_step_,
                     verify_depth,
                     std::span<const std::int32_t>(
                         draft_tokens.data(),
-                        draft_tokens.size()));
+                        draft_tokens.size()),
+                    std::span<const float>(draft_confidences.data(), conf_count));
             }
             {
                 PerfStatsCollector::ScopedTimer verifier_timer(
@@ -5140,9 +5219,29 @@ namespace llaminar2
             // Main-state publication and response output commit both succeeded.
             // The same source counts author the learner and diagnostic; no
             // acceptance/rollback arithmetic invents either publication debt.
+            float observed_ssd_step_us = 0.0f;
+            float observed_ssd_t0_us = 0.0f;
+            if (auto storage_cache = runner_->cpuExpertStorageCache())
+            {
+                const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - cpu_ssd_tx_start_tp).count();
+                if (elapsed_ns > 0)
+                    observed_ssd_step_us = static_cast<float>(static_cast<double>(elapsed_ns) * 1e-3);
+                const auto io_est = storage_cache->liveStepIoEstimate();
+                const float ram_t0_us = (mtp_depth_controller_ && mtp_depth_controller_->mtp2Policy().valid &&
+                                         mtp_depth_controller_->mtp2Policy().ledger.valid())
+                    ? mtp_depth_controller_->mtp2Policy().ledger.transactionTimeUs(0u)
+                    : 0.0f;
+                const float ssd_base_us = io_est.valid
+                    ? static_cast<float>(io_est.base_step_io_us)
+                    : cpu_ssd_extra_base_us;
+                if (ram_t0_us + ssd_base_us > 0.0f)
+                    observed_ssd_t0_us = ram_t0_us + ssd_base_us;
+            }
             recordMTPDepthObservation(
                 requested_speculative_draft_count, executed_host_speculative_draft_count, accepted_speculative_prefix,
-                draft_count_budget_limited, /*rollback=*/false, publication);
+                draft_count_budget_limited, /*rollback=*/false, publication,
+                observed_ssd_step_us, observed_ssd_t0_us);
             if (cpu_prompt_suffix_eligible &&
                 (!coordinate_cpu_mtp_mpi_scalars_early ||
                  mpi_ctx_->rank() == mpi_coordinated_root_rank_))

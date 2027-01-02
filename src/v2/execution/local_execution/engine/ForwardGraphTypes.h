@@ -303,6 +303,10 @@ namespace llaminar2
         /** Placement changes can change embedded expert-slot addresses; an old capture is never relabeled. */
         uint64_t moe_placement_epoch = 0;
         uint64_t paged_body_capture_identity = 0; ///< Non-zero for a serving body; stands for the page addresses in its capture.
+        /** Single-seat CPU serving decode identity (seat pointer, state bank pointer, and slot index). */
+        const void *cpu_pooled_kv_seat = nullptr;
+        const void *cpu_serving_state = nullptr;
+        int cpu_pooled_kv_slot = -1;
         /** Semantic diagnostic-node topology embedded in the native graph. */
         uint64_t snapshot_configuration_identity = 1;
 
@@ -374,6 +378,9 @@ namespace llaminar2
                        other.rehydrate_prefix_runtime_on_device &&
                    moe_placement_epoch == other.moe_placement_epoch &&
                    paged_body_capture_identity == other.paged_body_capture_identity &&
+                   cpu_pooled_kv_seat == other.cpu_pooled_kv_seat &&
+                   cpu_serving_state == other.cpu_serving_state &&
+                   cpu_pooled_kv_slot == other.cpu_pooled_kv_slot &&
                    snapshot_configuration_identity ==
                        other.snapshot_configuration_identity;
         }
@@ -703,6 +710,9 @@ namespace llaminar2
             h ^= (std::hash<int>{}(sig.bucket_seq_len) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.rehydrate_prefix_runtime_on_device) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(sig.moe_placement_epoch) + 0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<const void *>{}(sig.cpu_pooled_kv_seat) + 0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<const void *>{}(sig.cpu_serving_state) + 0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<int>{}(sig.cpu_pooled_kv_slot) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(
                       sig.snapshot_configuration_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));

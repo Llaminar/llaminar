@@ -29,7 +29,8 @@ public:
      */
     static std::shared_ptr<const MoEExpertShardCohort> checkedSerialCohort(
         std::span<const MoEOverlayLayerWeightManifest> layers,MoEExpertProjectionOwnership::Geometry source,
-        const std::vector<MoEExpertShardCohort::Participant>& members) {
+        const std::vector<MoEExpertShardCohort::Participant>& members,
+        bool allow_cross_host_numa = false) {
         if(layers.empty())throw std::invalid_argument("CPU joint serial declaration requires every original retained source layer");
         std::shared_ptr<const MoEExpertShardCohort> first;
         int previous=-1;
@@ -37,7 +38,7 @@ public:
             if(layer.layer_idx<=previous)throw std::invalid_argument("CPU joint serial source layers must be original, ordered and unique");
             previous=layer.layer_idx;
             auto cohort=std::make_shared<const MoEExpertShardCohort>(MoEExpertShardCohort::checked(layer,source.experts,members,
-                MoEExpertShardCohort::balancedIntervals(layer,static_cast<int>(members.size()))));
+                MoEExpertShardCohort::balancedIntervals(layer,static_cast<int>(members.size())),allow_cross_host_numa));
             if(cohort->ownership(0).geometry()!=source)
                 throw std::invalid_argument("CPU joint serial source differs from original full E/H/F geometry");
             if(first)for(size_t member=0;member<members.size();++member)

@@ -1081,6 +1081,16 @@ namespace
                     w, row.input, output, chunk, blocks, 0, eff_parts, eff_bpt, next_chunk_data, next_chunk_header);
                 return;
             }
+            if (w.usesCompactMultiScale() && w.codebook_id >= 9 && w.codebook_id <= 17)
+            {
+                if (single_acc)
+                    multi_scale::avx512_compact::dispatchCompactM1AVX512WithPrefetch<multi_scale::Reduction::Contiguous>(
+                        w, row.input, output, chunk, 0, blocks, false, 1, 0, next_chunk_data);
+                else
+                    multi_scale::avx512_compact::dispatchCompactM1AVX512WithPrefetch<multi_scale::Reduction::OrderedPartitions>(
+                        w, row.input, output, chunk, 0, blocks, false, eff_parts, eff_bpt, next_chunk_data);
+                return;
+            }
             if (w.usesQ6KNativeDualScale())
             {
                 gemvQ6KNativeAVX512PartitionRangeUnfolded<true>(
@@ -1097,6 +1107,44 @@ namespace
                         w, row.input, output, chunk, blocks, eff_parts, eff_bpt, next_chunk_data);
                 return;
             }
+            if (w.usesNibbleLUT())
+            {
+                const __m512i lut512 = _mm512_load_si512(reinterpret_cast<const void *>(row.lut.data()));
+                if (single_acc)
+                    gemv_native_quantised_avx512_chunk_native(
+                        w, row.input, output, chunk, 0, blocks, lut512, false, 64, next_chunk_data);
+                else
+                    dispatch_native_avx512_ordered_partitions(
+                        w, row.input, output, chunk, blocks, eff_parts, eff_bpt, lut512, next_chunk_data);
+                return;
+            }
+        }
+#endif
+#if defined(__AVX2__)
+        (void)next_chunk_header;
+        if (next_chunk_data != nullptr && row.isa == ISALevel::AVX2 && row.weights != nullptr)
+        {
+            const auto &w = *row.weights;
+            const int blocks = row.blocks;
+            const int partitions = row.partitions;
+            float *const output = row.output + chunk * 64;
+            const bool is_nibble = w.usesNibbleLUT();
+            const __m256i lut256 = is_nibble
+                ? _mm256_load_si256(reinterpret_cast<const __m256i *>(row.lut.data()))
+                : _mm256_setzero_si256();
+            if (partitions <= 1 || partitions == blocks)
+            {
+                if (is_nibble)
+                    gemv_avx2_chunk_native(w, row.input, output, chunk, 0, blocks, lut256, false, 64, next_chunk_data);
+                else
+                    gemv_avx2_chunk_non_nibble(w, row.input, output, chunk, 0, blocks, false, 64, next_chunk_data);
+            }
+            else
+            {
+                const int bpt = (blocks + partitions - 1) / partitions;
+                gemvAVX2OrderedPartitions(w, row.input, output, chunk, blocks, partitions, bpt, lut256, next_chunk_data);
+            }
+            return;
         }
 #else
         (void)next_chunk_data;
@@ -1817,43 +1865,41 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
             ::llaminar2::cpu::retainedTeamBarrier();
             return;
         }
-        const int route_count_local = static_cast<int>(plan.route_count);
-        const int pair_tasks_candidate = (down_tiles_per_route / 2) * route_count_local;
-        const int pair_peak_chunks = cur_threads > 1
-            ? 2 * ((pair_tasks_candidate + cur_threads - 1) / cur_threads)
-            : down_tasks;
-        const int single_peak_chunks = cur_threads > 1
-            ? ((down_tasks + cur_threads - 1) / cur_threads)
-            : down_tasks;
-        if (down_tiles_per_route >= 4 && (down_tiles_per_route % 2) == 0 &&
-            (cur_threads <= 1 ||
-             (pair_peak_chunks <= single_peak_chunks &&
-              (pair_tasks_candidate >= cur_threads * 4 || (pair_tasks_candidate % cur_threads) == 0))))
+        // Route-major sequential Down streaming: each worker streams 1-2 experts linearly end-to-end
+        // with seamless cross-chunk (and cross-route) prefetching instead of thrashing across all
+        // routes every 2 chunks, using byte-weighted partitioning when routes differ in weight size.
+        int d_begin = 0, d_end = 0;
+        if (!compute_byte_weighted_range(
+                down_route_chunk_bytes, static_cast<int>(plan.route_count),
+                down_tiles_per_route, d_begin, d_end))
         {
-            const int pair_tasks = pair_tasks_candidate;
-#pragma omp for schedule(static) nowait
-            for (int task = 0; task < pair_tasks; ++task)
-            {
-                const int pair = task / route_count_local;
-                const int route = task % route_count_local;
-                const PlanRow row = get_down_row_direct(route);
-                row.tile(row, pair * 2);
-                row.tile(row, pair * 2 + 1);
-            }
-            ::llaminar2::cpu::retainedTeamBarrier();
+            const int base = down_tasks / cur_threads;
+            const int rem = down_tasks % cur_threads;
+            d_begin = cur_tid * base + std::min(cur_tid, rem);
+            d_end = d_begin + base + (cur_tid < rem ? 1 : 0);
         }
-        else
+        for (int task = d_begin; task < d_end; ++task)
         {
-#pragma omp for schedule(static) nowait
-            for (int task = 0; task < down_tasks; ++task)
+            const int route = task / down_tiles_per_route;
+            const int chunk = task % down_tiles_per_route;
+            const PlanRow row = get_down_row_direct(route);
+            const std::uint8_t *next_chunk_ptr = nullptr;
+            const std::uint8_t *next_chunk_hdr = nullptr;
+            if (task + 1 < d_end)
             {
-                const int chunk = task / route_count_local;
-                const int route = task % route_count_local;
-                const PlanRow row = get_down_row_direct(route);
-                row.tile(row, chunk);
+                const int nroute = (task + 1) / down_tiles_per_route;
+                const int nchunk = (task + 1) % down_tiles_per_route;
+                const auto *nw = down_plans[static_cast<size_t>(nroute)].weights;
+                if (nw)
+                {
+                    next_chunk_ptr = nw->interleavedBase() + nw->blockOffset(nchunk, 0);
+                    if (nw->is_superblock)
+                        next_chunk_hdr = nw->interleavedBase() + nw->superblockHeaderOffset(nchunk, 0);
+                }
             }
-            ::llaminar2::cpu::retainedTeamBarrier();
+            runPlanRowTileWithNextChunk(row, chunk, next_chunk_ptr, next_chunk_hdr);
         }
+        ::llaminar2::cpu::retainedTeamBarrier();
     };
 
     if (k_split == 2 || k_split == 4)
@@ -2192,19 +2238,60 @@ bool CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
     const bool fuse_gate_up_swiglu = (fused_peak == unfused_peak);
     if (fuse_gate_up_swiglu)
     {
-        // Chunk-major scheduling spreads heterogeneous codebooks (e.g., a Q8_0
-        // shared expert fused alongside Q4_K/Q5_1 routed experts) evenly across
-        // all workers so no single thread inherits a full heavy-route tail.
-#pragma omp for schedule(static) nowait
-        for (int task = 0; task < activation_tasks; ++task)
+        // Route-major sequential Gate+Up+SwiGLU streaming: each worker streams 1-2 experts linearly
+        // with seamless Gate(chunk) -> Up(chunk) -> Gate(next) cross-chunk prefetching instead of
+        // jumping across all routes every chunk, using byte-weighted partitioning when routes differ
+        // in codebook footprint (e.g. Q8_0 shared expert alongside Q4_K/Q5_1 routed experts).
+        uint64_t route_pair_chunk_bytes[StandaloneMoEOneRowPlan::kMaxRoutes]{};
+        for (int rt = 0; rt < route_count; ++rt)
         {
-            const int chunk = task / route_count;
-            const int route = task % route_count;
+            const auto *gw = gate_plans[static_cast<size_t>(2 * rt)].weights;
+            const auto *uw = gate_plans[static_cast<size_t>(2 * rt + 1)].weights;
+            const uint64_t gb = gw ? static_cast<uint64_t>(gw->interleaved_block_stride) *
+                                         static_cast<uint64_t>(gw->blocks_per_row) : 0u;
+            const uint64_t ub = uw ? static_cast<uint64_t>(uw->interleaved_block_stride) *
+                                         static_cast<uint64_t>(uw->blocks_per_row) : 0u;
+            route_pair_chunk_bytes[rt] = std::max<uint64_t>(1u, gb + ub);
+        }
+        int a_begin = 0, a_end = 0;
+        if (!compute_byte_weighted_range(route_pair_chunk_bytes, route_count, tasks_per_route, a_begin, a_end))
+        {
+            const int base = activation_tasks / cur_threads;
+            const int rem = activation_tasks % cur_threads;
+            a_begin = cur_tid * base + std::min(cur_tid, rem);
+            a_end = a_begin + base + (cur_tid < rem ? 1 : 0);
+        }
+        for (int task = a_begin; task < a_end; ++task)
+        {
+            const int route = task / tasks_per_route;
+            const int chunk = task % tasks_per_route;
             const int offset = chunk * columns_per_task;
             const PlanRow g_row = get_gate_row(2 * route);
             const PlanRow u_row = get_gate_row(2 * route + 1);
-            g_row.tile(g_row, chunk);
-            u_row.tile(u_row, chunk);
+            const std::uint8_t *u_ptr = nullptr;
+            const std::uint8_t *u_hdr = nullptr;
+            if (u_row.weights)
+            {
+                u_ptr = u_row.weights->interleavedBase() + u_row.weights->blockOffset(chunk, 0);
+                if (u_row.weights->is_superblock)
+                    u_hdr = u_row.weights->interleavedBase() + u_row.weights->superblockHeaderOffset(chunk, 0);
+            }
+            runPlanRowTileWithNextChunk(g_row, chunk, u_ptr, u_hdr);
+            const std::uint8_t *ng_ptr = nullptr;
+            const std::uint8_t *ng_hdr = nullptr;
+            if (task + 1 < a_end)
+            {
+                const int nroute = (task + 1) / tasks_per_route;
+                const int nchunk = (task + 1) % tasks_per_route;
+                const auto *ngw = gate_plans[static_cast<size_t>(2 * nroute)].weights;
+                if (ngw)
+                {
+                    ng_ptr = ngw->interleavedBase() + ngw->blockOffset(nchunk, 0);
+                    if (ngw->is_superblock)
+                        ng_hdr = ngw->interleavedBase() + ngw->superblockHeaderOffset(nchunk, 0);
+                }
+            }
+            runPlanRowTileWithNextChunk(u_row, chunk, ng_ptr, ng_hdr);
             alignas(64) float values[columns_per_task];
             computeSwiGLU64(g_row.output + offset, u_row.output + offset, values,
                             down_plans[route].weights->numerical_policy, plan.swiglu_limit);

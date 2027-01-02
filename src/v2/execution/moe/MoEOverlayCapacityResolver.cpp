@@ -85,12 +85,24 @@ namespace llaminar2
 
         [[nodiscard]] bool resourceCanAdd(
             const ResourceState &resource,
-            std::size_t bytes)
+            std::size_t bytes,
+            bool preserve_cpu_os_headroom = false)
         {
             const auto bom = resource.memory.build();
             const std::size_t used = bom.incrementalBytes();
-            const std::size_t available =
-                bom.resource().admission_available_bytes;
+            std::size_t available = bom.resource().admission_available_bytes;
+            if (preserve_cpu_os_headroom && bom.resource().device.is_cpu())
+            {
+                constexpr std::size_t kMinHostForOsHeadroom = 4ULL << 30;
+                constexpr std::size_t kMinOsHeadroom = 512ULL << 20;
+                constexpr std::size_t kMaxOsHeadroom = 4ULL << 30;
+                if (available >= kMinHostForOsHeadroom)
+                {
+                    const std::size_t os_headroom =
+                        std::clamp(available / 10u, kMinOsHeadroom, kMaxOsHeadroom);
+                    available = available > os_headroom ? (available - os_headroom) : 0u;
+                }
+            }
             return used <= available && bytes <= available - used;
         }
 
@@ -302,13 +314,16 @@ namespace llaminar2
         [[nodiscard]] bool chargesFit(
             const std::map<std::string, std::size_t> &charges,
             const std::unordered_map<std::string, std::size_t> &resource_index,
-            const std::vector<ResourceState> &resources)
+            const std::vector<ResourceState> &resources,
+            bool preserve_cpu_os_headroom = false)
         {
             return std::all_of(
                 charges.begin(), charges.end(), [&](const auto &entry)
                 {
                     return resourceCanAdd(
-                        resources[resource_index.at(entry.first)], entry.second);
+                        resources[resource_index.at(entry.first)],
+                        entry.second,
+                        preserve_cpu_os_headroom);
                 });
         }
 
@@ -332,7 +347,8 @@ namespace llaminar2
             TierState &tier,
             int layer_idx,
             const std::unordered_map<std::string, std::size_t> &resource_index,
-            std::vector<ResourceState> &resources)
+            std::vector<ResourceState> &resources,
+            bool preserve_cpu_os_headroom = false)
         {
             const std::size_t layer = static_cast<std::size_t>(layer_idx);
             if (!tier.request->max_live_experts_per_layer.empty() &&
@@ -343,7 +359,7 @@ namespace llaminar2
             }
             const auto live_charges = nextLiveCharges(
                 tier, layer_idx, resource_index, resources);
-            if (!chargesFit(live_charges, resource_index, resources))
+            if (!chargesFit(live_charges, resource_index, resources, preserve_cpu_os_headroom))
                 return false;
             commitCharges(
                 live_charges, resource_index, resources, /*shadow=*/false);
@@ -1263,7 +1279,8 @@ namespace llaminar2
                     {
                         if (addOneLiveExpert(
                                 tier, layer,
-                                resource_index, resources))
+                                resource_index, resources,
+                                /*preserve_cpu_os_headroom=*/true))
                         {
                             --unassigned[static_cast<std::size_t>(layer)];
                             admitted = true;

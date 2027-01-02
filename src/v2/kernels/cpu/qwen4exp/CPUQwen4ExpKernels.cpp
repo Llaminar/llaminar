@@ -341,6 +341,7 @@ public:
     {
         detail::validate(a);
         const int rows = liveRows(a.extent);
+        const int vectorWidth = cpu_detail::vectorWidth();
         auto work = [&]() {
 #pragma omp for schedule(static)
             for (std::size_t task = 0; task < static_cast<std::size_t>(rows) * 4; ++task)
@@ -354,7 +355,7 @@ public:
                     const int count = std::min(256, a.hidden - segment);
                     int lane = 0;
 #if defined(__AVX512F__)
-                    if (cpu_detail::vectorWidth() == 16)
+                    if (vectorWidth == 16)
                         for (; lane + 16 <= count; lane += 16)
                             _mm512_store_ps(partial + lane, _mm512_fmadd_ps(
                                 _mm512_loadu_ps(a.normalizedKey + base + segment + lane),
@@ -362,7 +363,7 @@ public:
                                 _mm512_load_ps(partial + lane)));
 #endif
 #if defined(__AVX2__)
-                    if (cpu_detail::vectorWidth() >= 8)
+                    if (vectorWidth >= 8)
                         for (; lane + 8 <= count; lane += 8)
                             _mm256_store_ps(partial + lane, _mm256_fmadd_ps(
                                 _mm256_loadu_ps(a.normalizedKey + base + segment + lane),
@@ -379,7 +380,26 @@ public:
                 const float sign = similarity > 0 ? 1.0f : (similarity < 0 ? -1.0f : 0.0f);
                 const float gate = sigmoid(sign * std::sqrt(std::max(std::abs(similarity), 1e-6f)));
                 const auto valueBase = static_cast<std::size_t>(task / 4) * a.hidden;
-                for (int channel = 0; channel < a.hidden; ++channel)
+                int channel = 0;
+#if defined(__AVX512F__)
+                if (vectorWidth == 16)
+                {
+                    const __m512 vg = _mm512_set1_ps(gate);
+                    for (; channel + 16 <= a.hidden; channel += 16)
+                        _mm512_storeu_ps(a.gated + base + channel,
+                            _mm512_mul_ps(vg, _mm512_loadu_ps(a.value + valueBase + channel)));
+                }
+#endif
+#if defined(__AVX2__)
+                if (vectorWidth >= 8)
+                {
+                    const __m256 vg = _mm256_set1_ps(gate);
+                    for (; channel + 8 <= a.hidden; channel += 8)
+                        _mm256_storeu_ps(a.gated + base + channel,
+                            _mm256_mul_ps(vg, _mm256_loadu_ps(a.value + valueBase + channel)));
+                }
+#endif
+                for (; channel < a.hidden; ++channel)
                     a.gated[base + channel] = gate * a.value[valueBase + channel];
             }
         };
@@ -392,41 +412,77 @@ public:
         const auto channels = static_cast<std::size_t>(a.channels);
         const int vectorWidth = cpu_detail::vectorWidth();
         channelBlocks(liveRows(a.extent), a.channels, [&](std::size_t row, int begin, int end) {
+            const float *src_tap[4];
+            for (int tap = 0; tap < 4; ++tap)
+            {
+                const auto source = static_cast<std::ptrdiff_t>(row) - 9 + 3 * tap;
+                src_tap[tap] = source < 0 ? (a.priorHistory + (source + 9) * channels)
+                                          : (a.normalized + source * channels);
+            }
             int channel = begin;
 #if defined(__AVX512F__)
             if (vectorWidth == 16)
+            {
+                const __m512i idx_t0 = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29);
+                const __m512i idx_t2 = _mm512_setr_epi32(2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15, 19, 23, 27, 31);
+                const __m512i idx_lo = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+                const __m512i idx_hi = _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
                 for (; channel + 16 <= end; channel += 16)
                 {
-                    auto sum = _mm512_setzero_ps();
-                    const auto indices = _mm512_setr_epi32(0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60);
-                    for (int tap = 0; tap < 4; ++tap)
-                    {
-                        const auto source = static_cast<std::ptrdiff_t>(row) - 9 + 3 * tap;
-                        const auto *values = source < 0 ? a.priorHistory + (source + 9) * channels
-                                                       : a.normalized + source * channels;
-                        sum = _mm512_fmadd_ps(_mm512_loadu_ps(values + channel),
-                            _mm512_i32gather_ps(indices, a.weights + channel * 4 + tap, sizeof(float)), sum);
-                    }
+                    // Load 16 channels x 4 taps = 64 contiguous floats and deinterleave into 4 tap ZMMs in registers.
+                    const float *wp = a.weights + static_cast<std::size_t>(channel) * 4u;
+                    const __m512 r0 = _mm512_loadu_ps(wp + 0);
+                    const __m512 r1 = _mm512_loadu_ps(wp + 16);
+                    const __m512 r2 = _mm512_loadu_ps(wp + 32);
+                    const __m512 r3 = _mm512_loadu_ps(wp + 48);
+                    const __m512 a01 = _mm512_permutex2var_ps(r0, idx_t0, r1);
+                    const __m512 b01 = _mm512_permutex2var_ps(r2, idx_t0, r3);
+                    const __m512 a23 = _mm512_permutex2var_ps(r0, idx_t2, r1);
+                    const __m512 b23 = _mm512_permutex2var_ps(r2, idx_t2, r3);
+                    const __m512 wt0 = _mm512_permutex2var_ps(a01, idx_lo, b01);
+                    const __m512 wt1 = _mm512_permutex2var_ps(a01, idx_hi, b01);
+                    const __m512 wt2 = _mm512_permutex2var_ps(a23, idx_lo, b23);
+                    const __m512 wt3 = _mm512_permutex2var_ps(a23, idx_hi, b23);
+
+                    __m512 sum = _mm512_fmadd_ps(_mm512_loadu_ps(src_tap[0] + channel), wt0, _mm512_setzero_ps());
+                    sum = _mm512_fmadd_ps(_mm512_loadu_ps(src_tap[1] + channel), wt1, sum);
+                    sum = _mm512_fmadd_ps(_mm512_loadu_ps(src_tap[2] + channel), wt2, sum);
+                    sum = _mm512_fmadd_ps(_mm512_loadu_ps(src_tap[3] + channel), wt3, sum);
                     const auto index = row * channels + channel;
                     const auto activation = _mm512_mul_ps(sum, cpu_detail::sigmoid(sum));
                     const auto ple = _mm512_add_ps(_mm512_loadu_ps(a.gated + index), activation);
                     _mm512_storeu_ps(a.output + index, _mm512_add_ps(_mm512_loadu_ps(a.residual + index), ple));
                 }
+            }
 #endif
 #if defined(__AVX2__)
             if (vectorWidth >= 8)
                 for (; channel + 8 <= end; channel += 8)
                 {
-                    auto sum = _mm256_setzero_ps();
-                    const auto indices = _mm256_setr_epi32(0,4,8,12,16,20,24,28);
-                    for (int tap = 0; tap < 4; ++tap)
-                    {
-                        const auto source = static_cast<std::ptrdiff_t>(row) - 9 + 3 * tap;
-                        const auto *values = source < 0 ? a.priorHistory + (source + 9) * channels
-                                                       : a.normalized + source * channels;
-                        sum = _mm256_fmadd_ps(_mm256_loadu_ps(values + channel),
-                            _mm256_i32gather_ps(a.weights + channel * 4 + tap, indices, sizeof(float)), sum);
-                    }
+                    // Load 8 channels x 4 taps = 32 contiguous floats and transpose in YMM registers (zero gather).
+                    const float *wp = a.weights + static_cast<std::size_t>(channel) * 4u;
+                    const __m256 r0 = _mm256_loadu_ps(wp + 0);  // [c0:0..3, c1:0..3]
+                    const __m256 r1 = _mm256_loadu_ps(wp + 8);  // [c2:0..3, c3:0..3]
+                    const __m256 r2 = _mm256_loadu_ps(wp + 16); // [c4:0..3, c5:0..3]
+                    const __m256 r3 = _mm256_loadu_ps(wp + 24); // [c6:0..3, c7:0..3]
+                    // Pair lo/hi 128b lanes across [c0,c4], [c1,c5], [c2,c6], [c3,c7] so 4x4 transpose maps directly to [0..7].
+                    const __m256 q0 = _mm256_permute2f128_ps(r0, r2, 0x20); // [c0:0..3, c4:0..3]
+                    const __m256 q1 = _mm256_permute2f128_ps(r0, r2, 0x31); // [c1:0..3, c5:0..3]
+                    const __m256 q2 = _mm256_permute2f128_ps(r1, r3, 0x20); // [c2:0..3, c6:0..3]
+                    const __m256 q3 = _mm256_permute2f128_ps(r1, r3, 0x31); // [c3:0..3, c7:0..3]
+                    const __m256 u0 = _mm256_unpacklo_ps(q0, q1); // [c0:0,c1:0,c0:1,c1:1 | c4:0,c5:0,c4:1,c5:1]
+                    const __m256 u1 = _mm256_unpackhi_ps(q0, q1); // [c0:2,c1:2,c0:3,c1:3 | c4:2,c5:2,c4:3,c5:3]
+                    const __m256 u2 = _mm256_unpacklo_ps(q2, q3); // [c2:0,c3:0,c2:1,c3:1 | c6:0,c7:0,c6:1,c7:1]
+                    const __m256 u3 = _mm256_unpackhi_ps(q2, q3); // [c2:2,c3:2,c2:3,c3:3 | c6:2,c7:2,c6:3,c7:3]
+                    const __m256 wt0 = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(1, 0, 1, 0));
+                    const __m256 wt1 = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(3, 2, 3, 2));
+                    const __m256 wt2 = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(1, 0, 1, 0));
+                    const __m256 wt3 = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(3, 2, 3, 2));
+
+                    __m256 sum = _mm256_fmadd_ps(_mm256_loadu_ps(src_tap[0] + channel), wt0, _mm256_setzero_ps());
+                    sum = _mm256_fmadd_ps(_mm256_loadu_ps(src_tap[1] + channel), wt1, sum);
+                    sum = _mm256_fmadd_ps(_mm256_loadu_ps(src_tap[2] + channel), wt2, sum);
+                    sum = _mm256_fmadd_ps(_mm256_loadu_ps(src_tap[3] + channel), wt3, sum);
                     const auto index = row * channels + channel;
                     const auto ple = _mm256_add_ps(_mm256_loadu_ps(a.gated + index), avx2::fast_silu(sum));
                     _mm256_storeu_ps(a.output + index, _mm256_add_ps(_mm256_loadu_ps(a.residual + index), ple));

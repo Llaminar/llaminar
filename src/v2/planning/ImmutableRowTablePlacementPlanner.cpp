@@ -324,6 +324,41 @@ std::shared_ptr<const ResolvedImmutableRowTablePlacement> ImmutableRowTableExecu
         source_.ple_table_rows,static_cast<std::size_t>(source_.ple_table_row_bytes));
     if(source_extent!=input.extent() || source_.ple_table_native_bytes!=source_extent.nativeBytes())
         throw std::invalid_argument("Fixed head placement has a foreign original source extent");
+    if (requested_.isCPUFixedHeadSharded())
+    {
+        const auto &offsets = source_.ple_head_offsets;
+        const auto &sizes = source_.ple_head_vocab_sizes;
+        if (source_.ple_heads != 16 || offsets.size() != 16 || sizes.size() != 16 ||
+            consumers_.size() != 1 || input.consumers().size() != 1 ||
+            !input.consumers().front().device.is_cpu())
+            throw std::invalid_argument("CPU fixed-head placement requires 16 original heads and one rank-local CPU consumer");
+        const auto &c = consumers_.front();
+        if (c.tp_topology != ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU ||
+            c.shards < 2 || c.shards > 16 || (16 % c.shards) != 0 ||
+            c.tp_coordinate < 0 || c.tp_coordinate >= c.shards ||
+            c.first_layer != 0 || c.last_layer < static_cast<int>(source_.ple_decoder_layer) ||
+            !c.resource.sameAllocator(input.consumers().front()))
+            throw std::invalid_argument("CPU fixed-head provision is not a valid full-main global CPU TP participant");
+        std::uint64_t prev_end = 0;
+        for (std::size_t head = 0; head < 16; ++head)
+        {
+            if (!sizes[head] || offsets[head] < prev_end || offsets[head] >= source_extent.rows() ||
+                sizes[head] > source_extent.rows() - offsets[head])
+                throw std::invalid_argument("CPU fixed-head placement has invalid or overlapping source heads");
+            prev_end = offsets[head] + sizes[head];
+        }
+        const std::size_t head_count = static_cast<std::size_t>(16 / c.shards);
+        const std::size_t first_head = static_cast<std::size_t>(c.tp_coordinate) * head_count;
+        const std::size_t after_head = first_head + head_count;
+        const std::uint64_t begin = first_head ? offsets[first_head] : 0;
+        const std::uint64_t finish = after_head == 16 ? source_extent.rows() : offsets[after_head];
+        const auto range = ImmutableRowTableSourceRange::checked(source_extent, begin, finish - begin);
+        const ResolvedImmutableRowTablePlacement::CPUFixedHeadCoordinates coords{
+            c.tp_coordinate, c.shards, first_head, head_count};
+        return std::shared_ptr<const ResolvedImmutableRowTablePlacement>(
+            new ResolvedImmutableRowTablePlacement(source_extent, range,
+                identity(input.host()), input.hostPlacement(), coords));
+    }
     if (const auto& pipeline = input.fixedHeadPipeline()) {
         const auto& offsets = source_.ple_head_offsets;
         const auto& sizes = source_.ple_head_vocab_sizes;
@@ -442,7 +477,33 @@ ImmutableRowTablePlacementSelection ImmutableRowTablePlacementPlanner::select(
     if(!request.execution_provision)
         return select(request.requested,request.input,higher_priority,request.contributions);
     request.execution_provision->require(request.requested,request.input,higher_priority);
-    if(request.requested.isFixedHeadSharded())
+    if (request.requested.isCPUFixedHeadSharded())
+    {
+        if (!higher_priority.fits() || request.contributions.ram.totalBytes() ||
+            request.contributions.mmap.totalBytes())
+            throw std::invalid_argument("CPU fixed-head final admission requires fitting frozen base and prepriced execution");
+        for (const auto &bom : higher_priority.resources())
+            if (bom.resource().world_rank == request.input.host().world_rank &&
+                (bom.bytes(PhysicalMemoryOwner::ImmutableTableStorage) || bom.bytes(PhysicalMemoryOwner::ImmutableLookupStaging)))
+                throw std::invalid_argument("CPU fixed-head base already contains unresolved native table/hosted staging owners");
+        auto placement = request.execution_provision->fixedHeadPlacement(request.input);
+        const auto shard_bytes = ImmutableRowTable::physicalBytesForNativeExtent(
+            placement->cpuFixedHeadSourceRange().nativeBytes(),
+            ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
+        PhysicalMemoryPlanBuilder candidate(higher_priority);
+        candidate.add(request.input.host(), PhysicalMemoryOwner::ImmutableTableStorage, shard_bytes);
+        auto complete = candidate.build();
+        if (!complete.fits())
+        {
+            std::string diagnostic = "Explicit CPU fixed-head native shard exceeds complete frozen PMA capacity";
+            for (const auto &bom : complete.resources())
+                if (!bom.fits())
+                    diagnostic += "; " + bom.summary() + " deficit_bytes=" + std::to_string(bom.deficitBytes());
+            throw PhysicalMemoryCapacityExhausted(diagnostic);
+        }
+        return {std::move(placement), std::move(complete)};
+    }
+    if(request.requested.isGPUFixedHeadSharded())
     {
         if(!higher_priority.fits() || !request.contributions.vram || request.contributions.ram.totalBytes() ||
            request.contributions.mmap.totalBytes())

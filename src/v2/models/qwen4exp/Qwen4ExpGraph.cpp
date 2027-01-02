@@ -1142,6 +1142,23 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
             return ImmutableLookupStage::Storage{ImmutableLookupStage::ResidentGPUStorage{std::move(table),
                 DeviceGenerationControlBinding::admit(*arena_,device,0)}};
         }
+        if (tier == ImmutableRowLookupExecution::FixedHeadShardCPU)
+        {
+            auto table = model_ctx_->hostImmutableRowProvider();
+            const auto coords = config_.ngram_table_placement->cpuFixedHeadCoordinates();
+            const auto expected_range = config_.ngram_table_placement->cpuFixedHeadSourceRange();
+            if (!device.is_cpu() || !table || table->wholeStorage() != ImmutableRowStorage::RAM ||
+                table->sourceRange() != expected_range)
+                throw std::logic_error("Flash Next CPU fixed-head PLE provider differs from its admitted shard range");
+            const auto *global_tp = dynamic_cast<const IGlobalTPContext *>(config_.tp_ctx);
+            if (!global_tp || global_tp->degree() != coords.total_shards ||
+                global_tp->myIndex() != coords.shard_index)
+                throw std::logic_error("Flash Next CPU fixed-head PLE requires its exact GlobalTPContext communicator");
+            const auto native = integer(BufferId::QFN_NGRAM_NATIVE_ROWS);
+            return ImmutableLookupStage::Storage{ImmutableLookupStage::CPUStorage{
+                std::move(table), native, global_tp,
+                coords.first_head, coords.head_count, coords.shard_index, coords.total_shards}};
+        }
         auto table=model_ctx_->hostImmutableRowProvider();
         if (!table || (config_.ngram_table_placement->isHostAdaptive()
             ? table->mode()!=HostImmutableRowMode::AdaptiveRAMSSD
@@ -1977,7 +1994,10 @@ void Qwen4ExpGraph::postForwardGraphComposition(
                 (void)lowerCPUPrefillSequenceParallelPLE(
                     graph, "layer" + std::to_string(cpu_sp_cfg.ple_layer) + "_ple_", cpu_sp_cfg);
             }
-            if (qfnSequenceParallelHCMode() != Qwen4ExpSequenceParallelHCMode::Off &&
+            const auto sp_mode = qfnSequenceParallelHCMode();
+            if (sp_mode != Qwen4ExpSequenceParallelHCMode::Off &&
+                (sp_mode != Qwen4ExpSequenceParallelHCMode::Auto ||
+                 config_.tp_ctx->hasFastInTeamShmemAllgather()) &&
                 input.seq_len >= 64 && !input.sequence_lengths_device)
             {
                 auto shared_sp_router_scratch = std::make_shared<MoERoutingStage::SPPrefillRouterScratch>();

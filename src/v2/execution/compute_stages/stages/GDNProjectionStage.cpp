@@ -27,6 +27,7 @@
 #include "../../../tensors/Tensors.h"
 #include "../../../tensors/TensorKernels.h"
 #include "../../../utils/Logger.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/PerfStatsCollector.h"
 
 #include <algorithm>
@@ -177,7 +178,7 @@ namespace llaminar2
             const std::vector<size_t> &indices,
             const std::array<std::optional<uint8_t>, 4> &native_codebooks)
         {
-            if (!PerfStatsCollector::isDomainEnabled("kernel"))
+            if (!PerfStatsCollector::isDomainEnabled("kernel") || omp_get_thread_num() != 0)
                 return;
 
             std::ostringstream names;
@@ -576,6 +577,16 @@ namespace llaminar2
         return gemm;
     }
 
+    void GDNProjectionStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        (void)resolveGemm(params_.w_qkv, params_.gemm_qkv, "w_qkv");
+        (void)resolveGemm(params_.w_z, params_.gemm_z, "w_z");
+        (void)resolveGemm(params_.w_a, params_.gemm_a, "w_a");
+        (void)resolveGemm(params_.w_b, params_.gemm_b, "w_b");
+    }
+
     bool GDNProjectionStage::execute(IDeviceContext *ctx)
     {
         if (!ensureContext(ctx, "GDNProjectionStage"))
@@ -640,10 +651,13 @@ namespace llaminar2
         }
 
         // Set GPU stream on all engines (no-op for CPU)
-        bindStageStream(gemm_qkv);
-        bindStageStream(gemm_z);
-        bindStageStream(gemm_a);
-        bindStageStream(gemm_b);
+        if (params_.device_id.is_gpu())
+        {
+            bindStageStream(gemm_qkv);
+            bindStageStream(gemm_z);
+            bindStageStream(gemm_a);
+            bindStageStream(gemm_b);
+        }
 
         // Each compatible group quantizes once. GPU prefill can fork its
         // persistent projection streams; CPU decode shares one OpenMP region.

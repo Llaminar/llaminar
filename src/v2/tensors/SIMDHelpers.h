@@ -4676,7 +4676,12 @@ namespace llaminar2
             // Compute scale
             float d = max_abs / 127.0f;
             float id = 1.0f / d;
+#if defined(__F16C__)
+            dst.d = static_cast<uint16_t>(
+                _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT)));
+#else
             dst.d = fp32_to_fp16(d);
+#endif
 
             // Scale (no explicit clamping needed: |v| ≤ max_abs ⇒ |scaled| ≤ 127,
             // and packs_epi32/packs_epi16 saturate any ±128 from FP rounding)

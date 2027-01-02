@@ -232,8 +232,27 @@ namespace llaminar2
             if (stages.size() < 2) return false;
             const auto first = observedStageHardwareClass(stages.front(), inventory);
             for (std::size_t i = 1; i < stages.size(); ++i)
-                if (!(observedStageHardwareClass(stages[i], inventory) == first))
+            {
+                const auto cur = observedStageHardwareClass(stages[i], inventory);
+                if (cur.backend != first.backend ||
+                    cur.native_isa != first.native_isa ||
+                    cur.compute_units != first.compute_units)
                     return true;
+                if (cur.backend == DeviceType::CPU &&
+                    cur.per_device_total_bytes > 0 && first.per_device_total_bytes > 0)
+                {
+                    // Identical Linux VM SKUs routinely differ by ~100 MiB in MemTotal
+                    // due to kernel/firmware e820 reservations; require >5% RAM difference.
+                    const std::uint64_t hi = std::max(cur.per_device_total_bytes, first.per_device_total_bytes);
+                    const std::uint64_t lo = std::min(cur.per_device_total_bytes, first.per_device_total_bytes);
+                    if ((hi - lo) * 20u > hi)
+                        return true;
+                }
+                else if (cur.per_device_total_bytes != first.per_device_total_bytes)
+                {
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -350,16 +369,68 @@ namespace llaminar2
                 addPartition(automaticPipelineLayerCountsWeighted(main_layers, tail_adjusted));
             }
 
-            if (stages.size() == 2u && main_layers >= 8 && stagesAreHeterogeneous(stages, inventory))
+            if (stages.size() == 2u && main_layers >= 8)
             {
-                // Bounded symmetric eighth ladder for heterogeneous 2-stage PP:
-                // lets cost/BOM admission shift layers toward either a faster or
-                // higher-capacity stage without hardcoding any hardware ratio.
-                for (const int num : {1, 2, 3, 4, 5, 6, 7})
+                // Bounded fine balance neighborhood around the midpoint (40/45/55/60%)
+                // lets measured calibration automatically compensate for cloud CPU/GPU
+                // turbo-bin skew, PLE head-stage overhead, or asymmetric per-layer quants
+                // even when two nodes report identical nominal hardware specs.
+                for (const int num : {8, 9, 11, 12})
                 {
-                    const int first = std::clamp((main_layers * num) / 8, 1, main_layers - 1);
+                    const int first = std::clamp((main_layers * num) / 20, 1, main_layers - 1);
                     addPartition({first, main_layers - first});
                 }
+                if (stagesAreHeterogeneous(stages, inventory))
+                {
+                    // Bounded symmetric eighth ladder for heterogeneous 2-stage PP:
+                    // lets cost/BOM admission shift layers toward either a faster or
+                    // higher-capacity stage without hardcoding any hardware ratio.
+                    for (const int num : {1, 2, 3, 4, 5, 6, 7})
+                    {
+                        const int first = std::clamp((main_layers * num) / 8, 1, main_layers - 1);
+                        addPartition({first, main_layers - first});
+                    }
+                }
+            }
+
+            if (stages.size() == 3u && main_layers >= 9)
+            {
+                // Bounded fine balance neighborhood for 3-stage PP: lets calibrated
+                // cost modeling shift 1-3 layers off a slower clock-bin host or PLE
+                // head stage onto faster peers without combinatorial blowup.
+                const int q = main_layers / 3;
+                const int r = main_layers - 2 * q;
+                const int d = std::max(1, main_layers / 16);
+                const int d_big = std::max(2, main_layers / 13);
+                addPartition({q - 1, q + 1, r});
+                addPartition({q + 1, q - 1, r});
+                addPartition({q + 1, q + 1, r - 2});
+                addPartition({q - d, q + 1, r + d - 1});
+                addPartition({q - d, q + d, r});
+                addPartition({q + d, q - 1, r - d + 1});
+                addPartition({q + d, q, r - d});
+                addPartition({q + d_big, q - 1, r - d_big + 1});
+                addPartition({q - d_big, q + 2, r + d_big - 2});
+                addPartition({q, q - d, r + d});
+                addPartition({q, q + d, r - d});
+            }
+
+            if (stages.size() == 4u && main_layers >= 12)
+            {
+                // Bounded fine balance neighborhood for 4-stage PP: lets calibrated
+                // cost modeling shift 1-2 layers across stages for cloud CPU clock-bin
+                // skew or PLE head-stage overhead without combinatorial blowup.
+                const int q = main_layers / 4;
+                const int r = main_layers - 3 * q;
+                const int d = std::max(1, main_layers / 20);
+                addPartition({q + d, q - d, q, r});
+                addPartition({q + d, q - 1, q - 1, r + 2 - d});
+                addPartition({q - d, q + d, q, r});
+                addPartition({q - d, q + 1, q + 1, r + d - 2});
+                addPartition({q + 1, q - 1, q - 1, r + 1});
+                addPartition({q - 1, q + 1, q + 1, r - 1});
+                addPartition({q + 1, q - d, q, r + d - 1});
+                addPartition({q, q - d, q + 1, r + d - 1});
             }
 
             if (stages.size() >= 2u && main_layers >= static_cast<int>(stages.size()) &&
@@ -798,6 +869,25 @@ namespace llaminar2
                 addPool(pools, cpus);
                 cluster_cpus.insert(cluster_cpus.end(), cpus.begin(), cpus.end());
             }
+            if (needs_domains && node_cpus.size() >= 3u && node_cpus.size() <= 4u)
+            {
+                std::vector<const Pool *> node_list;
+                node_list.reserve(node_cpus.size());
+                for (const auto &[node, cpus] : node_cpus)
+                {
+                    (void)node;
+                    node_list.push_back(&cpus);
+                }
+                for (std::size_t i = 0; i < node_list.size(); ++i)
+                {
+                    for (std::size_t j = i + 1; j < node_list.size(); ++j)
+                    {
+                        Pool pair_pool = *node_list[i];
+                        pair_pool.insert(pair_pool.end(), node_list[j]->begin(), node_list[j]->end());
+                        addPool(pools, std::move(pair_pool));
+                    }
+                }
+            }
             addPool(pools, std::move(cluster_cpus));
             return pools;
         }
@@ -822,12 +912,14 @@ namespace llaminar2
                 std::all_of(lead.participants.begin(), lead.participants.end(), [&](const auto &member) {
                     return member.isGPU() && member.device_type == lead.participants.front().device_type;
                 });
-            // Single-pool pure multi-CPU NODE_LOCAL TP cohorts permanently
-            // intermediate-shard all routed experts across CPU sockets,
+            // Single-pool pure multi-CPU NODE_LOCAL/GLOBAL TP cohorts permanently
+            // intermediate-shard all routed experts across CPU sockets/hosts,
             // eliminating EP load imbalance and sparse overlay dispatch/return.
             const bool homogeneous_cpu =
                 pools.size() == 1 && lead.name == plan.continuation_domain &&
-                lead.scope == ExecutionDomainScope::NODE_LOCAL && lead.participants.size() >= 2 &&
+                (lead.scope == ExecutionDomainScope::NODE_LOCAL ||
+                 lead.scope == ExecutionDomainScope::GLOBAL) &&
+                lead.participants.size() >= 2 &&
                 std::all_of(lead.participants.begin(), lead.participants.end(), [](const auto &member) {
                     return member.isCPU();
                 });
@@ -941,7 +1033,8 @@ namespace llaminar2
                 domain.routed_compute_policy = request.routed_expert_compute_policy;
                 if (whole_groups)
                 {
-                    domain.backend = CollectiveBackendType::NCCL;
+                    if (!pools[index].front().address.isCPU())
+                        domain.backend = CollectiveBackendType::NCCL;
                     if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic)
                         domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
                 }
@@ -1177,6 +1270,73 @@ namespace llaminar2
                     (gpu ? "GPU" : "CPU") + " tensor-parallel tier. Change the device count or explicitly choose another expert compute policy.");
             }
         };
+        const auto &profile_for_ple = model.memoryProfile();
+        const bool has_ple_table = profile_for_ple.flash_next.has_value() &&
+            profile_for_ple.flash_next->ple_table_rows > 0 &&
+            profile_for_ple.flash_next->ple_table_native_bytes > 0 &&
+            std::any_of(profile_for_ple.tensors.begin(), profile_for_ple.tensors.end(), [](const auto &t) {
+                return inferWeightRole(t.name) == WeightRole::ImmutableRowTable;
+            });
+        const bool auto_ple_policy = has_ple_table &&
+            request.ngram_table_policy.storage == ImmutableRowStoragePreference::Automatic &&
+            request.ngram_table_policy.distribution == ImmutableRowTableDistribution::Replicated;
+        const auto cpuPLETopology = [&](const AutomaticOrchestrationCandidate &proposal) -> std::pair<bool, std::size_t> {
+            if (!auto_ple_policy) return {false, 0u};
+            const auto &cfg = proposal.config;
+            if (proposal.strategy == OrchestrationStrategy::SingleDevice)
+                return {cfg.device_for_this_rank.has_value() && cfg.device_for_this_rank->isCPU(), 1u};
+            if (proposal.strategy == OrchestrationStrategy::PipelineParallel)
+            {
+                const int ple_layer = static_cast<int>(profile_for_ple.flash_next->ple_decoder_layer);
+                for (const auto &st : cfg.pp_stage_definitions)
+                {
+                    if (st.first_layer <= ple_layer && ple_layer <= st.last_layer)
+                    {
+                        for (const auto &dom : cfg.domain_definitions)
+                        {
+                            if (dom.name == st.domain_name)
+                            {
+                                const bool all_cpu = !dom.devices.empty() &&
+                                    std::all_of(dom.devices.begin(), dom.devices.end(),
+                                        [](const auto &p) { return p.isCPU(); });
+                                return {all_cpu, 1u};
+                            }
+                        }
+                    }
+                }
+                return {false, 0u};
+            }
+            if (proposal.strategy == OrchestrationStrategy::TensorParallel)
+            {
+                if (cfg.moe_routed_expert_plan && !cfg.moe_routed_expert_plan->domains.empty())
+                {
+                    const auto &dom = cfg.moe_routed_expert_plan->domains.front();
+                    const bool all_cpu = !dom.participants.empty() &&
+                        std::all_of(dom.participants.begin(), dom.participants.end(),
+                            [](const auto &p) { return p.isCPU(); });
+                    const bool global_distinct = all_cpu &&
+                        (dom.scope == ExecutionDomainScope::GLOBAL ||
+                         dom.scope == ExecutionDomainScope::NODE_LOCAL) &&
+                        dom.world_ranks.size() == dom.participants.size() &&
+                        std::set<int>(dom.world_ranks.begin(), dom.world_ranks.end()).size() == dom.participants.size();
+                    return {all_cpu, global_distinct ? dom.participants.size() : 1u};
+                }
+                if (!cfg.domain_definitions.empty())
+                {
+                    const auto &dom = cfg.domain_definitions.front();
+                    const bool all_cpu = !dom.devices.empty() &&
+                        std::all_of(dom.devices.begin(), dom.devices.end(),
+                            [](const auto &p) { return p.isCPU(); });
+                    const bool global_distinct = all_cpu &&
+                        (dom.scope == TPScope::GLOBAL ||
+                         dom.scope == TPScope::NODE_LOCAL) &&
+                        dom.explicit_ranks.size() == dom.devices.size() &&
+                        std::set<int>(dom.explicit_ranks.begin(), dom.explicit_ranks.end()).size() == dom.devices.size();
+                    return {all_cpu, global_distinct ? dom.devices.size() : 1u};
+                }
+            }
+            return {false, 0u};
+        };
         const auto publish = [&](AutomaticOrchestrationCandidate proposal) {
             // A positive stage-width request constrains topology, not merely a
             // ranking hint; no single-device/TP/overlay proposal may replace it.
@@ -1209,7 +1369,40 @@ namespace llaminar2
                 }
             }
             emitted = true;
-            visit(std::move(proposal));
+            const auto [cpu_ple, cpu_tp_degree] = cpuPLETopology(proposal);
+            if (!cpu_ple)
+            {
+                visit(std::move(proposal));
+                return;
+            }
+            // Emit baseline (Automatic -> WholeRAM or mmap fallback) first.
+            visit(proposal);
+            // Option 1: HostAdaptiveRAMSSD (local SSD + PMA-sized adaptive RAM hot cache
+            // so PLE never squeezes resident_graph_rows or forces MoE expert spill).
+            {
+                auto adaptive = proposal;
+                adaptive.config.ngram_table_policy.storage = ImmutableRowStoragePreference::HostAdaptiveRAMSSD;
+                adaptive.config.ngram_table_policy.distribution = ImmutableRowTableDistribution::Replicated;
+                adaptive.config.ngram_table_policy.host_adaptive.maximum_cache_rows =
+                    std::min<std::uint64_t>(profile_for_ple.flash_next->ple_table_rows,
+                        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 1u);
+                adaptive.config.ngram_table_policy.host_adaptive.cache_physical_byte_limit =
+                    static_cast<std::size_t>(profile_for_ple.flash_next->ple_table_native_bytes);
+                visit(std::move(adaptive));
+            }
+            // Option 2: Cross-node head-sharded CPU RAM PLE (FixedHeadSharded + RAM)
+            // when Global/Node-Local CPU TP degree evenly divides the 16 n-gram heads.
+            if (proposal.strategy == OrchestrationStrategy::TensorParallel &&
+                cpu_tp_degree >= 2u && cpu_tp_degree <= 16u && (16u % cpu_tp_degree) == 0u &&
+                profile_for_ple.flash_next->ple_heads == 16u &&
+                profile_for_ple.flash_next->ple_head_offsets.size() == 16u &&
+                profile_for_ple.flash_next->ple_head_vocab_sizes.size() == 16u)
+            {
+                auto sharded = std::move(proposal);
+                sharded.config.ngram_table_policy.storage = ImmutableRowStoragePreference::RAM;
+                sharded.config.ngram_table_policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
+                visit(std::move(sharded));
+            }
         };
         const auto publishOverlay = [&](OrchestrationStrategy strategy,
                                         const std::vector<Pool> &domains,
@@ -1218,20 +1411,35 @@ namespace llaminar2
             const auto &placement = *default_config.moe_routed_expert_plan;
             if (model.memoryProfile().deepseek_v4 && domains.size() == 1)
             {
-                if (!supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, false)) return;
+                const bool is_cpu_pool = domains.front().front().address.isCPU();
+                if (!is_cpu_pool && !supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, false)) return;
                 resolveModelCollectiveStartupPolicy(default_config, model.memoryProfile());
                 // Filter only unsupported optional geometries. Never catch a visitor,
                 // PMA or cost-model failure as an ordinary topology rejection.
-                try
+                const auto tryPublishDSv4TP = [&](OrchestrationConfig candidate_config, ExecutionRankMembership candidate_membership)
                 {
-                    // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
-                    // A DeepSeek-V4 drafter replaces the recurrent MTP projection; resolveSpeculation() clears config.mtp.
-                    (void)deepseek4::DenseTPAdmission::bind(placement, model, default_config,
-                        default_config.servesRequests() ? 1 : default_config.batch_size,
-                        model.drafterPair() ? MTPRuntimeConfig{} : default_config.mtp);
+                    try
+                    {
+                        // A server has one request outside its session, see ResolvedRankOrchestration::resolve().
+                        // A DeepSeek-V4 drafter replaces the recurrent MTP projection; resolveSpeculation() clears config.mtp.
+                        (void)deepseek4::DenseTPAdmission::bind(*candidate_config.moe_routed_expert_plan, model, candidate_config,
+                            candidate_config.servesRequests() ? 1 : candidate_config.batch_size,
+                            model.drafterPair() ? MTPRuntimeConfig{} : candidate_config.mtp);
+                    }
+                    catch (const std::invalid_argument &) { return; }
+                    publish({strategy, std::move(candidate_membership), std::move(candidate_config)});
+                };
+                if (is_cpu_pool && request.routed_expert_compute_policy == RoutedExpertComputePolicy::Automatic)
+                {
+                    auto apportioned_request = request;
+                    apportioned_request.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
+                    auto apportioned_config = overlayConfig(apportioned_request, domains, membership, model.memoryProfile());
+                    resolveModelCollectiveStartupPolicy(apportioned_config, model.memoryProfile());
+                    tryPublishDSv4TP(std::move(default_config), membership);
+                    tryPublishDSv4TP(std::move(apportioned_config), std::move(membership));
+                    return;
                 }
-                catch (const std::invalid_argument &) { return; }
-                publish({strategy, std::move(membership), std::move(default_config)});
+                tryPublishDSv4TP(std::move(default_config), std::move(membership));
                 return;
             }
             for (const auto &domain : placement.domains)
@@ -1246,7 +1454,9 @@ namespace llaminar2
                 {
                     const bool cpu = declaration.participants.front().isCPU();
                     const bool valid_scope = cpu
-                        ? declaration.participants.size() == 1 || declaration.scope == ExecutionDomainScope::NODE_LOCAL
+                        ? declaration.participants.size() == 1 ||
+                              declaration.scope == ExecutionDomainScope::NODE_LOCAL ||
+                              declaration.scope == ExecutionDomainScope::GLOBAL
                         : declaration.scope == ExecutionDomainScope::RANK_LOCAL &&
                             domain.name == placement.continuation_domain;
                     if (!valid_scope || !declaration.supportsRoutedExpertTensorSharding())
@@ -1378,7 +1588,42 @@ namespace llaminar2
                     config.pp_stage_definitions.push_back({0, domain.name, 0, model.mainLayerCount() - 1});
                 }
             }
-            publish({strategy, std::move(membership), std::move(config)});
+            const bool cpu_single_moe =
+                pool.size() == 1 &&
+                pool.front().address.isCPU() &&
+                model.memoryProfile().expert_count > 0;
+            const auto requested_storage_mode = request.moe_expert_storage_policy.mode;
+            const auto publishSsdVariants = [&](const OrchestrationConfig &base_config,
+                                                const ExecutionRankMembership &base_membership) {
+                auto ssd_config = base_config;
+                ssd_config.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::StorageBackedSSD;
+                publish({strategy, base_membership, ssd_config});
+                constexpr std::size_t kAutoSsdMoEPrefixRamBudgetBytes = 256ULL * 1024ULL * 1024ULL;
+                if (!request.prefix_cache.ram_budget_authored &&
+                    ssd_config.prefix_cache.enabled &&
+                    ssd_config.prefix_cache.ram_budget_bytes > kAutoSsdMoEPrefixRamBudgetBytes)
+                {
+                    auto trimmed_prefix_ssd = ssd_config;
+                    trimmed_prefix_ssd.prefix_cache.ram_budget_bytes = kAutoSsdMoEPrefixRamBudgetBytes;
+                    publish({strategy, base_membership, std::move(trimmed_prefix_ssd)});
+                }
+            };
+            if (cpu_single_moe && requested_storage_mode == MoERoutedExpertStorageMode::StorageBackedSSD)
+            {
+                publishSsdVariants(config, membership);
+            }
+            else if (cpu_single_moe && requested_storage_mode == MoERoutedExpertStorageMode::Automatic)
+            {
+                auto ssd_base_config = config;
+                auto ssd_base_membership = membership;
+                config.moe_expert_storage_policy.mode = MoERoutedExpertStorageMode::Resident;
+                publish({strategy, std::move(membership), std::move(config)});
+                publishSsdVariants(ssd_base_config, ssd_base_membership);
+            }
+            else
+            {
+                publish({strategy, std::move(membership), std::move(config)});
+            }
         }
         // Pipelines and overlays combine pools, so a whole-model-only backend leaves the search here.
         if (caps.rocm_whole_model_only) std::erase_if(pools, usesROCm);
@@ -1403,6 +1648,27 @@ namespace llaminar2
         {
             const auto& widths=policy->options().pipeline_stage_widths;
             std::vector<std::size_t> stage_counts;
+            std::set<DeviceType> pool_backends;
+            std::set<int> pool_nodes;
+            std::map<std::pair<int, DeviceType>, std::size_t> max_single_node_pool_size;
+            for (const auto &pool : pools)
+            {
+                if (pool.empty()) continue;
+                pool_backends.insert(pool.front().address.device_type);
+                bool single_node = true;
+                for (const auto &ep : pool)
+                {
+                    pool_nodes.insert(ep.node);
+                    if (ep.node != pool.front().node) single_node = false;
+                }
+                if (single_node)
+                {
+                    auto &slot = max_single_node_pool_size[{pool.front().node, pool.front().address.device_type}];
+                    slot = std::max(slot, pool.size());
+                }
+            }
+            const bool multi_backend_3plus = (pool_backends.size() >= 3u);
+            const bool multi_node_3plus = (pool_nodes.size() >= 3u);
             if (widths)
             {
                 stage_counts.push_back(widths->size());
@@ -1410,17 +1676,23 @@ namespace llaminar2
             else
             {
                 stage_counts.push_back(2u);
-                // Track 85: when >= 3 distinct backend families (e.g., CUDA + ROCm + CPU) are
-                // present in the admissible pool set, also search 3-stage (and 4-stage when
-                // >= 4 distinct pools exist) heterogeneous pipelines so a two-stage limit
-                // cannot force CPU offload when combining two GPU tiers + CPU is strictly faster.
-                std::set<DeviceType> pool_backends;
-                for (const auto &pool : pools)
-                    if (!pool.empty()) pool_backends.insert(pool.front().address.device_type);
-                if (pool_backends.size() >= 3u)
+                // Track 85 + multi-host scaling:
+                // 1) When >= 3 distinct backend families (e.g., CUDA + ROCm + CPU) are
+                //    present in the admissible pool set, search 3-stage (and 4-stage when
+                //    >= 4 distinct pools exist) heterogeneous pipelines.
+                // 2) When >= 3 distinct physical nodes are present (e.g., 3- or 4-node
+                //    distributed CPU/GPU clusters), also search N-stage distinct-node
+                //    pipelines so automatic planning scales cleanly beyond 2 hosts.
+                if (multi_backend_3plus)
                 {
                     stage_counts.push_back(3u);
                     if (pools.size() >= 4u)
+                        stage_counts.push_back(4u);
+                }
+                else if (multi_node_3plus)
+                {
+                    stage_counts.push_back(3u);
+                    if (pool_nodes.size() >= 4u)
                         stage_counts.push_back(4u);
                 }
             }
@@ -1429,7 +1701,9 @@ namespace llaminar2
             for (const std::size_t stage_count : stage_counts)
             {
                 if(stage_count>static_cast<std::size_t>(model.mainLayerCount())) continue;
-                const bool require_hetero_multi_stage = (!widths && stage_count >= 3u);
+                const bool require_hetero_multi_stage = (!widths && stage_count >= 3u && multi_backend_3plus);
+                const bool require_distinct_nodes_multi_stage =
+                    (!widths && stage_count >= 3u && !multi_backend_3plus && multi_node_3plus);
                 std::vector<Pool> stages;
                 const auto emit=[&] {
                     if(!permitsPools(*policy,OrchestrationStrategy::PipelineParallel,stages))return;
@@ -1453,7 +1727,8 @@ namespace llaminar2
                             // calibration contract and cannot admit this child.
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic &&
                                 request.moe_rebalance.mode == MoERebalanceRuntimeMode::Off &&
-                                domain.scope == ExecutionDomainScope::NODE_LOCAL &&
+                                (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                                 domain.scope == ExecutionDomainScope::GLOBAL) &&
                                 domain.participants.size() > 1 &&
                                 std::all_of(domain.participants.begin(), domain.participants.end(),
                                     [](const auto &member) { return member.isCPU(); }))
@@ -1503,7 +1778,9 @@ namespace llaminar2
                             {
                                 const bool cpu = domain.participants.front().isCPU();
                                 const bool valid_scope = cpu
-                                    ? domain.scope == ExecutionDomainScope::NODE_LOCAL && domain.participants.size() > 1 &&
+                                    ? (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                                       domain.scope == ExecutionDomainScope::GLOBAL) &&
+                                        domain.participants.size() > 1 &&
                                         std::all_of(domain.participants.begin(), domain.participants.end(),
                                             [](const auto &member) { return member.isCPU(); })
                                     : domain.scope == ExecutionDomainScope::RANK_LOCAL && domain.participants.size() > 1 &&
@@ -1547,12 +1824,36 @@ namespace llaminar2
                     if(stage==stage_count){emit();return;}
                     for(const auto& pool:pools)
                     {
+                        if(caps.cpu_only_pipeline_parallel && !pool.front().address.isCPU())continue;
                         if(widths && pool.size()!=static_cast<std::size_t>((*widths)[stage]))continue;
+                        if (pool.size() > 1u && pool.front().address.isCPU())
+                        {
+                            // ResolvedRankOrchestration requires multi-rank CPU pipeline stages
+                            // to stay within a single physical node (NODE_LOCAL NUMA owners).
+                            const int first_node = pool.front().node;
+                            if (std::any_of(pool.begin(), pool.end(),
+                                    [&](const Endpoint &ep) { return ep.node != first_node; }))
+                                continue;
+                        }
                         if(std::any_of(stages.begin(),stages.end(),[&](const auto& existing){return overlaps(existing,pool);}))continue;
                         if(require_hetero_multi_stage && stage_count == 3u &&
                            std::any_of(stages.begin(),stages.end(),[&](const auto& existing){
                                return existing.front().address.device_type == pool.front().address.device_type;
                            })) continue;
+                        if(require_distinct_nodes_multi_stage)
+                        {
+                            const int pool_node = pool.front().node;
+                            if (!std::all_of(pool.begin(), pool.end(),
+                                    [&](const Endpoint &ep) { return ep.node == pool_node; }))
+                                continue;
+                            if (pools.size() > 16u &&
+                                pool.size() != max_single_node_pool_size[{pool_node, pool.front().address.device_type}])
+                                continue;
+                            if (std::any_of(stages.begin(), stages.end(), [&](const auto &existing) {
+                                    return existing.front().node == pool_node;
+                                }))
+                                continue;
+                        }
                         if(!preservesModelShardOwnership(model.memoryProfile(),pool,request.mtp,
                             DenseParallelPolicy::TensorParallel,false))continue;
                         stages.push_back(pool);self(self,stage+1);stages.pop_back();
@@ -1604,12 +1905,26 @@ namespace llaminar2
             publishOverlay(OrchestrationStrategy::ExpertOverlay,
                 domains, std::move(membership));
         };
+        const bool has_gpu_pool = std::any_of(pools.begin(), pools.end(), [](const Pool &pool) {
+            return !pool.empty() && pool.front().address.isGPU();
+        });
         for (const auto &first : pools)
             for (const auto &second : pools)
             {
+                if (first.front().address.device_type == DeviceType::CPU)
+                {
+                    if (has_gpu_pool || !second.front().address.isCPU() || first.size() != 1u) continue;
+                    const int continuation_node = first.front().node;
+                    Pool remote_second;
+                    for (const auto &ep : second)
+                        if (ep.node != continuation_node)
+                            remote_second.push_back(ep);
+                    if (remote_second.empty()) continue;
+                    emitOverlay({first, std::move(remote_second)});
+                    continue;
+                }
                 if (overlaps(first, second)) continue;
                 const std::vector<Pool> domains{first, second};
-                if (first.front().address.device_type == DeviceType::CPU) continue;
                 if (!preservesModelShardOwnership(model.memoryProfile(), first, request.mtp,
                         DenseParallelPolicy::TensorParallel, false)) continue;
                 emitOverlay(domains);

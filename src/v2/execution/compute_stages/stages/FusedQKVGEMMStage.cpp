@@ -25,11 +25,57 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <optional>
+#include <typeinfo>
 #include <vector>
 #include <iomanip>
 
 namespace llaminar2
 {
+    namespace
+    {
+        std::optional<uint8_t> nativeQuantisedCodebookForQKV(ITensorGemm *kernel)
+        {
+            if (!kernel)
+                return std::nullopt;
+            DeviceNativeQuantisedMatrixDesc desc;
+            if (!kernel->exportNativeQuantisedMatrixDesc(desc) || !desc.valid())
+                return std::nullopt;
+            return desc.codebook_id;
+        }
+
+        /**
+         * @brief Check whether two Q/K/V prepared GEMM kernels can share one fused transaction.
+         *
+         * Mirrors GDNProjectionStage's grouping contract so mixed-precision quants (e.g.
+         * Unsloth UD-Q8_K_XL combining F16 Q/K/V weights with Q8_0 siblings) split into
+         * compatible fused subgroups instead of failing closed on a heterogeneous bundle.
+         */
+        bool fusedQKVProjectionCompatible(ITensorGemm *lhs, ITensorGemm *rhs)
+        {
+            if (!lhs || !rhs || typeid(*lhs) != typeid(*rhs) ||
+                lhs->floatingActivationOperandPrecision() != rhs->floatingActivationOperandPrecision())
+                return false;
+
+            const auto lhs_cb = nativeQuantisedCodebookForQKV(lhs);
+            const auto rhs_cb = nativeQuantisedCodebookForQKV(rhs);
+            if (lhs_cb.has_value() != rhs_cb.has_value())
+                return false;
+            if (lhs_cb.has_value())
+                return true;
+
+            ContiguousFloatingPointWeightDescriptor lhs_fp;
+            ContiguousFloatingPointWeightDescriptor rhs_fp;
+            const bool lhs_is_fp = lhs->exportContiguousFloatingPointWeights(lhs_fp) && lhs_fp.valid();
+            const bool rhs_is_fp = rhs->exportContiguousFloatingPointWeights(rhs_fp) && rhs_fp.valid();
+            if (lhs_is_fp != rhs_is_fp)
+                return false;
+            if (lhs_is_fp)
+                return lhs_fp.type == rhs_fp.type;
+            return true;
+        }
+    } // namespace
+
     // =============================================================================
     // FusedQKVGEMMStage Implementation
     // =============================================================================
@@ -325,6 +371,13 @@ namespace llaminar2
         return true;
     }
 
+    void FusedQKVGEMMStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        (void)resolveIndividualKernels("FusedQKVGEMMStage::prepareForRetainedTeam");
+    }
+
     bool FusedQKVGEMMStage::execute(IDeviceContext *ctx)
     {
         ScopedGemmContext gemm_ctx(GemmContext::ATTN);
@@ -394,10 +447,13 @@ namespace llaminar2
 
         if (!resolveIndividualKernels("FusedQKVGEMMStage"))
             return false;
-        if (cached_gemm_q_)
-            bindStageStream(cached_gemm_q_);
-        bindStageStream(cached_gemm_k_);
-        bindStageStream(cached_gemm_v_);
+        if (params_.device_id.is_gpu())
+        {
+            if (cached_gemm_q_)
+                bindStageStream(cached_gemm_q_);
+            bindStageStream(cached_gemm_k_);
+            bindStageStream(cached_gemm_v_);
+        }
 
         const bool gpu_execution = params_.device_id.is_gpu();
         LOG_TRACE("[FusedQKVGEMMStage] device_id=" << params_.device_id.to_string()
@@ -417,6 +473,56 @@ namespace llaminar2
             return false;
         }
 
+        auto runFusedSubgroups = [&](bool verifier_mode) -> bool
+        {
+            bool all_compatible = true;
+            for (size_t i = 1; i < cached_projections_.size(); ++i)
+            {
+                if (!fusedQKVProjectionCompatible(cached_projections_[0].kernel, cached_projections_[i].kernel))
+                {
+                    all_compatible = false;
+                    break;
+                }
+            }
+            if (all_compatible)
+            {
+                return verifier_mode
+                    ? anchorKernel()->multiply_fused_verifier_rows_decode_equivalent(
+                          input_base, cached_projections_, params_.m, params_.k, nullptr, bound_workspace_)
+                    : anchorKernel()->multiply_fused_tensor(
+                          input_base, cached_projections_, params_.m, params_.k, nullptr, bound_workspace_);
+            }
+
+            std::array<bool, 3> completed{};
+            std::vector<ITensorGemm::TensorProjectionDesc> subgroup;
+            subgroup.reserve(cached_projections_.size());
+            for (size_t i = 0; i < cached_projections_.size(); ++i)
+            {
+                if (completed[i])
+                    continue;
+                subgroup.clear();
+                subgroup.push_back(cached_projections_[i]);
+                completed[i] = true;
+                for (size_t j = i + 1; j < cached_projections_.size(); ++j)
+                {
+                    if (!completed[j] &&
+                        fusedQKVProjectionCompatible(cached_projections_[i].kernel, cached_projections_[j].kernel))
+                    {
+                        subgroup.push_back(cached_projections_[j]);
+                        completed[j] = true;
+                    }
+                }
+                const bool ok = verifier_mode
+                    ? subgroup.front().kernel->multiply_fused_verifier_rows_decode_equivalent(
+                          input_base, subgroup, params_.m, params_.k, nullptr, bound_workspace_)
+                    : subgroup.front().kernel->multiply_fused_tensor(
+                          input_base, subgroup, params_.m, params_.k, nullptr, bound_workspace_);
+                if (!ok)
+                    return false;
+            }
+            return true;
+        };
+
         bool success = false;
         if (params_.force_decode_equivalent_verifier_prefill && params_.m > 1)
         {
@@ -429,13 +535,7 @@ namespace llaminar2
             {
                 prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
             }
-            success = anchorKernel()->multiply_fused_tensor(
-                input_base,
-                cached_projections_,
-                params_.m,
-                params_.k,
-                nullptr,
-                bound_workspace_);
+            success = runFusedSubgroups(/*verifier_mode=*/false);
         }
 
         if (success && !gpu_execution &&
@@ -487,13 +587,56 @@ namespace llaminar2
             params_.device_id, input_base,
             params_.verifier_row_range.value_or(DeviceRowRange::fullyActive(params_.m)),
             params_.k, cached_projections_));
-        const bool success = anchorKernel()->multiply_fused_verifier_rows_decode_equivalent(
-            input_base,
-            cached_projections_,
-            params_.m,
-            params_.k,
-            nullptr,
-            bound_workspace_);
+        bool all_compatible = true;
+        for (size_t i = 1; i < cached_projections_.size(); ++i)
+        {
+            if (!fusedQKVProjectionCompatible(cached_projections_[0].kernel, cached_projections_[i].kernel))
+            {
+                all_compatible = false;
+                break;
+            }
+        }
+        bool success = false;
+        if (all_compatible)
+        {
+            success = anchorKernel()->multiply_fused_verifier_rows_decode_equivalent(
+                input_base,
+                cached_projections_,
+                params_.m,
+                params_.k,
+                nullptr,
+                bound_workspace_);
+        }
+        else
+        {
+            success = true;
+            std::array<bool, 3> completed{};
+            std::vector<ITensorGemm::TensorProjectionDesc> subgroup;
+            subgroup.reserve(cached_projections_.size());
+            for (size_t i = 0; i < cached_projections_.size(); ++i)
+            {
+                if (completed[i])
+                    continue;
+                subgroup.clear();
+                subgroup.push_back(cached_projections_[i]);
+                completed[i] = true;
+                for (size_t j = i + 1; j < cached_projections_.size(); ++j)
+                {
+                    if (!completed[j] &&
+                        fusedQKVProjectionCompatible(cached_projections_[i].kernel, cached_projections_[j].kernel))
+                    {
+                        subgroup.push_back(cached_projections_[j]);
+                        completed[j] = true;
+                    }
+                }
+                if (!subgroup.front().kernel->multiply_fused_verifier_rows_decode_equivalent(
+                        input_base, subgroup, params_.m, params_.k, nullptr, bound_workspace_))
+                {
+                    success = false;
+                    break;
+                }
+            }
+        }
 
         if (success)
         {

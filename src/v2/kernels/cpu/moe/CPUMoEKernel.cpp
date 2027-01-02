@@ -260,6 +260,249 @@ namespace llaminar2
                 }
             }
         }
+#if defined(__AVX512F__)
+        /** @brief Fold even/odd 16-lane chains bit-identically to serial AVX-512 primitives::vec_dot. */
+        [[nodiscard, gnu::always_inline]] inline float foldRouterDotAVX512(__m512 low, __m512 high) noexcept
+        {
+            return _mm512_reduce_add_ps(_mm512_add_ps(low, high));
+        }
+
+        /**
+         * @brief Zero-spill 5-row x 4-expert AVX-512 FP32 router microkernel (20 ZMM accumulators +
+         *        5 activation regs + 1 weight reg = 26 ZMMs <= 32, 0 spills, 2.22 FMAs/load).
+         *        Accumulates one K-slice of either the even-16 (`odd_offset == 0`) or odd-16
+         *        (`odd_offset == 16`) chain, preserving exact 0-ULP parity with serial
+         *        `primitives::vec_dot` on AVX-512.
+         */
+        template <int R>
+        __attribute__((noinline)) void routerFP32Chain5x4SliceAVX512(
+            const float (*w_panel)[4][16],
+            const float *rows,
+            size_t row_stride,
+            int k_steps,
+            int odd_offset,
+            float (*acc)[4][16]) noexcept
+        {
+            static_assert(R >= 1 && R <= 5);
+            const float *const r0 = rows + odd_offset;
+            const float *const r1 = (R >= 2) ? (r0 + row_stride) : r0;
+            const float *const r2 = (R >= 3) ? (r1 + row_stride) : r0;
+            const float *const r3 = (R >= 4) ? (r2 + row_stride) : r0;
+            const float *const r4 = (R >= 5) ? (r3 + row_stride) : r0;
+
+            __m512 c00 = _mm512_load_ps(acc[0][0]), c01 = _mm512_load_ps(acc[0][1]);
+            __m512 c02 = _mm512_load_ps(acc[0][2]), c03 = _mm512_load_ps(acc[0][3]);
+            __m512 c10 = (R >= 2) ? _mm512_load_ps(acc[1][0]) : _mm512_setzero_ps();
+            __m512 c11 = (R >= 2) ? _mm512_load_ps(acc[1][1]) : _mm512_setzero_ps();
+            __m512 c12 = (R >= 2) ? _mm512_load_ps(acc[1][2]) : _mm512_setzero_ps();
+            __m512 c13 = (R >= 2) ? _mm512_load_ps(acc[1][3]) : _mm512_setzero_ps();
+            __m512 c20 = (R >= 3) ? _mm512_load_ps(acc[2][0]) : _mm512_setzero_ps();
+            __m512 c21 = (R >= 3) ? _mm512_load_ps(acc[2][1]) : _mm512_setzero_ps();
+            __m512 c22 = (R >= 3) ? _mm512_load_ps(acc[2][2]) : _mm512_setzero_ps();
+            __m512 c23 = (R >= 3) ? _mm512_load_ps(acc[2][3]) : _mm512_setzero_ps();
+            __m512 c30 = (R >= 4) ? _mm512_load_ps(acc[3][0]) : _mm512_setzero_ps();
+            __m512 c31 = (R >= 4) ? _mm512_load_ps(acc[3][1]) : _mm512_setzero_ps();
+            __m512 c32 = (R >= 4) ? _mm512_load_ps(acc[3][2]) : _mm512_setzero_ps();
+            __m512 c33 = (R >= 4) ? _mm512_load_ps(acc[3][3]) : _mm512_setzero_ps();
+            __m512 c40 = (R >= 5) ? _mm512_load_ps(acc[4][0]) : _mm512_setzero_ps();
+            __m512 c41 = (R >= 5) ? _mm512_load_ps(acc[4][1]) : _mm512_setzero_ps();
+            __m512 c42 = (R >= 5) ? _mm512_load_ps(acc[4][2]) : _mm512_setzero_ps();
+            __m512 c43 = (R >= 5) ? _mm512_load_ps(acc[4][3]) : _mm512_setzero_ps();
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (int ks = 0; ks < k_steps; ++ks)
+            {
+                const int off = ks * 32;
+                const __m512 x0 = _mm512_loadu_ps(r0 + off);
+                const __m512 x1 = (R >= 2) ? _mm512_loadu_ps(r1 + off) : _mm512_setzero_ps();
+                const __m512 x2 = (R >= 3) ? _mm512_loadu_ps(r2 + off) : _mm512_setzero_ps();
+                const __m512 x3 = (R >= 4) ? _mm512_loadu_ps(r3 + off) : _mm512_setzero_ps();
+                const __m512 x4 = (R >= 5) ? _mm512_loadu_ps(r4 + off) : _mm512_setzero_ps();
+
+                __m512 w = _mm512_load_ps(w_panel[ks][0]);
+                c00 = _mm512_fmadd_ps(w, x0, c00);
+                if constexpr (R >= 2) c10 = _mm512_fmadd_ps(w, x1, c10);
+                if constexpr (R >= 3) c20 = _mm512_fmadd_ps(w, x2, c20);
+                if constexpr (R >= 4) c30 = _mm512_fmadd_ps(w, x3, c30);
+                if constexpr (R >= 5) c40 = _mm512_fmadd_ps(w, x4, c40);
+
+                w = _mm512_load_ps(w_panel[ks][1]);
+                c01 = _mm512_fmadd_ps(w, x0, c01);
+                if constexpr (R >= 2) c11 = _mm512_fmadd_ps(w, x1, c11);
+                if constexpr (R >= 3) c21 = _mm512_fmadd_ps(w, x2, c21);
+                if constexpr (R >= 4) c31 = _mm512_fmadd_ps(w, x3, c31);
+                if constexpr (R >= 5) c41 = _mm512_fmadd_ps(w, x4, c41);
+
+                w = _mm512_load_ps(w_panel[ks][2]);
+                c02 = _mm512_fmadd_ps(w, x0, c02);
+                if constexpr (R >= 2) c12 = _mm512_fmadd_ps(w, x1, c12);
+                if constexpr (R >= 3) c22 = _mm512_fmadd_ps(w, x2, c22);
+                if constexpr (R >= 4) c32 = _mm512_fmadd_ps(w, x3, c32);
+                if constexpr (R >= 5) c42 = _mm512_fmadd_ps(w, x4, c42);
+
+                w = _mm512_load_ps(w_panel[ks][3]);
+                c03 = _mm512_fmadd_ps(w, x0, c03);
+                if constexpr (R >= 2) c13 = _mm512_fmadd_ps(w, x1, c13);
+                if constexpr (R >= 3) c23 = _mm512_fmadd_ps(w, x2, c23);
+                if constexpr (R >= 4) c33 = _mm512_fmadd_ps(w, x3, c33);
+                if constexpr (R >= 5) c43 = _mm512_fmadd_ps(w, x4, c43);
+            }
+
+            _mm512_store_ps(acc[0][0], c00); _mm512_store_ps(acc[0][1], c01);
+            _mm512_store_ps(acc[0][2], c02); _mm512_store_ps(acc[0][3], c03);
+            if constexpr (R >= 2)
+            {
+                _mm512_store_ps(acc[1][0], c10); _mm512_store_ps(acc[1][1], c11);
+                _mm512_store_ps(acc[1][2], c12); _mm512_store_ps(acc[1][3], c13);
+            }
+            if constexpr (R >= 3)
+            {
+                _mm512_store_ps(acc[2][0], c20); _mm512_store_ps(acc[2][1], c21);
+                _mm512_store_ps(acc[2][2], c22); _mm512_store_ps(acc[2][3], c23);
+            }
+            if constexpr (R >= 4)
+            {
+                _mm512_store_ps(acc[3][0], c30); _mm512_store_ps(acc[3][1], c31);
+                _mm512_store_ps(acc[3][2], c32); _mm512_store_ps(acc[3][3], c33);
+            }
+            if constexpr (R >= 5)
+            {
+                _mm512_store_ps(acc[4][0], c40); _mm512_store_ps(acc[4][1], c41);
+                _mm512_store_ps(acc[4][2], c42); _mm512_store_ps(acc[4][3], c43);
+            }
+        }
+
+        /** @brief Derive runtime L1d/L2-resident `(row_band, k_steps)` for the 5x4 AVX-512 router.
+         *  Keeps `w_ev+w_od` <= 25% of L1d, `a_acc+b_acc` <= 30% of L1d, and
+         *  `hidden[row_band x d_model]` <= 50% of private L2 (rounded to a multiple of 5 rows).
+         */
+        [[nodiscard]] inline std::pair<int, int> chooseRouterTilingAVX512(int d_model) noexcept
+        {
+            static const std::pair<size_t, size_t> l1_l2 = []() noexcept -> std::pair<size_t, size_t> {
+                const auto &obs = cpu_cache_observation();
+                const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                        : static_cast<size_t>(cpu_l1_cache_size());
+                const size_t l2 = obs.private_l2_bytes ? static_cast<size_t>(obs.private_l2_bytes)
+                                                       : static_cast<size_t>(cpu_l2_cache_size());
+                return {l1 > 0 ? l1 : size_t{32u * 1024u}, l2 > 0 ? l2 : size_t{512u * 1024u}};
+            }();
+            const int k_steps = std::clamp(
+                static_cast<int>((l1_l2.first / 4u) / (4u * 16u * 2u * sizeof(float))), 8, 32);
+            const size_t l1_acc_bytes = (l1_l2.first * 3u) / 10u;
+            const int l1_rows = static_cast<int>(l1_acc_bytes / (4u * 16u * 2u * sizeof(float)));
+            const size_t row_bytes = static_cast<size_t>(std::max(32, d_model)) * sizeof(float);
+            const int l2_rows = static_cast<int>((l1_l2.second / 2u) / row_bytes);
+            const int raw_rows = std::clamp(std::min(l1_rows, l2_rows), 10, 45);
+            return {std::max(10, (raw_rows / 5) * 5), k_steps};
+        }
+
+        /** @brief L1d/L2-blocked 5x4 FP32 router pass for a 4-expert panel across one row band. */
+        void routerFP32AllRows4ExpertsAVX512(
+            const float *gate_fp32,
+            const float *hidden,
+            float *logits,
+            int seq_len,
+            int e_begin,
+            int num_experts,
+            int d_model) noexcept
+        {
+            constexpr int kMaxSteps = 32;
+            constexpr int kMaxRowBand = 45;
+            const auto [row_band, k_slice_steps] = chooseRouterTilingAVX512(d_model);
+            const int k_slice = k_slice_steps * 32;
+            const int n32 = d_model & ~31;
+            const float *w0 = gate_fp32 + static_cast<size_t>(e_begin + 0) * d_model;
+            const float *w1 = gate_fp32 + static_cast<size_t>(e_begin + 1) * d_model;
+            const float *w2 = gate_fp32 + static_cast<size_t>(e_begin + 2) * d_model;
+            const float *w3 = gate_fp32 + static_cast<size_t>(e_begin + 3) * d_model;
+
+            alignas(64) float w_ev[kMaxSteps][4][16];
+            alignas(64) float w_od[kMaxSteps][4][16];
+            alignas(64) float a_acc[kMaxRowBand][4][16];
+            alignas(64) float b_acc[kMaxRowBand][4][16];
+            for (int r_begin = 0; r_begin < seq_len; r_begin += row_band)
+            {
+                const int rn = std::min(row_band, seq_len - r_begin);
+                std::memset(a_acc, 0, static_cast<size_t>(rn) * 4u * 16u * sizeof(float));
+                std::memset(b_acc, 0, static_cast<size_t>(rn) * 4u * 16u * sizeof(float));
+                const float *const h_band = hidden + static_cast<size_t>(r_begin) * d_model;
+                for (int k0 = 0; k0 < n32; k0 += k_slice)
+                {
+                    const int kend = std::min(k0 + k_slice, n32);
+                    const int k_steps = (kend - k0) / 32;
+                    for (int ks = 0; ks < k_steps; ++ks)
+                    {
+                        const int off = k0 + ks * 32;
+                        _mm512_store_ps(w_ev[ks][0], _mm512_loadu_ps(w0 + off));
+                        _mm512_store_ps(w_ev[ks][1], _mm512_loadu_ps(w1 + off));
+                        _mm512_store_ps(w_ev[ks][2], _mm512_loadu_ps(w2 + off));
+                        _mm512_store_ps(w_ev[ks][3], _mm512_loadu_ps(w3 + off));
+                        _mm512_store_ps(w_od[ks][0], _mm512_loadu_ps(w0 + off + 16));
+                        _mm512_store_ps(w_od[ks][1], _mm512_loadu_ps(w1 + off + 16));
+                        _mm512_store_ps(w_od[ks][2], _mm512_loadu_ps(w2 + off + 16));
+                        _mm512_store_ps(w_od[ks][3], _mm512_loadu_ps(w3 + off + 16));
+                    }
+                    int r = 0;
+                    for (; r + 5 <= rn; r += 5)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain5x4SliceAVX512<5>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain5x4SliceAVX512<5>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 16, b_acc + r);
+                    }
+                    const int rem = rn - r;
+                    if (rem == 4)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain5x4SliceAVX512<4>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain5x4SliceAVX512<4>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 16, b_acc + r);
+                    }
+                    else if (rem == 3)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain5x4SliceAVX512<3>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain5x4SliceAVX512<3>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 16, b_acc + r);
+                    }
+                    else if (rem == 2)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain5x4SliceAVX512<2>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain5x4SliceAVX512<2>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 16, b_acc + r);
+                    }
+                    else if (rem == 1)
+                    {
+                        const float *const rptr = h_band + static_cast<size_t>(r) * d_model + k0;
+                        routerFP32Chain5x4SliceAVX512<1>(w_ev, rptr, static_cast<size_t>(d_model), k_steps, 0, a_acc + r);
+                        routerFP32Chain5x4SliceAVX512<1>(w_od, rptr, static_cast<size_t>(d_model), k_steps, 16, b_acc + r);
+                    }
+                }
+                for (int r = 0; r < rn; ++r)
+                {
+                    const float *const h_row = h_band + static_cast<size_t>(r) * d_model;
+                    float *const dst = logits + static_cast<size_t>(r_begin + r) * num_experts + e_begin;
+                    float v0 = foldRouterDotAVX512(_mm512_load_ps(a_acc[r][0]), _mm512_load_ps(b_acc[r][0]));
+                    float v1 = foldRouterDotAVX512(_mm512_load_ps(a_acc[r][1]), _mm512_load_ps(b_acc[r][1]));
+                    float v2 = foldRouterDotAVX512(_mm512_load_ps(a_acc[r][2]), _mm512_load_ps(b_acc[r][2]));
+                    float v3 = foldRouterDotAVX512(_mm512_load_ps(a_acc[r][3]), _mm512_load_ps(b_acc[r][3]));
+                    for (int tail = n32; tail < d_model; ++tail)
+                    {
+                        const float x = h_row[tail];
+                        v0 += w0[tail] * x;
+                        v1 += w1[tail] * x;
+                        v2 += w2[tail] * x;
+                        v3 += w3[tail] * x;
+                    }
+                    dst[0] = v0;
+                    dst[1] = v1;
+                    dst[2] = v2;
+                    dst[3] = v3;
+                }
+            }
+        }
+#endif
 #endif
 
         /** @brief Publish one complete CPU epoch-operation diagnostic. */
@@ -806,7 +1049,9 @@ namespace llaminar2
         int rows,
         int d_model)
     {
-        invalidateRouterQ8HiddenPublication();
+        OMP_SINGLE([&]() {
+            invalidateRouterQ8HiddenPublication();
+        });
         if (!source || rows < 1 || d_model <= 0)
             return false;
 
@@ -828,19 +1073,21 @@ namespace llaminar2
             return false;
         }
 
-        router_q8_hidden_source_ = source;
-        router_q8_hidden_rows_ = rows;
-        router_q8_hidden_d_model_ = d_model;
-        router_q8_hidden_valid_ = true;
-        if (PerfStatsCollector::isDomainEnabled("kernel"))
-            PerfStatsCollector::addCounter(
-                "kernel",
-                "cpu_moe_router_q8_hidden_publication_calls",
-                1.0,
-                "moe",
-                "cpu",
-                {{"rows", std::to_string(rows)},
-                 {"d_model", std::to_string(d_model)}});
+        OMP_SINGLE([&]() {
+            router_q8_hidden_source_ = source;
+            router_q8_hidden_rows_ = rows;
+            router_q8_hidden_d_model_ = d_model;
+            router_q8_hidden_valid_ = true;
+            if (PerfStatsCollector::isDomainEnabled("kernel"))
+                PerfStatsCollector::addCounter(
+                    "kernel",
+                    "cpu_moe_router_q8_hidden_publication_calls",
+                    1.0,
+                    "moe",
+                    "cpu",
+                    {{"rows", std::to_string(rows)},
+                     {"d_model", std::to_string(d_model)}});
+        });
         return true;
     }
 
@@ -1484,98 +1731,254 @@ namespace llaminar2
         bool normalize_weights,
         MoERoutingResult &result)
     {
-        invalidateRouterQ8HiddenPublication();
         if (!hidden || !gate_weights || seq_len <= 0 || d_model <= 0 ||
             num_experts <= 0 || top_k <= 0 || top_k > num_experts ||
             !isCPURouterFormat(gate_type))
         {
+            OMP_SINGLE([&]() { invalidateRouterQ8HiddenPublication(); });
             LOG_ERROR("[CPUMoEKernel::route] invalid routing pointer or dimensions");
             return false;
         }
 
-        /*
-         * Publish every routed row before routing so the immediately following
-         * native expert stage never repeats this activation transform once per
-         * selected expert. The publication vector grows to the runtime request
-         * shape; speculative depth is not a four-row ABI.
-         */
-        if (!publishRouterQ8Hidden(hidden, seq_len, d_model))
+        // Validate physical Q8 root BEFORE opening any OpenMP parallel region so
+        // contract exceptions never unwind across an OpenMP team boundary.
+        const int q8_blocks_per_row =
+            (d_model + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+        const size_t q8_required_blocks =
+            static_cast<size_t>(seq_len) * static_cast<size_t>(q8_blocks_per_row);
+        if (!router_q8_hidden_ || q8_required_blocks > router_q8_hidden_->size())
         {
-            LOG_ERROR("[CPUMoEKernel::route] failed to publish verifier Q8_1 hidden rows");
-            return false;
+            OMP_SINGLE([&]() { invalidateRouterQ8HiddenPublication(); });
+            throw std::logic_error("CPU router publication requires a sufficient declared physical root");
         }
 
-        result.expert_indices.resize(static_cast<size_t>(seq_len) * top_k);
-        result.expert_weights.resize(static_cast<size_t>(seq_len) * top_k);
-        result.router_logits.resize(static_cast<size_t>(seq_len) * num_experts);
-
-        /*
-         * One schedule serves both serial decode and grouped verification.
-         * Parallelizing only the outer row loop leaves almost the whole socket
-         * idle at the production MTP depths: M=3 engages three workers while
-         * each worker streams a complete 2 MiB Qwen3.6-35B gate matrix. Flatten
-         * the independent (row tile, expert) dots across the whole team so
-         * every positive M retains the M=1 router's expert parallelism.
-         *
-         * Four adjacent rows share each gate-weight load and expose independent
-         * FMA chains. Their per-row reduction trees are identical to M=1; the
-         * remaining one to three rows use the original scalar-output primitive.
-         * Work remains parallel across experts even for one-row decode.
-         * The first workshare writes each independent logit. Its implicit barrier
-         * publishes the complete matrix before the second workshare assigns
-         * whole rows to workers. Softmax, partial_sort, top-k summation, and
-         * normalization then retain their serial per-row operation order. The
-         * schedule changes ownership only; it cannot change any row's bytes.
-         */
-        // Half dots reuse one fixed SIMD schedule across every live M. This
-        // joined dot phase precedes the unchanged per-row finalization phase;
-        // no hidden roundtrip, activation bank, or duplicate gate cache exists.
-        if (gate_type == TensorType::FP16)
-        {
-            if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::FP16, true>(
-                    hidden, gate_weights, result.router_logits.data(), seq_len,num_experts,d_model))
-                return false;
-            // Disabled CPU statistics must not construct allocating tag maps.
-            if (PerfStatsCollector::isDomainEnabled("kernel"))
-            {
-                PerfStatsCollector::addCounter("kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
-                    "router", "cpu", {{"rows",std::to_string(seq_len)},{"num_experts",std::to_string(num_experts)},
-                    {"hidden_operand","half_rne"},{"gate_weights","fp16"},{"accumulation","fp32"},
-                    {"expert_q8_source","original_fp32_hidden"},{"reduction","fixed_256_lane_tree"}});
-            }
-        }
-        else if (gate_type == TensorType::BF16)
-        {
-            // Native BF16 is a source representation, not the FP16 operand
-            // policy. Widen weights in registers and keep original FP32 A.
-            // The existing fixed tree is identical for serial and grouped M.
-            if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::BF16>(
-                    hidden, gate_weights, result.router_logits.data(),
-                    seq_len, num_experts, d_model))
-                return false;
-            if (PerfStatsCollector::isDomainEnabled("kernel"))
-                PerfStatsCollector::addCounter("kernel", "cpu_moe_bf16_router_calls", 1.0,
-                    "router", "cpu", {{"rows", std::to_string(seq_len)},
-                    {"num_experts", std::to_string(num_experts)},
-                    {"hidden_operand", "fp32"}, {"gate_weights", "bf16"},
-                    {"accumulation", "fp32"}, {"reduction", "fixed_256_lane_tree"}});
-        }
         const int row_tiles = seq_len / 4 + (seq_len % 4 != 0);
-        auto route_rows = [&]()
+        std::atomic<bool> route_ok{true};
+        auto full_route = [&]()
         {
+            /*
+             * Publish every routed row before routing so the immediately following
+             * native expert stage never repeats this activation transform once per
+             * selected expert. The publication vector grows to the runtime request
+             * shape; speculative depth is not a four-row ABI.
+             */
+            if (!publishRouterQ8Hidden(hidden, seq_len, d_model))
+            {
+                OMP_SINGLE([&]() {
+                    LOG_ERROR("[CPUMoEKernel::route] failed to publish verifier Q8_1 hidden rows");
+                });
+                route_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+
+            // DeepSeek-V4 hash-routed layers select experts deterministically from token_ids
+            // via hash_table[token * top_k + k]; the other (num_experts - top_k) logits are
+            // never read (unless an image token uses image_bias, stage_dump snapshots logits,
+            // or StageVerifier buffer validation inspects full router_logits).
+            // Evaluate ONLY the top_k hashed expert rows with the exact 0-ULP per-row dot
+            // kernel across all 3 CPU router formats (BF16, FP32, FP16 — 42.7x fewer FLOPs &
+            // DRAM reads for E=256, top_k=6, bit-identical!).
+            const bool can_hash_shortcircuit =
+                !router_scoring_.isSoftmax() &&
+                router_scoring_.hash_table != nullptr &&
+                router_scoring_.token_ids != nullptr &&
+                top_k <= 16 &&
+                (gate_type == TensorType::BF16 ||
+                 gate_type == TensorType::FP32 ||
+                 gate_type == TensorType::FP16) &&
+                !debugEnv().stage_dump.enabled &&
+                !debugEnv().validation.validate_buffers &&
+                [&]() -> bool {
+                    if (!router_scoring_.image_bias)
+                        return true;
+                    for (int r = 0; r < seq_len; ++r)
+                        if (router_scoring_.isImageToken(router_scoring_.token_ids[r]))
+                            return false;
+                    return true;
+                }();
+
+            OMP_SINGLE([&]() {
+                result.expert_indices.resize(static_cast<size_t>(seq_len) * top_k);
+                result.expert_weights.resize(static_cast<size_t>(seq_len) * top_k);
+                if (!can_hash_shortcircuit)
+                    result.router_logits.resize(static_cast<size_t>(seq_len) * num_experts);
+                else
+                    result.router_logits.clear();
+            });
+
+            /*
+             * One schedule serves both serial decode and grouped verification.
+             * Parallelizing only the outer row loop leaves almost the whole socket
+             * idle at the production MTP depths: M=3 engages three workers while
+             * each worker streams a complete 2 MiB Qwen3.6-35B gate matrix. Flatten
+             * the independent (row tile, expert) dots across the whole team so
+             * every positive M retains the M=1 router's expert parallelism.
+             *
+             * Four adjacent rows share each gate-weight load and expose independent
+             * FMA chains. Their per-row reduction trees are identical to M=1; the
+             * remaining one to three rows use the original scalar-output primitive.
+             * Work remains parallel across experts even for one-row decode.
+             * The first workshare writes each independent logit. Its implicit barrier
+             * publishes the complete matrix before the second workshare assigns
+             * whole rows to workers. Softmax, partial_sort, top-k summation, and
+             * normalization then retain their serial per-row operation order. The
+             * schedule changes ownership only; it cannot change any row's bytes.
+             */
+            if (can_hash_shortcircuit)
+            {
+                const ISALevel isa = activeISALevel();
+                const float *const gate_fp32 =
+                    (gate_type == TensorType::FP32) ? static_cast<const float *>(gate_weights) : nullptr;
+                auto eval_hash_dot = [&](const float *hidden_row, int expert) noexcept -> float {
+                    if (gate_type == TensorType::BF16)
+                        return gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
+                            hidden_row, gate_weights, static_cast<size_t>(expert) * d_model, d_model, isa);
+                    if (gate_type == TensorType::FP16)
+                        return gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16, true>(
+                            hidden_row, gate_weights, static_cast<size_t>(expert) * d_model, d_model, isa);
+                    return primitives::vec_dot(gate_fp32 + static_cast<size_t>(expert) * d_model, hidden_row, d_model);
+                };
+                if (seq_len == 1 && top_k > 1)
+                {
+                    // Single-row decode: parallelize across the top_k expert dots inside the team.
+                    const int token = router_scoring_.token_ids[0];
+                    const float *const hidden_row = hidden;
+#pragma omp for schedule(static)
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const int expert = router_scoring_.hash_table[static_cast<size_t>(token) * top_k + k];
+                        result.expert_indices[static_cast<size_t>(k)] = expert;
+                        const float x = eval_hash_dot(hidden_row, expert);
+                        result.expert_weights[static_cast<size_t>(k)] =
+                            std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x)));
+                    }
+#pragma omp single
+                    {
+                        float sum = 0.0f;
+                        for (int k = 0; k < top_k; ++k)
+                            sum += result.expert_weights[static_cast<size_t>(k)];
+                        for (int k = 0; k < top_k; ++k)
+                            result.expert_weights[static_cast<size_t>(k)] =
+                                result.expert_weights[static_cast<size_t>(k)] / sum * router_scoring_.route_scale;
+                    }
+                    return;
+                }
+#pragma omp for schedule(static)
+                for (int row = 0; row < seq_len; ++row)
+                {
+                    const int token = router_scoring_.token_ids[row];
+                    const float *const hidden_row = hidden + static_cast<size_t>(row) * d_model;
+                    float scores[16];
+                    float sum = 0.0f;
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const int expert = router_scoring_.hash_table[static_cast<size_t>(token) * top_k + k];
+                        const size_t route_index = static_cast<size_t>(row) * top_k + k;
+                        result.expert_indices[route_index] = expert;
+                        const float x = eval_hash_dot(hidden_row, expert);
+                        const float s = std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x)));
+                        scores[k] = s;
+                        sum += s;
+                    }
+                    for (int k = 0; k < top_k; ++k)
+                    {
+                        const size_t route_index = static_cast<size_t>(row) * top_k + k;
+                        result.expert_weights[route_index] = scores[k] / sum * router_scoring_.route_scale;
+                    }
+                }
+                return;
+            }
+
+            // Half dots reuse one fixed SIMD schedule across every live M. This
+            // joined dot phase precedes the unchanged per-row finalization phase;
+            // no hidden roundtrip, activation bank, or duplicate gate cache exists.
+            if (gate_type == TensorType::FP16)
+            {
+                if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::FP16, true>(
+                        hidden, gate_weights, result.router_logits.data(), seq_len, num_experts, d_model))
+                {
+                    route_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                // Disabled CPU statistics must not construct allocating tag maps.
+                if (omp_get_thread_num() == 0 && PerfStatsCollector::isDomainEnabled("kernel"))
+                {
+                    PerfStatsCollector::addCounter("kernel", "cpu_moe_fp16_operand_router_calls", 1.0,
+                        "router", "cpu", {{"rows",std::to_string(seq_len)},{"num_experts",std::to_string(num_experts)},
+                        {"hidden_operand","half_rne"},{"gate_weights","fp16"},{"accumulation","fp32"},
+                        {"expert_q8_source","original_fp32_hidden"},{"reduction","fixed_256_lane_tree"}});
+                }
+            }
+
+            if (gate_type == TensorType::BF16)
+            {
+                // Native BF16 is a source representation, not the FP16 operand
+                // policy. Widen weights in registers and keep original FP32 A.
+                // The existing fixed tree is identical for serial and grouped M.
+                if (!gemm::run_gpu_aligned_expert_fp32_matmul<TensorType::BF16>(
+                        hidden, gate_weights, result.router_logits.data(),
+                        seq_len, num_experts, d_model))
+                {
+                    route_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                if (omp_get_thread_num() == 0 && PerfStatsCollector::isDomainEnabled("kernel"))
+                    PerfStatsCollector::addCounter("kernel", "cpu_moe_bf16_router_calls", 1.0,
+                        "router", "cpu", {{"rows", std::to_string(seq_len)},
+                        {"num_experts", std::to_string(num_experts)},
+                        {"hidden_operand", "fp32"}, {"gate_weights", "bf16"},
+                        {"accumulation", "fp32"}, {"reduction", "fixed_256_lane_tree"}});
+            }
             if (gate_type == TensorType::FP32)
             {
                 const float *const gate_fp32 = static_cast<const float *>(gate_weights);
-                bool avx2_routed = false;
+                bool simd_routed = false;
+#if defined(__AVX512F__)
+                // AVX-512 FMA-bound 5x4 L1d/L2-blocked FP32 router (20 ZMM accumulators, 0 spills,
+                // runtime L1d/L2 tiling, 0-ULP bit-identical to serial AVX-512 primitives::vec_dot).
+                if (activeISALevel() >= ISALevel::AVX512 &&
+                    seq_len >= 6 && num_experts >= 8 && d_model >= 32)
+                {
+                    simd_routed = true;
+                    const int expert_quads = num_experts / 4;
+                    const int tail_start = expert_quads * 4;
+                    const int outer_row_band = chooseRouterTilingAVX512(d_model).first;
+                    for (int r0 = 0; r0 < seq_len; r0 += outer_row_band)
+                    {
+                        const int rn = std::min(outer_row_band, seq_len - r0);
+                        const float *const h_slice = hidden + static_cast<size_t>(r0) * d_model;
+                        float *const l_slice = result.router_logits.data() + static_cast<size_t>(r0) * num_experts;
+#pragma omp for schedule(static) nowait
+                        for (int eq = 0; eq < expert_quads; ++eq)
+                        {
+                            routerFP32AllRows4ExpertsAVX512(
+                                gate_fp32, h_slice, l_slice,
+                                rn, eq * 4, num_experts, d_model);
+                        }
+                    }
+                    if (tail_start < num_experts)
+                    {
+#pragma omp for schedule(static) nowait
+                        for (int expert = tail_start; expert < num_experts; ++expert)
+                        {
+                            const float *weights = gate_fp32 + static_cast<size_t>(expert) * d_model;
+                            for (int row = 0; row < seq_len; ++row)
+                                result.router_logits[static_cast<size_t>(row) * num_experts + expert] =
+                                    primitives::vec_dot(weights, hidden + static_cast<size_t>(row) * d_model, d_model);
+                        }
+                    }
+#pragma omp barrier
+                }
+#endif
 #if defined(__AVX2__)
                 // AVX2 FMA-bound 3x4 L1d/L2-blocked FP32 router (12 YMM accumulators, 0 spills,
                 // zero 4 KiB L1d aliasing, 0-ULP bit-identical to serial AVX2 primitives::vec_dot).
                 // Outer L2-sized row-band loop keeps each `hidden` slice hot across all expert quads
                 // while each worker's static expert-quad slice stays resident in private L2/L3.
-                if (activeISALevel() == ISALevel::AVX2 &&
+                if (!simd_routed && activeISALevel() == ISALevel::AVX2 &&
                     seq_len >= 6 && num_experts >= 8 && d_model >= 16)
                 {
-                    avx2_routed = true;
+                    simd_routed = true;
                     const int expert_quads = num_experts / 4;
                     const int tail_start = expert_quads * 4;
                     const int outer_row_band = chooseRouterRowBandAVX2(d_model);
@@ -1606,23 +2009,29 @@ namespace llaminar2
 #pragma omp barrier
                 }
 #endif
-                // For prefill/grouped M >= 8, block experts into L2-resident 8-expert groups
-                // as the outer workshare loop and evaluate 4 rows x 2 experts (16 ZMM chains)
-                // so weights stay in private L2 across all rows instead of streaming from L3/DRAM.
-                constexpr int kExpertBlock = 8;
+                // For remaining M >= 4 cases (small M=4..5, NEON, Scalar), block experts into
+                // L2-resident groups and sweep L2-bounded activation row-tile panels so weights
+                // and activations stay in private L2 instead of streaming from L3/DRAM.
+                const size_t l2_bytes = []() noexcept -> size_t {
+                    const auto &obs = cpu_cache_observation();
+                    const size_t l2 = obs.private_l2_bytes ? static_cast<size_t>(obs.private_l2_bytes)
+                                                           : static_cast<size_t>(cpu_l2_cache_size());
+                    return l2 > 0 ? l2 : size_t{256u * 1024u};
+                }();
+                const size_t row_bytes = static_cast<size_t>(std::max(16, d_model)) * sizeof(float);
+                const int kExpertBlock = std::clamp(
+                    static_cast<int>((l2_bytes / 4u) / row_bytes) & ~1, 4, 16);
                 const int expert_blocks = (num_experts + kExpertBlock - 1) / kExpertBlock;
                 const int active_workers = std::max(1, omp_get_num_threads());
-                if (avx2_routed)
+                if (simd_routed)
                 {
                 }
                 else if (seq_len >= 4 && expert_blocks >= active_workers)
                 {
-                    // 2D L2-resident blocking: when M * d_model > 512 KiB (prefill), sweep
-                    // 32-row activation panels (256 KiB @ H=2048) in the outer loop so all
-                    // threads share L2/L3-hot activations across expert blocks instead of
-                    // streaming all M rows from DRAM once per expert block.
-                    constexpr int kRowTileBlock = 8; // 8 * 4 = 32 rows
-                    const int row_tile_blocks = (seq_len >= 32)
+                    // 2D L2-resident blocking derived from runtime L2 capacity.
+                    const int kRowTileBlock = std::clamp(
+                        static_cast<int>((l2_bytes / 2u) / (4u * row_bytes)), 4, 16);
+                    const int row_tile_blocks = (seq_len >= kRowTileBlock * 4)
                         ? ((row_tiles + kRowTileBlock - 1) / kRowTileBlock)
                         : 1;
                     for (int rb = 0; rb < row_tile_blocks; ++rb)
@@ -1801,9 +2210,11 @@ namespace llaminar2
                 }
             }
         };
-        OMP_WORKSHARE_REGION(route_rows);
+        OMP_WORKSHARE_REGION(full_route);
+        if (!route_ok.load(std::memory_order_relaxed))
+            return false;
 
-        if (seq_len > 1)
+        if (seq_len > 1 && omp_get_thread_num() == 0 && PerfStatsCollector::isDomainEnabled("kernel"))
         {
             PerfStatsCollector::addCounter(
                 "kernel",
@@ -1889,12 +2300,14 @@ namespace llaminar2
 
         float *indices = output_indices->mutable_data();
         float *weights = output_weights->mutable_data();
-        for (size_t route_index = 0; route_index < route_count; ++route_index)
-        {
-            indices[route_index] =
-                static_cast<float>(host_result.expert_indices[route_index]);
-            weights[route_index] = host_result.expert_weights[route_index];
-        }
+        OMP_SINGLE([&]() {
+            for (size_t route_index = 0; route_index < route_count; ++route_index)
+            {
+                indices[route_index] =
+                    static_cast<float>(host_result.expert_indices[route_index]);
+                weights[route_index] = host_result.expert_weights[route_index];
+            }
+        });
         return true;
     }
 

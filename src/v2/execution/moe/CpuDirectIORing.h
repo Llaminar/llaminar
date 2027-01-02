@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -141,7 +142,7 @@ namespace llaminar2
             cq_ring_mask_ = reinterpret_cast<std::uint32_t *>(cq_base + params.cq_off.ring_mask);
             cqes_ = reinterpret_cast<io_uring_cqe *>(cq_base + params.cq_off.cqes);
             sq_entries_ = params.sq_entries;
-            active_ = true;
+            active_.store(true, std::memory_order_release);
             return true;
 #else
             (void)min_entries;
@@ -177,16 +178,16 @@ namespace llaminar2
             cq_ring_mask_ = nullptr;
             cqes_ = nullptr;
 #endif
-            active_ = false;
+            active_.store(false, std::memory_order_release);
             pending_submit_ = 0u;
         }
 
-        [[nodiscard]] bool active() const noexcept { return active_; }
+        [[nodiscard]] bool active() const noexcept { return active_.load(std::memory_order_acquire); }
         [[nodiscard]] std::uint32_t capacity() const noexcept { return sq_entries_; }
         [[nodiscard]] std::uint32_t pendingSubmit() const noexcept
         {
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER
-            if (!active_)
+            if (!active_.load(std::memory_order_acquire))
                 return 0u;
             return unsubmittedSqes();
 #else
@@ -206,7 +207,7 @@ namespace llaminar2
             std::uint64_t user_data) noexcept
         {
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
-            if (!active_ || length == 0u)
+            if (!active_.load(std::memory_order_acquire) || length == 0u)
                 return false;
             const std::uint32_t head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
             const std::uint32_t tail = *sq_tail_;
@@ -246,7 +247,7 @@ namespace llaminar2
         [[nodiscard]] int enter(std::uint32_t min_complete) noexcept
         {
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
-            if (!active_)
+            if (!active_.load(std::memory_order_acquire))
                 return EINVAL;
             for (;;)
             {
@@ -292,7 +293,7 @@ namespace llaminar2
         std::size_t reapCqes(OnCqeFn &&on_cqe) noexcept
         {
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER
-            if (!active_)
+            if (!active_.load(std::memory_order_acquire))
                 return 0u;
             std::uint32_t cq_head = *cq_head_;
             const std::uint32_t cq_tail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
@@ -336,7 +337,7 @@ namespace llaminar2
             if (ops.empty())
                 return true;
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
-            if (!active_)
+            if (!active_.load(std::memory_order_acquire))
                 return false;
 
             const std::size_t qd_limit = std::max<std::size_t>(
@@ -488,7 +489,7 @@ namespace llaminar2
             if (ops.empty())
                 return true;
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER && defined(__NR_io_uring_enter)
-            if (!active_ || buffer_pool.empty())
+            if (!active_.load(std::memory_order_acquire) || buffer_pool.empty())
                 return false;
 
             const std::size_t qd_limit = std::max<std::size_t>(
@@ -686,7 +687,7 @@ namespace llaminar2
         }
 #endif
 
-        bool active_ = false;
+        std::atomic<bool> active_{false};
         std::uint32_t sq_entries_ = 0u;
         std::uint32_t pending_submit_ = 0u;
 #if LLAMINAR_HAS_LINUX_IO_URING_HEADER

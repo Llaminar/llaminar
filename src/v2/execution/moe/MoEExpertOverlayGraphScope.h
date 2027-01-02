@@ -129,7 +129,8 @@ public:
         else if (context && device.is_cpu())
         {
             const auto& continuation = runtime.continuationDomain();
-            if (continuation.scope == ExecutionDomainScope::NODE_LOCAL &&
+            if ((continuation.scope == ExecutionDomainScope::NODE_LOCAL ||
+                 continuation.scope == ExecutionDomainScope::GLOBAL) &&
                 continuation.participants.size() > 1 &&
                 std::all_of(continuation.participants.begin(), continuation.participants.end(),
                     [](const auto& member) { return member.address.isCPU(); }))

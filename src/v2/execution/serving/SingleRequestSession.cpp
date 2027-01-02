@@ -4,6 +4,7 @@
  */
 #include "execution/serving/SingleRequestSession.h"
 
+#include "execution/config/DecodeStepBudget.h"
 #include "execution/runner/IOrchestrationRunner.h"
 
 #include <algorithm>
@@ -113,7 +114,9 @@ namespace llaminar2
         else
         {
             const int left = request.request.max_new_tokens - request.completion_tokens;
-            runner_.setDecodeStepTokenBudget(request.request.paced ? std::min(request.granted, left) : left);
+            runner_.setDecodeStepBudget(request.request.paced
+                ? DecodeStepBudget::capped(left, request.granted)
+                : DecodeStepBudget::hardLimit(left));
             result = runner_.decodeStep();
             runner_.setDecodeStepTokenBudget(0);
             request.granted -= static_cast<int>(result.tokens.size());

@@ -7,6 +7,7 @@
 #include "../../../utils/DebugEnv.h"
 #include "../../../tensors/Tensors.h"
 #include "../../../utils/Logger.h"
+#include "../../../utils/OpenMPUtils.h"
 #include "../../../kernels/KernelFactory.h"
 
 namespace llaminar2
@@ -15,6 +16,24 @@ namespace llaminar2
     QKNormStage::QKNormStage(Params params)
         : IComputeStage(params.device_id), params_(std::move(params))
     {
+    }
+
+    void QKNormStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        auto *input_base = requireTensorBasePtr(params_.input, "input");
+        if (!input_base)
+            return;
+        (void)getOrRefreshKernelByTensorType(
+            cached_kernel_,
+            cached_kernel_tensor_type_,
+            input_base,
+            [&]()
+            {
+                return llaminar::v2::kernels::KernelFactory::getOrCreateRMSNorm(
+                    input_base, params_.device_id);
+            });
     }
 
     bool QKNormStage::execute(IDeviceContext *ctx)
@@ -64,15 +83,19 @@ namespace llaminar2
                                                          << " device=" << params_.device_id.to_string());
 
         // Reuse the stage-local RMSNorm kernel unless the input tensor dtype changes.
-        auto *kernel = getOrRefreshKernelByTensorType(
-            cached_kernel_,
-            cached_kernel_tensor_type_,
-            input_base,
-            [&]()
-            {
-                return llaminar::v2::kernels::KernelFactory::getOrCreateRMSNorm(
-                    input_base, params_.device_id);
-            });
+        ITensorRMSNorm *kernel = cached_kernel_;
+        if (!::llaminar::v2::inLexicalWorkshare() || !kernel)
+        {
+            kernel = getOrRefreshKernelByTensorType(
+                cached_kernel_,
+                cached_kernel_tensor_type_,
+                input_base,
+                [&]()
+                {
+                    return llaminar::v2::kernels::KernelFactory::getOrCreateRMSNorm(
+                        input_base, params_.device_id);
+                });
+        }
         if (!kernel)
         {
             LOG_ERROR("[QKNormStage] Failed to create RMSNorm kernel for type "

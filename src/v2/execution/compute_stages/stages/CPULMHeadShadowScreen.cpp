@@ -19,6 +19,7 @@
 #include "tensors/FP16Utils.h"
 #include "backends/CPUExecutionGeometry.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
+#include "utils/CPUFeatures.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/Logger.h"
 #include "utils/OpenMPUtils.h"
@@ -977,14 +978,103 @@ namespace
         return acc;
     }
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+    /**
+     * @brief Runtime cache-adaptive lookahead (in 576B paired Q4_0 super-blocks) and
+     *        64B-vs-128B prefetch granularity derived from detected private L2 capacity.
+     *
+     * On large-L2 server cores (>= 1.5 MiB L2, e.g. Emerald Rapids / Sapphire Rapids),
+     * dual-level streaming (48 pairs / 27.6 KiB ahead into `_MM_HINT_T1` plus 8 pairs /
+     * 4.6 KiB ahead into `_MM_HINT_T0` interleaved per 4-block group) hides full DRAM and
+     * 4 KiB page-crossing latency without evicting L1d activations. Smaller L1d/L2 cores
+     * scale both lookaheads down cleanly.
+     */
+    [[nodiscard]] inline int shadowPrefetchPairs() noexcept
+    {
+        static const int kPairs = []() noexcept -> int {
+            const std::size_t l2 = CPUExecutionGeometry::local().cache.private_l2_bytes;
+            if (l2 >= std::size_t{1536u * 1024u})
+                return 48;
+            if (l2 >= std::size_t{768u * 1024u})
+                return 16;
+            return 6;
+        }();
+        return kPairs;
+    }
+
+    [[nodiscard]] inline int shadowPrefetchL1Pairs() noexcept
+    {
+        static const int kL1Pairs = []() noexcept -> int {
+            const auto &obs = cpu_cache_observation();
+            const std::size_t l1 = obs.private_l1d_bytes ? static_cast<std::size_t>(obs.private_l1d_bytes)
+                                                         : static_cast<std::size_t>(cpu_l1_cache_size());
+            if (l1 >= std::size_t{48u * 1024u})
+                return 8;
+            return 4;
+        }();
+        return kL1Pairs;
+    }
+
+    [[nodiscard]] inline bool shadowPrefetchFine64B() noexcept
+    {
+        static const bool kFine = []() noexcept -> bool {
+            return CPUExecutionGeometry::local().cache.private_l2_bytes >= std::size_t{768u * 1024u};
+        }();
+        return kFine;
+    }
+
+    [[gnu::always_inline]] inline void prefetchQ4ShadowPairT1(
+        const std::uint8_t *p,
+        const std::uint8_t *stream_end,
+        int pf_pairs,
+        bool fine64) noexcept
+    {
+        const std::uint8_t *pf_u8 = p + static_cast<std::size_t>(pf_pairs) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+        if (pf_u8 + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+        {
+            const char *pf = reinterpret_cast<const char *>(pf_u8);
+            _mm_prefetch(pf +   0u, _MM_HINT_T1);
+            _mm_prefetch(pf + 128u, _MM_HINT_T1);
+            _mm_prefetch(pf + 256u, _MM_HINT_T1);
+            _mm_prefetch(pf + 384u, _MM_HINT_T1);
+            _mm_prefetch(pf + 512u, _MM_HINT_T1);
+            if (fine64)
+            {
+                _mm_prefetch(pf +  64u, _MM_HINT_T1);
+                _mm_prefetch(pf + 192u, _MM_HINT_T1);
+                _mm_prefetch(pf + 320u, _MM_HINT_T1);
+                _mm_prefetch(pf + 448u, _MM_HINT_T1);
+            }
+        }
+        if (fine64)
+        {
+            const int pf_l1 = shadowPrefetchL1Pairs();
+            const std::uint8_t *pf0_u8 = p + static_cast<std::size_t>(pf_l1) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+            if (pf0_u8 + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+            {
+                const char *pf0 = reinterpret_cast<const char *>(pf0_u8);
+                _mm_prefetch(pf0 +   0u, _MM_HINT_T0);
+                _mm_prefetch(pf0 +  64u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 128u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 192u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 256u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 320u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 384u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 448u, _MM_HINT_T0);
+                _mm_prefetch(pf0 + 512u, _MM_HINT_T0);
+            }
+        }
+    }
+#endif
+
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     /**
      * @brief Strictly monotonic single-stream 64B-aligned AVX-512 VNNI 16-row tile kernel.
      *
      * Consumes 576B paired `(kb_even, kb_odd)` super-blocks (zero cache-line split loads),
      * returns the 16 FP32 dot products directly in a ZMM register (zero stack round-trips),
-     * and issues non-L1d-polluting `_MM_HINT_T1` prefetches across 4KB boundaries so each core
-     * sustains one uninterrupted sequential DDR4 stream at read-only bandwidth peak.
+     * and issues interleaved runtime cache-adaptive `_MM_HINT_T1` + `_MM_HINT_T0` prefetches
+     * across 4KB boundaries so each core sustains one uninterrupted sequential DRAM stream.
      */
     [[gnu::always_inline]] inline __m512 dotQ4ShadowTile16RegAVX512(
         const std::uint8_t *__restrict__ tile,
@@ -998,39 +1088,42 @@ namespace
         const __m512i mask0f = _mm512_set1_epi8(0x0F);
         __m512 acc = _mm512_setzero_ps();
         const int pairs = bpr >> 1;
+        const std::size_t pf1_bytes = static_cast<std::size_t>(shadowPrefetchPairs()) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+        const std::size_t pf0_bytes = static_cast<std::size_t>(shadowPrefetchL1Pairs()) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+        const bool fine64 = shadowPrefetchFine64B();
         const std::uint8_t *p = tile;
         for (int kp = 0; kp < pairs; ++kp, p += CPULMHeadShadowSlab::kTile16BlockPairBytes)
         {
-            // Prefetch 3 super-blocks (1,728 B) ahead into L2 (_MM_HINT_T1) seamlessly across
-            // both 4KB page boundaries and tile boundaries without polluting L1d.
-            // Note: _MM_HINT_NTA was A/B tested on Cascade Lake and throttled streaming BW
-            // from 98 GB/s (1.496 ms) down to 58 GB/s (2.486 ms); _MM_HINT_T1 hits full peak.
-            const std::uint8_t *pf_u8 = p + 3u * CPULMHeadShadowSlab::kTile16BlockPairBytes;
-            if (pf_u8 + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
-            {
-                const char *pf = reinterpret_cast<const char *>(pf_u8);
-                _mm_prefetch(pf +   0u, _MM_HINT_T1);
-                _mm_prefetch(pf + 128u, _MM_HINT_T1);
-                _mm_prefetch(pf + 256u, _MM_HINT_T1);
-                _mm_prefetch(pf + 384u, _MM_HINT_T1);
-                _mm_prefetch(pf + 512u, _MM_HINT_T1);
-            }
+            const char *const pf1 = (p + pf1_bytes + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+                ? reinterpret_cast<const char *>(p + pf1_bytes)
+                : nullptr;
+            const char *const pf0 = (fine64 && p + pf0_bytes + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+                ? reinterpret_cast<const char *>(p + pf0_bytes)
+                : nullptr;
             const int kb0 = kp * 2;
             const int b0 = kb0 * 4;
             __m512i dot0 = _mm512_setzero_si512();
 #pragma GCC unroll 4
             for (int j4 = 0; j4 < 4; ++j4)
             {
-                const __m512i raw = _mm512_loadu_si512(p + static_cast<std::size_t>(j4) * 64u);
+                const std::size_t off = static_cast<std::size_t>(j4) * 64u;
+                if (pf1 != nullptr && (fine64 || (j4 & 1) == 0)) _mm_prefetch(pf1 + off, _MM_HINT_T1);
+                if (pf0 != nullptr) _mm_prefetch(pf0 + off, _MM_HINT_T0);
+                const __m512i raw = _mm512_loadu_si512(p + off);
                 dot0 = _mm512_dpbusd_epi32(dot0, _mm512_and_si512(raw, mask0f), _mm512_set1_epi32(a_lo32[b0 + j4]));
                 dot0 = _mm512_dpbusd_epi32(dot0, _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f), _mm512_set1_epi32(a_hi32[b0 + j4]));
             }
+            if (pf1 != nullptr) _mm_prefetch(pf1 + 512u, _MM_HINT_T1);
+            if (pf0 != nullptr) _mm_prefetch(pf0 + 512u, _MM_HINT_T0);
             __m512i dot1 = _mm512_setzero_si512();
             const int b1 = b0 + 4;
 #pragma GCC unroll 4
             for (int j4 = 0; j4 < 4; ++j4)
             {
-                const __m512i raw = _mm512_loadu_si512(p + 256u + static_cast<std::size_t>(j4) * 64u);
+                const std::size_t off = 256u + static_cast<std::size_t>(j4) * 64u;
+                if (pf1 != nullptr && (fine64 || (j4 & 1) == 0)) _mm_prefetch(pf1 + off, _MM_HINT_T1);
+                if (pf0 != nullptr) _mm_prefetch(pf0 + off, _MM_HINT_T0);
+                const __m512i raw = _mm512_loadu_si512(p + off);
                 dot1 = _mm512_dpbusd_epi32(dot1, _mm512_and_si512(raw, mask0f), _mm512_set1_epi32(a_lo32[b1 + j4]));
                 dot1 = _mm512_dpbusd_epi32(dot1, _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask0f), _mm512_set1_epi32(a_hi32[b1 + j4]));
             }
@@ -1069,10 +1162,11 @@ namespace
         const float *da,
         const float *neg8_da_sumqs,
         int bpr,
-        float out[16]) noexcept
+        float out[16],
+        const std::uint8_t *stream_end = nullptr) noexcept
     {
-        const std::uint8_t *stream_end =
-            tile + static_cast<std::size_t>(bpr) * CPULMHeadShadowSlab::kTile16BlockBytes;
+        if (stream_end == nullptr)
+            stream_end = tile + static_cast<std::size_t>(bpr) * CPULMHeadShadowSlab::kTile16BlockBytes;
         _mm512_storeu_ps(out, dotQ4ShadowTile16RegAVX512(tile, stream_end, a_lo32, a_hi32, da, neg8_da_sumqs, bpr));
     }
 
@@ -1137,19 +1231,12 @@ namespace
         };
 
         const int pairs = bpr >> 1;
+        const int pf_pairs = shadowPrefetchPairs();
+        const bool fine64 = shadowPrefetchFine64B();
         const std::uint8_t *p = tile;
         for (int kp = 0; kp < pairs; ++kp, p += CPULMHeadShadowSlab::kTile16BlockPairBytes)
         {
-            const std::uint8_t *pf_u8 = p + 3u * CPULMHeadShadowSlab::kTile16BlockPairBytes;
-            if (pf_u8 + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
-            {
-                const char *pf = reinterpret_cast<const char *>(pf_u8);
-                _mm_prefetch(pf +   0u, _MM_HINT_T1);
-                _mm_prefetch(pf + 128u, _MM_HINT_T1);
-                _mm_prefetch(pf + 256u, _MM_HINT_T1);
-                _mm_prefetch(pf + 384u, _MM_HINT_T1);
-                _mm_prefetch(pf + 512u, _MM_HINT_T1);
-            }
+            prefetchQ4ShadowPairT1(p, stream_end, pf_pairs, fine64);
             eval_one_block(p, p + 512u, kp * 2);
             eval_one_block(p + 256u, p + 544u, kp * 2 + 1);
         }
@@ -1163,51 +1250,69 @@ namespace
 #endif
 
 #if defined(__AVX2__)
-    /** @brief Single-stream AVX2 16-row tile kernel (2x8 rows, 8-group INT16, streaming prefetch). */
+    /**
+     * @brief Zero-spill single-stream paired-576B AVX2 16-row tile kernel (2x8 rows, 8-group INT16,
+     *        interleaved runtime cache-adaptive cross-tile `_MM_HINT_T1` + `_MM_HINT_T0` prefetch).
+     */
     inline void dotQ4ShadowTile16AVX2(
-        const std::uint8_t *tile,
-        const std::int32_t *a_lo32,
-        const std::int32_t *a_hi32,
-        const float *da,
-        const float *neg8_da_sumqs,
+        const std::uint8_t *__restrict__ tile,
+        const std::int32_t *__restrict__ a_lo32,
+        const std::int32_t *__restrict__ a_hi32,
+        const float *__restrict__ da,
+        const float *__restrict__ neg8_da_sumqs,
         int bpr,
-        float out[16]) noexcept
+        float out[16],
+        const std::uint8_t *__restrict__ stream_end = nullptr) noexcept
     {
+        if (stream_end == nullptr)
+            stream_end = tile + static_cast<std::size_t>(bpr) * CPULMHeadShadowSlab::kTile16BlockBytes;
         const __m256i mask0f = _mm256_set1_epi8(0x0F);
         const __m256i ones16 = _mm256_set1_epi16(1);
         __m256 acc_lo = _mm256_setzero_ps();
         __m256 acc_hi = _mm256_setzero_ps();
-        for (int kb = 0; kb < bpr; ++kb)
+
+        const int pairs = bpr >> 1;
+        const std::size_t pf1_bytes = static_cast<std::size_t>(shadowPrefetchPairs()) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+        const std::size_t pf0_bytes = static_cast<std::size_t>(shadowPrefetchL1Pairs()) * CPULMHeadShadowSlab::kTile16BlockPairBytes;
+        const bool fine64 = shadowPrefetchFine64B();
+
+        auto eval_block = [&](const std::uint8_t *p, const std::uint8_t *sc, int kb,
+                              const char *pf1, const char *pf0, std::size_t pfoff) __attribute__((always_inline))
         {
-            const std::uint8_t *p = tile + tileBlockNibblesOffset(kb, bpr);
-            const std::uint8_t *sc = tile + tileBlockScalesOffset(kb, bpr);
-            if (kb + 1 < bpr)
-            {
-                const char *np = reinterpret_cast<const char *>(tile + tileBlockNibblesOffset(kb + 1, bpr));
-                _mm_prefetch(np + 0, _MM_HINT_T0);
-                _mm_prefetch(np + 64, _MM_HINT_T0);
-                _mm_prefetch(np + 128, _MM_HINT_T0);
-                _mm_prefetch(np + 192, _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(tile + tileBlockScalesOffset(kb + 1, bpr)), _MM_HINT_T0);
-            }
             // All 4 j4 pairs fit in INT16 without saturation (4 * 2 * 2 * 15 * 128 = 30720 <= 32767):
-            // 4x fewer vpmaddwd + vpaddd per 32-element block while remaining 100% exact.
+            // non-unrolled j4 loop + register pinning eliminates all 5 YMM stack spills while
+            // interleaving 1 T1 + 1 T0 prefetch per 64B line.
             __m256i s0 = _mm256_setzero_si256();
             __m256i s1 = _mm256_setzero_si256();
             const int base4 = kb * 4;
-#pragma GCC unroll 4
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
             for (int j4 = 0; j4 < 4; ++j4)
             {
+                const std::size_t joff = static_cast<std::size_t>(j4) * 64u;
+                if (pf1 != nullptr && (fine64 || (j4 & 1) == 0)) _mm_prefetch(pf1 + pfoff + joff, _MM_HINT_T1);
+                if (pf0 != nullptr) _mm_prefetch(pf0 + pfoff + joff, _MM_HINT_T0);
                 const __m256i alo = _mm256_set1_epi32(a_lo32[base4 + j4]);
                 const __m256i ahi = _mm256_set1_epi32(a_hi32[base4 + j4]);
-                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u));
-                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + static_cast<std::size_t>(j4) * 64u + 32u));
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + joff));
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + joff + 32u));
                 s0 = _mm256_add_epi16(s0, _mm256_add_epi16(
                     _mm256_maddubs_epi16(_mm256_and_si256(r0, mask0f), alo),
                     _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(r0, 4), mask0f), ahi)));
                 s1 = _mm256_add_epi16(s1, _mm256_add_epi16(
                     _mm256_maddubs_epi16(_mm256_and_si256(r1, mask0f), alo),
                     _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(r1, 4), mask0f), ahi)));
+#if defined(__GNUC__) || defined(__clang__)
+                asm volatile("" : "+x"(s0), "+x"(s1));
+#endif
+            }
+            if (pfoff == 0u)
+            {
+                if (pf1 != nullptr) _mm_prefetch(pf1 + 512u, _MM_HINT_T1);
+                if (pf0 != nullptr) _mm_prefetch(pf0 + 512u, _MM_HINT_T0);
             }
             const __m256i dot_lo = _mm256_madd_epi16(s0, ones16);
             const __m256i dot_hi = _mm256_madd_epi16(s1, ones16);
@@ -1227,40 +1332,49 @@ namespace
 #endif
             acc_lo = _mm256_fmadd_ps(dw_lo, _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot_lo), da_v, n8_v), acc_lo);
             acc_hi = _mm256_fmadd_ps(dw_hi, _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot_hi), da_v, n8_v), acc_hi);
+        };
+
+        const std::uint8_t *p = tile;
+        for (int kp = 0; kp < pairs; ++kp, p += CPULMHeadShadowSlab::kTile16BlockPairBytes)
+        {
+            const char *const pf1 = (p + pf1_bytes + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+                ? reinterpret_cast<const char *>(p + pf1_bytes)
+                : nullptr;
+            const char *const pf0 = (fine64 && p + pf0_bytes + CPULMHeadShadowSlab::kTile16BlockPairBytes <= stream_end)
+                ? reinterpret_cast<const char *>(p + pf0_bytes)
+                : nullptr;
+            eval_block(p, p + 512u, kp * 2, pf1, pf0, 0u);
+            eval_block(p + 256u, p + 544u, kp * 2 + 1, pf1, pf0, 256u);
         }
+        if ((bpr & 1) != 0)
+            eval_block(p, p + 256u, bpr - 1, nullptr, nullptr, 0u);
         _mm256_storeu_ps(out, acc_lo);
         _mm256_storeu_ps(out + 8, acc_hi);
     }
 
-    /** @brief Zero-spill multi-row (Rows in [2,4]) AVX2 16-col Q4 shadow tile kernel. */
+    /** @brief Zero-spill paired-576B multi-row (Rows in [2,4]) AVX2 16-col Q4 shadow tile kernel. */
     template <int Rows>
     inline void dotQ4ShadowTile16MultiRowAVX2(
-        const std::uint8_t *tile,
-        const std::int32_t *lo_pack,
-        const std::int32_t *hi_pack,
-        const float *da_pack,
-        const float *neg8_pack,
+        const std::uint8_t *__restrict__ tile,
+        const std::int32_t *__restrict__ lo_pack,
+        const std::int32_t *__restrict__ hi_pack,
+        const float *__restrict__ da_pack,
+        const float *__restrict__ neg8_pack,
         int bpr,
         int r0_in_strip,
-        float out[8][16]) noexcept
+        float out[8][16],
+        const std::uint8_t *__restrict__ stream_end = nullptr) noexcept
     {
         static_assert(Rows >= 2 && Rows <= 4);
+        if (stream_end == nullptr)
+            stream_end = tile + static_cast<std::size_t>(bpr) * CPULMHeadShadowSlab::kTile16BlockBytes;
         const __m256i mask0f = _mm256_set1_epi8(0x0F);
         const __m256i ones16 = _mm256_set1_epi16(1);
         alignas(32) float acc_lo[Rows][8]{};
         alignas(32) float acc_hi[Rows][8]{};
-        for (int kb = 0; kb < bpr; ++kb)
+
+        auto eval_block = [&](const std::uint8_t *p, const std::uint8_t *sc, int kb) __attribute__((always_inline))
         {
-            const std::uint8_t *p = tile + tileBlockNibblesOffset(kb, bpr);
-            const std::uint8_t *sc = tile + tileBlockScalesOffset(kb, bpr);
-            if (kb + 1 < bpr)
-            {
-                const char *np = reinterpret_cast<const char *>(tile + tileBlockNibblesOffset(kb + 1, bpr));
-                _mm_prefetch(np + 0, _MM_HINT_T0);
-                _mm_prefetch(np + 64, _MM_HINT_T0);
-                _mm_prefetch(np + 128, _MM_HINT_T0);
-                _mm_prefetch(np + 192, _MM_HINT_T0);
-            }
             const std::int32_t *lo_kb = lo_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
             const std::int32_t *hi_kb = hi_pack + static_cast<std::size_t>(kb) * 32u + r0_in_strip;
             __m256i s0[Rows], s1[Rows];
@@ -1343,7 +1457,20 @@ namespace
 #if defined(__GNUC__) || defined(__clang__)
             asm volatile("" ::: "memory");
 #endif
+        };
+
+        const int pairs = bpr >> 1;
+        const int pf_pairs = shadowPrefetchPairs();
+        const bool fine64 = shadowPrefetchFine64B();
+        const std::uint8_t *p = tile;
+        for (int kp = 0; kp < pairs; ++kp, p += CPULMHeadShadowSlab::kTile16BlockPairBytes)
+        {
+            prefetchQ4ShadowPairT1(p, stream_end, pf_pairs, fine64);
+            eval_block(p, p + 512u, kp * 2);
+            eval_block(p + 256u, p + 544u, kp * 2 + 1);
         }
+        if ((bpr & 1) != 0)
+            eval_block(p, p + 256u, bpr - 1);
 #pragma GCC unroll 4
         for (int r = 0; r < Rows; ++r)
         {
@@ -1362,7 +1489,8 @@ namespace
         const float *neg8_da_sumqs,
         int tile_idx,
         ISALevel isa,
-        float out[16]) noexcept
+        float out[16],
+        const std::uint8_t *stream_end = nullptr) noexcept
     {
         const std::uint8_t *tile =
             slab.q4_tiles.data() + static_cast<std::size_t>(tile_idx) * slab.tile_stride_bytes;
@@ -1372,7 +1500,7 @@ namespace
             dotQ4ShadowTile16AVX512(
                 tile, reinterpret_cast<const std::int32_t *>(a_lo),
                 reinterpret_cast<const std::int32_t *>(a_hi), da, neg8_da_sumqs,
-                slab.blocks_per_row, out);
+                slab.blocks_per_row, out, stream_end);
             return;
         }
 #endif
@@ -1382,10 +1510,11 @@ namespace
             dotQ4ShadowTile16AVX2(
                 tile, reinterpret_cast<const std::int32_t *>(a_lo),
                 reinterpret_cast<const std::int32_t *>(a_hi), da, neg8_da_sumqs,
-                slab.blocks_per_row, out);
+                slab.blocks_per_row, out, stream_end);
             return;
         }
 #endif
+        (void)stream_end;
         const int r0 = tile_idx * 16;
         const int r_end = std::min(16, slab.N - r0);
         for (int r = 0; r < r_end; ++r)
@@ -1439,15 +1568,15 @@ namespace
         {
             int sr = 0;
             for (; sr + 4 <= strip_rows; sr += 4)
-                dotQ4ShadowTile16MultiRowAVX2<4>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out);
+                dotQ4ShadowTile16MultiRowAVX2<4>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out, stream_end);
             if (sr + 3 <= strip_rows)
             {
-                dotQ4ShadowTile16MultiRowAVX2<3>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out);
+                dotQ4ShadowTile16MultiRowAVX2<3>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out, stream_end);
                 sr += 3;
             }
             if (sr + 2 <= strip_rows)
             {
-                dotQ4ShadowTile16MultiRowAVX2<2>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out);
+                dotQ4ShadowTile16MultiRowAVX2<2>(tile, lo_pack, hi_pack, da_pack, neg8_pack, bpr, sr, out, stream_end);
                 sr += 2;
             }
             if (sr < strip_rows)
@@ -1458,7 +1587,7 @@ namespace
                     tile,
                     reinterpret_cast<const std::int32_t *>(a_lo_all + q_off * 16u),
                     reinterpret_cast<const std::int32_t *>(a_hi_all + q_off * 16u),
-                    da_all + q_off, neg8_all + q_off, bpr, out[sr]);
+                    da_all + q_off, neg8_all + q_off, bpr, out[sr], stream_end);
             }
             return;
         }
@@ -1504,7 +1633,9 @@ namespace
         int z,
         int kb_start,
         int kb_end,
-        float out[4][16]) noexcept
+        float out[4][16],
+        const std::uint8_t *next_chunk_data = nullptr,
+        int next_z = 0) noexcept
     {
         static_assert(R >= 1 && R <= 4);
 #if defined(__clang__)
@@ -1513,12 +1644,19 @@ namespace
 #endif
         const auto geometry = native_quantised::q6k_detail::q6Geometry(packed.blocks_per_row);
         const std::uint8_t *const data = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const int bpr = packed.blocks_per_row;
+        const int pf_dist = native_quantised::avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(geometry.block_stride);
+        const int pf_l1 = native_quantised::avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(geometry.block_stride);
+        const bool use_t1 = native_quantised::avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const __m512i nibble_mask = _mm512_set1_epi8(0x0F);
         const __m512i v16 = _mm512_set1_epi8(0x10);
         const __m512i v32 = _mm512_set1_epi8(0x20);
         const std::size_t z_nib_off = static_cast<std::size_t>(z) * 64u;
         const std::size_t z_hb_off = static_cast<std::size_t>(z) * 16u;
         const std::size_t z_col_off = static_cast<std::size_t>(z) * 16u;
+        const std::size_t nz_nib_off = static_cast<std::size_t>(next_z) * 64u;
+        const std::size_t nz_hb_off = static_cast<std::size_t>(next_z) * 16u;
+        const std::size_t nz_col_off = static_cast<std::size_t>(next_z) * 16u;
 
         __m512 fp[R];
 #pragma GCC unroll 4
@@ -1536,10 +1674,56 @@ namespace
             for (; kb < sb_end; ++kb)
             {
                 const std::uint8_t *const unit = data + geometry.blockOffset(0, kb);
-                const int pf_kb = (kb + 2 < kb_end) ? (kb + 2) : kb;
-                const char *const next_u = reinterpret_cast<const char *>(
-                    data + geometry.blockOffset(0, pf_kb));
-                _mm_prefetch(next_u + 1536u + z_col_off * 2u, _MM_HINT_T0);
+                const bool t1_in = (kb + pf_dist < kb_end);
+                const bool t0_in = (kb + pf_l1 < kb_end);
+                const char *const pf_t1 = native_quantised::avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
+                    data, next_chunk_data, geometry, kb, kb_end, bpr, pf_dist);
+                const char *const pf_t0 = use_t1
+                    ? native_quantised::avx512_cache_plan::resolveSuperblockStreamPrefetchPtrAVX512(
+                          data, next_chunk_data, geometry, kb, kb_end, bpr, pf_l1)
+                    : nullptr;
+                const std::size_t t1_nib = t1_in ? z_nib_off : nz_nib_off;
+                const std::size_t t1_hb = t1_in ? z_hb_off : nz_hb_off;
+                const std::size_t t1_col = t1_in ? z_col_off : nz_col_off;
+                const std::size_t t0_nib = t0_in ? z_nib_off : nz_nib_off;
+                const std::size_t t0_hb = t0_in ? z_hb_off : nz_hb_off;
+                const std::size_t t0_col = t0_in ? z_col_off : nz_col_off;
+
+                if (use_t1)
+                {
+                    if (pf_t1 != nullptr) _mm_prefetch(pf_t1 + 1536u + t1_col * 2u, _MM_HINT_T1);
+                    if (pf_t0 != nullptr) _mm_prefetch(pf_t0 + 1536u + t0_col * 2u, _MM_HINT_T0);
+                }
+                else if (pf_t1 != nullptr)
+                {
+                    _mm_prefetch(pf_t1 + 1536u + t1_col * 2u, _MM_HINT_T0);
+                }
+                auto prefetch_sb_hdr = [&]<bool IsT1>(int dist) noexcept {
+                    const char *nh = nullptr;
+                    if (kb + dist < kb_end)
+                    {
+                        if (kb + dist == sb_end)
+                            nh = reinterpret_cast<const char *>(data + geometry.headerOffset(0, sb_end) + z_col_off * 2u);
+                    }
+                    else if (next_chunk_data != nullptr && kb + dist == kb_end)
+                    {
+                        nh = reinterpret_cast<const char *>(next_chunk_data + geometry.headerOffset(0, 0) + nz_col_off * 2u);
+                    }
+                    if (nh != nullptr)
+                    {
+                        if constexpr (IsT1) _mm_prefetch(nh, _MM_HINT_T1);
+                        else _mm_prefetch(nh, _MM_HINT_T0);
+                    }
+                };
+                if (use_t1)
+                {
+                    prefetch_sb_hdr.template operator()<true>(pf_dist);
+                    prefetch_sb_hdr.template operator()<false>(pf_l1);
+                }
+                else
+                {
+                    prefetch_sb_hdr.template operator()<false>(pf_dist);
+                }
 
                 __m512i dl[R], dh[R];
 #pragma GCC unroll 4
@@ -1556,12 +1740,33 @@ namespace
 #endif
                 for (int group = 0; group < 4; ++group)
                 {
-                    const std::size_t n_off = static_cast<std::size_t>(group) * 256u + z_nib_off;
-                    const std::size_t hl_off = 1024u + static_cast<std::size_t>(group) * 64u + z_hb_off;
-                    const std::size_t hh_off = 1024u + static_cast<std::size_t>(group + 4) * 64u + z_hb_off;
-                    _mm_prefetch(next_u + n_off, _MM_HINT_T0);
-                    _mm_prefetch(next_u + hl_off, _MM_HINT_T0);
-                    _mm_prefetch(next_u + hh_off, _MM_HINT_T0);
+                    const std::size_t g_nib = static_cast<std::size_t>(group) * 256u;
+                    const std::size_t g_hl = 1024u + static_cast<std::size_t>(group) * 64u;
+                    const std::size_t g_hh = 1024u + static_cast<std::size_t>(group + 4) * 64u;
+                    if (use_t1)
+                    {
+                        if (pf_t1 != nullptr)
+                        {
+                            _mm_prefetch(pf_t1 + g_nib + t1_nib, _MM_HINT_T1);
+                            _mm_prefetch(pf_t1 + g_hl + t1_hb, _MM_HINT_T1);
+                            _mm_prefetch(pf_t1 + g_hh + t1_hb, _MM_HINT_T1);
+                        }
+                        if (pf_t0 != nullptr)
+                        {
+                            _mm_prefetch(pf_t0 + g_nib + t0_nib, _MM_HINT_T0);
+                            _mm_prefetch(pf_t0 + g_hl + t0_hb, _MM_HINT_T0);
+                            _mm_prefetch(pf_t0 + g_hh + t0_hb, _MM_HINT_T0);
+                        }
+                    }
+                    else if (pf_t1 != nullptr)
+                    {
+                        _mm_prefetch(pf_t1 + g_nib + t1_nib, _MM_HINT_T0);
+                        _mm_prefetch(pf_t1 + g_hl + t1_hb, _MM_HINT_T0);
+                        _mm_prefetch(pf_t1 + g_hh + t1_hb, _MM_HINT_T0);
+                    }
+                    const std::size_t n_off = g_nib + z_nib_off;
+                    const std::size_t hl_off = g_hl + z_hb_off;
+                    const std::size_t hh_off = g_hh + z_hb_off;
 
                     const __m512i raw = _mm512_load_si512(unit + n_off);
                     std::uint64_t m0, m1, m2, m3;
@@ -1633,14 +1838,22 @@ namespace
         int z,
         int kb_start,
         int kb_end,
-        float out[4][16]) noexcept
+        float out[4][16],
+        const std::uint8_t *next_chunk_data = nullptr,
+        int next_z = 0) noexcept
     {
         static_assert(R >= 1 && R <= 4);
         const int col_offset = z * 16;
         const std::size_t z_byte_off = static_cast<std::size_t>(z) * 64u;
+        const std::size_t nz_byte_off = static_cast<std::size_t>(next_z) * 64u;
+        const std::size_t nz_col_off = static_cast<std::size_t>(next_z) * 16u;
         const std::uint8_t *const chunk_base = packed.interleavedBase() + packed.blockOffset(chunk, 0);
         const std::size_t block_stride = static_cast<std::size_t>(packed.interleaved_block_stride);
         const std::size_t scale_off = static_cast<std::size_t>(packed.data_stride);
+        const int bpr = packed.blocks_per_row;
+        const int pf_dist = native_quantised::avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(block_stride);
+        const int pf_l1 = native_quantised::avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(block_stride);
+        const bool use_t1 = native_quantised::avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         const __m512i sign_bit = _mm512_set1_epi8(-128);
 
         __m512 fp[R];
@@ -1651,8 +1864,27 @@ namespace
         for (int kb = kb_start; kb < kb_end; ++kb)
         {
             const std::uint8_t *const unit = chunk_base + static_cast<std::size_t>(kb) * block_stride;
-            const std::uint8_t *const pf_unit = (kb + 2 < kb_end) ? (unit + 2u * block_stride) : unit;
-            _mm_prefetch(reinterpret_cast<const char *>(pf_unit + scale_off + static_cast<std::size_t>(col_offset) * 2u), _MM_HINT_T0);
+            const bool t1_in = (kb + pf_dist < kb_end);
+            const bool t0_in = (kb + pf_l1 < kb_end);
+            const char *const pf_t1 = native_quantised::avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                unit, next_chunk_data, kb, kb_end, bpr, pf_dist, block_stride);
+            const char *const pf_t0 = use_t1
+                ? native_quantised::avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                      unit, next_chunk_data, kb, kb_end, bpr, pf_l1, block_stride)
+                : nullptr;
+            const std::size_t t1_zoff = t1_in ? z_byte_off : nz_byte_off;
+            const std::size_t t0_zoff = t0_in ? z_byte_off : nz_byte_off;
+            const std::size_t t1_soff = scale_off + (t1_in ? static_cast<std::size_t>(col_offset) : nz_col_off) * 2u;
+            const std::size_t t0_soff = scale_off + (t0_in ? static_cast<std::size_t>(col_offset) : nz_col_off) * 2u;
+            if (use_t1)
+            {
+                if (pf_t1 != nullptr) _mm_prefetch(pf_t1 + t1_soff, _MM_HINT_T1);
+                if (pf_t0 != nullptr) _mm_prefetch(pf_t0 + t0_soff, _MM_HINT_T0);
+            }
+            else if (pf_t1 != nullptr)
+            {
+                _mm_prefetch(pf_t1 + t1_soff, _MM_HINT_T0);
+            }
 
             __m512i ia[R];
 #pragma GCC unroll 4
@@ -1661,9 +1893,17 @@ namespace
 
             for (int group = 0; group < 8; ++group)
             {
-                const std::size_t goff = static_cast<std::size_t>(group) * 256u + z_byte_off;
-                _mm_prefetch(reinterpret_cast<const char *>(pf_unit + goff), _MM_HINT_T0);
-                const __m512i w = _mm512_xor_si512(_mm512_load_si512(unit + goff), sign_bit);
+                const std::size_t gbase = static_cast<std::size_t>(group) * 256u;
+                if (use_t1)
+                {
+                    if (pf_t1 != nullptr) _mm_prefetch(pf_t1 + gbase + t1_zoff, _MM_HINT_T1);
+                    if (pf_t0 != nullptr) _mm_prefetch(pf_t0 + gbase + t0_zoff, _MM_HINT_T0);
+                }
+                else if (pf_t1 != nullptr)
+                {
+                    _mm_prefetch(pf_t1 + gbase + t1_zoff, _MM_HINT_T0);
+                }
+                const __m512i w = _mm512_xor_si512(_mm512_load_si512(unit + gbase + z_byte_off), sign_bit);
 #pragma GCC unroll 4
                 for (int r = 0; r < R; ++r)
                 {
@@ -1696,7 +1936,9 @@ namespace
         int subchunk_z,
         int k_tiles,
         ISALevel isa,
-        float out64[64])
+        float out64[64],
+        const std::uint8_t *next_chunk_data = nullptr,
+        int next_sub_z = 0)
     {
         const int k_blocks = packed.blocks_per_row;
         const int eff_kt = std::max(1, k_tiles);
@@ -1708,14 +1950,15 @@ namespace
         const bool q6k_direct = packed.usesQ6KNativeDualScale();
         const bool is_nibble = packed.usesNibbleLUT();
 
-        auto eval_interval = [&](int kb0, int kb1, float tmp64[64]) {
+        auto eval_interval = [&](int kb0, int kb1, float tmp64[64],
+                                 const std::uint8_t *nxt_ptr, int nxt_z) {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
             if (isa >= ISALevel::AVX512)
             {
                 if (q8_direct && subchunk_z >= 0)
                 {
                     native_quantised::gemv_native_quantised_avx512_subchunk_q8(
-                        packed, a_q8, tmp64, chunk, subchunk_z, kb0, kb1);
+                        packed, a_q8, tmp64, chunk, subchunk_z, kb0, kb1, -1, nxt_ptr, nxt_z);
                     return;
                 }
                 if (q6k_direct && subchunk_z >= 0)
@@ -1724,7 +1967,7 @@ namespace
                     alignas(64) float sub_out[4][16];
                     native_quantised::q6k_detail::withQ6Order(packed, [&]<bool Ordered>() {
                         evalExactQ6KSubchunkMultiRowAVX512<1, Ordered>(
-                            packed, acts, chunk, subchunk_z, kb0, kb1, sub_out);
+                            packed, acts, chunk, subchunk_z, kb0, kb1, sub_out, nxt_ptr, nxt_z);
                     });
                     std::memcpy(tmp64 + subchunk_z * 16, sub_out[0], 16u * sizeof(float));
                     return;
@@ -1733,12 +1976,12 @@ namespace
                 {
                     const __m512i lut = native_quantised::build_decode_lut(packed.codebook_id);
                     native_quantised::gemv_native_quantised_avx512_chunk_native(
-                        packed, a_q8, tmp64, chunk, kb0, kb1, lut);
+                        packed, a_q8, tmp64, chunk, kb0, kb1, lut, false, 64, nxt_ptr);
                 }
                 else
                 {
                     native_quantised::gemv_native_quantised_avx512_chunk_non_nibble(
-                        packed, a_q8, tmp64, chunk, kb0, kb1);
+                        packed, a_q8, tmp64, chunk, kb0, kb1, false, 64, -1, nxt_ptr);
                 }
                 return;
             }
@@ -1749,19 +1992,27 @@ namespace
                 if (q8_direct && subchunk_z >= 0)
                 {
                     native_quantised::gemv_avx2_subchunk_q8(
-                        packed, a_q8, tmp64, chunk, subchunk_z, kb0, kb1);
+                        packed, a_q8, tmp64, chunk, subchunk_z, kb0, kb1, nxt_ptr, nxt_z);
+                    return;
+                }
+                if (q6k_direct && subchunk_z >= 0)
+                {
+                    alignas(32) float sub_out[16];
+                    native_quantised::gemvQ6KNativeAVX2Subchunk(
+                        packed, a_q8, sub_out, chunk, subchunk_z, kb0, kb1, false, nxt_ptr, nxt_z);
+                    std::memcpy(tmp64 + subchunk_z * 16, sub_out, 16u * sizeof(float));
                     return;
                 }
                 if (is_nibble)
                 {
                     const __m256i lut = native_quantised::build_decode_lut_avx2_for_codebook(packed.codebook_id);
                     native_quantised::gemv_avx2_chunk_native(
-                        packed, a_q8, tmp64, chunk, kb0, kb1, lut);
+                        packed, a_q8, tmp64, chunk, kb0, kb1, lut, false, 64, nxt_ptr);
                 }
                 else
                 {
                     native_quantised::gemv_avx2_chunk_non_nibble(
-                        packed, a_q8, tmp64, chunk, kb0, kb1);
+                        packed, a_q8, tmp64, chunk, kb0, kb1, false, 64, nxt_ptr);
                 }
                 return;
             }
@@ -1770,6 +2021,8 @@ namespace
             (void)q8_direct;
             (void)q6k_direct;
             (void)is_nibble;
+            (void)nxt_ptr;
+            (void)nxt_z;
             const int valid_cols = std::min(64, packed.N - chunk * 64);
             native_quantised::gemv_native_quantised_scalar_chunk(
                 packed, a_q8, tmp64, chunk, kb0, kb1, valid_cols);
@@ -1777,12 +2030,12 @@ namespace
 
         if (eff_kt <= 1)
         {
-            eval_interval(0, k_blocks, out64);
+            eval_interval(0, k_blocks, out64, next_chunk_data, next_sub_z);
             return;
         }
         const bool sub_active =
             subchunk_z >= 0 &&
-            ((q8_direct && isa >= ISALevel::AVX2) || (q6k_direct && isa >= ISALevel::AVX512));
+            ((q8_direct && isa >= ISALevel::AVX2) || (q6k_direct && isa >= ISALevel::AVX2));
         const int c_begin = sub_active ? (subchunk_z * 16) : 0;
         const int c_end = sub_active ? (c_begin + 16) : 64;
         alignas(64) float tmp64[64];
@@ -1792,7 +2045,8 @@ namespace
             const int kb1 = std::min(kb0 + bpt, k_blocks);
             if (kb0 >= kb1)
                 continue;
-            eval_interval(kb0, kb1, tmp64);
+            const bool is_last_kt = (kb1 >= k_blocks);
+            eval_interval(kb0, kb1, tmp64, is_last_kt ? next_chunk_data : nullptr, is_last_kt ? next_sub_z : 0);
             if (kt == 0)
             {
                 for (int c = c_begin; c < c_end; ++c)
@@ -2439,10 +2693,11 @@ bool CPULMHeadShadowEngine::executeInTeam(
             else
 #endif
             {
+                const std::uint8_t *const stream_end = tiles_base + static_cast<std::size_t>(t_end) * tile_stride;
                 for (int t = t_begin; t < t_end; ++t)
                 {
                     alignas(64) float s[16];
-                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s);
+                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s, stream_end);
                     filter_insert_topk16(s, t * 16, refine_k);
                 }
             }
@@ -2513,10 +2768,11 @@ bool CPULMHeadShadowEngine::executeInTeam(
             else
 #endif
             {
+                const std::uint8_t *const stream_end = tiles_base + static_cast<std::size_t>(t_end) * tile_stride;
                 for (int t = t_begin; t < t_end; ++t)
                 {
                     alignas(64) float s[16];
-                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s);
+                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s, stream_end);
                     filter_insert_topk16(s, t * 16, refine_k);
                 }
             }
@@ -2663,10 +2919,11 @@ bool CPULMHeadShadowEngine::executeInTeam(
                             insertTopK<false>(my_topk, my_topk_cnt, kExactSeedK, s[k], col);
                     }
                 };
+                const std::uint8_t *const stream_end = tiles_base + static_cast<std::size_t>(t_end) * tile_stride;
                 for (int t = t_begin; t < t_end; ++t)
                 {
                     alignas(64) float s[16];
-                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s);
+                    dispatchDotQ4ShadowTile16(*slab_, a_lo_ptr, a_hi_ptr, da_ptr, n8_ptr, t, isa, s, stream_end);
                     push_ub_16_fallback(s, t * 16);
                 }
             }
@@ -2837,12 +3094,8 @@ bool CPULMHeadShadowEngine::executeInTeam(
             !packed.is_superblock && !packed.is_asymmetric &&
             packed.usesSignedInt8SingleScale() &&
             isa >= ISALevel::AVX2;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         const bool q6k_subchunk =
-            packed.usesQ6KNativeDualScale() && isa >= ISALevel::AVX512;
-#else
-        const bool q6k_subchunk = false;
-#endif
+            packed.usesQ6KNativeDualScale() && isa >= ISALevel::AVX2;
         const bool subchunk_16 = q8_subchunk || q6k_subchunk;
         const int unit_shift = subchunk_16 ? 4 : 6;
         if (tid == 0)
@@ -2885,20 +3138,36 @@ bool CPULMHeadShadowEngine::executeInTeam(
         const int num_units = std::max(0, static_cast<int>(survivor_unit_starts_.size()) - 1);
         if (tid < nt && num_units > 0)
         {
+            const int claim = (num_units >= nt * 8) ? 4 : ((num_units >= nt * 4) ? 2 : 1);
             for (;;)
             {
-                const int u = next_work_unit_.fetch_add(1, std::memory_order_relaxed);
-                if (u >= num_units)
+                const int u_begin = next_work_unit_.fetch_add(claim, std::memory_order_relaxed);
+                if (u_begin >= num_units)
                     break;
-                const int s_begin = survivor_unit_starts_[static_cast<std::size_t>(u)];
-                const int s_end = survivor_unit_starts_[static_cast<std::size_t>(u + 1)];
-                const int first_col = survivors_[static_cast<std::size_t>(s_begin)];
-                const int chunk = first_col >> 6;
-                const int sub_z = subchunk_16 ? ((first_col & 63) >> 4) : -1;
-                alignas(64) float tmp64[64];
-                evaluateExactNativeChunk(packed, act_.q8.data(), chunk, sub_z, prepared_k_tiles_, isa, tmp64);
-                for (int i = s_begin; i < s_end; ++i)
-                    refined_vals_[static_cast<std::size_t>(i)] = tmp64[survivors_[static_cast<std::size_t>(i)] & 63];
+                const int u_end = std::min(u_begin + claim, num_units);
+                for (int u = u_begin; u < u_end; ++u)
+                {
+                    const int s_begin = survivor_unit_starts_[static_cast<std::size_t>(u)];
+                    const int s_end = survivor_unit_starts_[static_cast<std::size_t>(u + 1)];
+                    const int first_col = survivors_[static_cast<std::size_t>(s_begin)];
+                    const int chunk = first_col >> 6;
+                    const int sub_z = subchunk_16 ? ((first_col & 63) >> 4) : -1;
+                    const std::uint8_t *next_chunk_data = nullptr;
+                    int next_sub_z = 0;
+                    if (u + 1 < u_end)
+                    {
+                        const int next_col = survivors_[static_cast<std::size_t>(s_end)];
+                        const int next_chunk = next_col >> 6;
+                        next_chunk_data = packed.interleavedBase() + packed.blockOffset(next_chunk, 0);
+                        next_sub_z = subchunk_16 ? ((next_col & 63) >> 4) : 0;
+                    }
+                    alignas(64) float tmp64[64];
+                    evaluateExactNativeChunk(
+                        packed, act_.q8.data(), chunk, sub_z, prepared_k_tiles_, isa, tmp64,
+                        next_chunk_data, next_sub_z);
+                    for (int i = s_begin; i < s_end; ++i)
+                        refined_vals_[static_cast<std::size_t>(i)] = tmp64[survivors_[static_cast<std::size_t>(i)] & 63];
+                }
             }
         }
         cpu::retainedTeamBarrier();
@@ -3767,13 +4036,12 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
         !packed.is_superblock && !packed.is_asymmetric &&
         packed.usesSignedInt8SingleScale() &&
         isa >= ISALevel::AVX2;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     const bool q6k_subchunk =
-        packed.usesQ6KNativeDualScale() && isa >= ISALevel::AVX512;
+        packed.usesQ6KNativeDualScale() && isa >= ISALevel::AVX2;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
     const bool use_avx512_subchunk_batch =
         (isa >= ISALevel::AVX512) && (q6k_subchunk || q8_subchunk);
 #else
-    const bool q6k_subchunk = false;
     const bool use_avx512_subchunk_batch = false;
 #endif
     const bool subchunk_16 = q8_subchunk || q6k_subchunk;
@@ -3911,25 +4179,40 @@ bool CPULMHeadShadowEngine::executeMultiRowExactInTeam(
         const int num_units = static_cast<int>(mr_refine_units_.size());
         if (tid < nt && num_units > 0)
         {
+            const int claim = (num_units >= nt * 8) ? 4 : ((num_units >= nt * 4) ? 2 : 1);
             for (;;)
             {
-                const int u = next_work_unit_.fetch_add(1, std::memory_order_relaxed);
-                if (u >= num_units)
+                const int u_begin = next_work_unit_.fetch_add(claim, std::memory_order_relaxed);
+                if (u_begin >= num_units)
                     break;
-                const auto &unit = mr_refine_units_[static_cast<std::size_t>(u)];
-                alignas(64) float tmp64[64];
-                evaluateExactNativeChunk(
-                    packed,
-                    mr_act_.q8.data() + static_cast<std::size_t>(unit.row) * static_cast<std::size_t>(bpr),
-                    unit.chunk,
-                    unit.sub_z,
-                    prepared_k_tiles_,
-                    isa,
-                    tmp64);
-                const std::int32_t *s_cols = mr_survivors_[static_cast<std::size_t>(unit.row)].data();
-                float *r_vals = mr_refined_vals_[static_cast<std::size_t>(unit.row)].data();
-                for (int i = unit.s_begin; i < unit.s_end; ++i)
-                    r_vals[i] = tmp64[s_cols[i] & 63];
+                const int u_end = std::min(u_begin + claim, num_units);
+                for (int u = u_begin; u < u_end; ++u)
+                {
+                    const auto &unit = mr_refine_units_[static_cast<std::size_t>(u)];
+                    const std::uint8_t *next_chunk_data = nullptr;
+                    int next_sub_z = 0;
+                    if (u + 1 < u_end)
+                    {
+                        const auto &nu = mr_refine_units_[static_cast<std::size_t>(u + 1)];
+                        next_chunk_data = packed.interleavedBase() + packed.blockOffset(nu.chunk, 0);
+                        next_sub_z = (nu.sub_z >= 0) ? nu.sub_z : 0;
+                    }
+                    alignas(64) float tmp64[64];
+                    evaluateExactNativeChunk(
+                        packed,
+                        mr_act_.q8.data() + static_cast<std::size_t>(unit.row) * static_cast<std::size_t>(bpr),
+                        unit.chunk,
+                        unit.sub_z,
+                        prepared_k_tiles_,
+                        isa,
+                        tmp64,
+                        next_chunk_data,
+                        next_sub_z);
+                    const std::int32_t *s_cols = mr_survivors_[static_cast<std::size_t>(unit.row)].data();
+                    float *r_vals = mr_refined_vals_[static_cast<std::size_t>(unit.row)].data();
+                    for (int i = unit.s_begin; i < unit.s_end; ++i)
+                        r_vals[i] = tmp64[s_cols[i] & 63];
+                }
             }
         }
     }

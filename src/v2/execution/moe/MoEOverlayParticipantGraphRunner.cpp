@@ -1907,6 +1907,23 @@ namespace llaminar2
          * endpoint family serially. This is the smallest setup-only allocation
          * compatible with concurrent participant device streams.
          */
+        const auto *const continuation_descriptor =
+            owner_map_->participantForId(continuation_root);
+        if (!continuation_descriptor ||
+            !continuation_descriptor->world_rank_known ||
+            continuation_descriptor->world_rank != source_world_rank ||
+            continuation_descriptor->tier_idx < 0 ||
+            static_cast<size_t>(continuation_descriptor->tier_idx) >=
+                config_.placement_plan->routed_tiers.size())
+        {
+            throw std::logic_error(
+                "Participant activation channel cannot resolve its continuation endpoint topology");
+        }
+        const MoEOverlayReturnLayout host_return_layout =
+            continuation_descriptor->device.is_cpu()
+                ? MoEOverlayReturnLayout::CanonicalExpertRoutes
+                : MoEOverlayReturnLayout::ParticipantTokenPartials;
+
         std::unordered_map<
             int,
             std::shared_ptr<MoEOverlayCollectiveWorkspace>>
@@ -1930,6 +1947,7 @@ namespace llaminar2
                         .reuse_policy =
                             MoEOverlayCollectiveWorkspace::
                                 StorageReusePolicy::SerialGraphFamily,
+                        .return_layout = host_return_layout,
                     });
             protocol_workspaces.emplace(participant, workspace);
             return workspace;
@@ -1953,18 +1971,6 @@ namespace llaminar2
                 domain_name);
         };
 
-        const auto *const continuation_descriptor =
-            owner_map_->participantForId(continuation_root);
-        if (!continuation_descriptor ||
-            !continuation_descriptor->world_rank_known ||
-            continuation_descriptor->world_rank != source_world_rank ||
-            continuation_descriptor->tier_idx < 0 ||
-            static_cast<size_t>(continuation_descriptor->tier_idx) >=
-                config_.placement_plan->routed_tiers.size())
-        {
-            throw std::logic_error(
-                "Participant activation channel cannot resolve its continuation endpoint topology");
-        }
         const MoEOverlayActivationLaneEndpoint continuation_endpoint{
             .world_rank = source_world_rank,
             .participant_id = continuation_root,
@@ -2049,6 +2055,7 @@ namespace llaminar2
                         .max_total_entries = transport_entry_capacity,
                         .d_model = d_model,
                         .top_k = top_k,
+                        .return_layout = host_return_layout,
                     });
 
             std::vector<MoEOverlayActivationLocalLaneBinding> local_lanes;
@@ -3948,6 +3955,7 @@ namespace llaminar2
                         target_descriptor->device;
                     MoELocalExpertStage::Params local_params;
                     local_params.device_id = target_device;
+                    local_params.return_layout = host_return_layout;
                     local_params.input_rows_lifetime =
                         dispatch_inbound[participant_index];
                     local_params.output_rows_lifetime =
@@ -4144,6 +4152,7 @@ namespace llaminar2
                     std::move(outbound_rows);
                 return_params.seq_len = row_capacity;
                 return_params.d_model = d_model;
+                return_params.return_layout = host_return_layout;
 
                 const std::string return_name =
                     stem + "_batch_return";

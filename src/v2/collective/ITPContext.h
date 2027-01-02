@@ -181,6 +181,40 @@ namespace llaminar2
         }
 
         /**
+         * @brief Precision-aware host all-reduce on a tensor (e.g. FP16/BF16 wire transport on GlobalTP).
+         * @param tensor Tensor to all-reduce (modified in-place)
+         * @param stage_name Stage identifier for tracing/lookup
+         * @param count Elements to reduce (0 = use tensor->numel())
+         * @param precision Resolved wire transport precision ("fp32", "fp16", "bf16", or empty)
+         * @return true on success, false on error
+         */
+        virtual bool allreduceWithPrecision(
+            TensorBase *tensor,
+            const std::string &stage_name,
+            size_t count,
+            const std::string &precision)
+        {
+            (void)precision;
+            return allreduce(tensor, stage_name, count);
+        }
+
+        /**
+         * @brief Precision-aware host float-buffer all-reduce for retained CPU teams.
+         * @param data Host-resident FP32 buffer modified in-place across all participants.
+         * @param count Live float elements to reduce.
+         * @param precision Resolved wire transport precision ("fp32", "fp16", "bf16", or empty).
+         * @return True on success; false if unsupported or failed.
+         */
+        virtual bool allreduceFloatsWithPrecision(
+            float *data,
+            size_t count,
+            const std::string &precision)
+        {
+            (void)precision;
+            return allreduceFloats(data, count);
+        }
+
+        /**
          * @brief All-reduce sum on a specific GPU stream (graph-capturable)
          *
          * Like allreduce() but issues the collective directly on the provided

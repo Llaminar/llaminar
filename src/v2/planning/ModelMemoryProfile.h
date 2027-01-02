@@ -159,6 +159,18 @@ namespace llaminar2
         {
             return rope_dimension_count > 0 && rope_dimension_count < head_dim ? rope_dimension_count : head_dim;
         }
+        /**
+         * @brief Full residual trunk width carried between pipeline stages.
+         * @return Expanded HyperConnection trunk width for Flash Next and DeepSeek-V4, otherwise d_model.
+         */
+        [[nodiscard]] int residualWidth() const noexcept
+        {
+            if (flash_next)
+                return static_cast<int>(flash_next->residual_width);
+            if (deepseek_v4)
+                return static_cast<int>(deepseek_v4->hidden * deepseek_v4->hc);
+            return d_model;
+        }
         [[nodiscard]] int mainLayerCount() const;
         /** @return Main plus separately declared trailing predictor blocks, without double counting. */
         [[nodiscard]] int totalLayerCount() const;

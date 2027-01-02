@@ -35,6 +35,10 @@
 namespace llaminar2::cpu::native_quantised
 {
     struct FusedVerifierRowsDesc;
+    namespace grouped_moe_prepack
+    {
+        struct GroupedPrepackViews;
+    }
 
     /**
      * @brief RAII publication of serial TP output geometry for CPU NativeQuantised.
@@ -826,9 +830,9 @@ namespace llaminar2::cpu::native_quantised
             float swiglu_limit = 0.0f);
 
         /**
-         * @brief Project `live_rows` (1..16) of one 64-col NativeQuantised chunk over full K
-         *        with exact serial-M1 ascending K-partition reduction across all 18 codebooks
-         *        and AVX-512 / AVX2 / ARM64 NEON / Scalar ISAs.
+         * @brief Project `live_rows` (1..64) of one 64-col NativeQuantised chunk over full K
+         *        with exact serial-M1 ascending K-partition reduction across all 23 codebooks
+         *        and AMX / AVX-512 / AVX2 / ARM64 NEON / Scalar ISAs.
          */
         static void project_multi_row_chunk_ordered(
             const CPUNativeQuantisedPackedWeights &packed,
@@ -839,10 +843,11 @@ namespace llaminar2::cpu::native_quantised
             int cols,
             int k_tiles,
             int bpt,
-            ISALevel isa) noexcept;
+            ISALevel isa,
+            const grouped_moe_prepack::GroupedPrepackViews *pre = nullptr) noexcept;
 
         /**
-         * @brief Project `live_rows` (1..16) of one 64-col NativeQuantised chunk over a single
+         * @brief Project `live_rows` (1..64) of one 64-col NativeQuantised chunk over a single
          *        contiguous K-block range `[kb_start, kb_end)` (for K-partitioned HC down).
          */
         static void project_multi_row_chunk_krange(
@@ -854,7 +859,8 @@ namespace llaminar2::cpu::native_quantised
             int cols,
             int kb_start,
             int kb_end,
-            ISALevel isa) noexcept;
+            ISALevel isa,
+            const grouped_moe_prepack::GroupedPrepackViews *pre = nullptr) noexcept;
 
         /**
          * @brief Project router-published Q8_1 rows without requantizing hidden state.
@@ -893,6 +899,79 @@ namespace llaminar2::cpu::native_quantised
         bool multiply_fused_expert_down(
             const FusedExpertDownDesc *descs, int num_descs,
             int m, int k, DeviceWorkspaceManager *workspace = nullptr) override;
+
+        /** @brief Quantize @p m contiguous FP32 rows of width @p k into Q8_1 blocks. */
+        static void quantizeRowsQ8_1(
+            const float *input_fp32,
+            Q8_1Block *q8_out,
+            int m,
+            int k,
+            CPUProjectionNumericalPolicy act_policy = CPUProjectionNumericalPolicy::BackendNative);
+
+        /**
+         * @brief Execute one or more CPU NativeQuantised projections sharing pre-quantized Q8_1 rows.
+         *
+         * Dispatches M=1 through fused/single GEMV, M>=2 verifier_serial_mode through 0-ULP
+         * decode-equivalent grouped rows, and M>=2 non-verifier through tiled GEMM.
+         */
+        static bool projectPrequantizedMulti(
+            const Q8_1Block *q8_input,
+            int m,
+            int k,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            int num_projections,
+            bool verifier_serial_mode,
+            std::span<float> partial_scratch);
+
+        /**
+         * @brief Execute M=1 multi-input CPU NativeQuantised projections in one OpenMP team.
+         *
+         * Each projection has its own Q8_1 input row (e.g. MoE routed expert down projections)
+         * sharing one logical width @p k.
+         */
+        static bool projectPrequantizedMultiInputM1(
+            const Q8_1Block *const *q8_inputs,
+            int k,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            int num_projections,
+            std::span<float> partial_scratch);
+
+        /**
+         * @brief Execute one or more CPU NativeQuantised projections sharing FP32 input rows.
+         *
+         * On M>=3 non-verifier prefill, dispatches through AMX / cache-adaptive AVX-512 / AVX2
+         * multi-projection L1 panels (quantizing A once); on M=1 and verifier_serial_mode,
+         * quantizes A once into @p q8_scratch and delegates to @ref projectPrequantizedMulti.
+         */
+        static bool projectRawMulti(
+            const float *input_fp32,
+            int m,
+            int k,
+            const CPUNativeQuantisedPackedWeights *const *packed_ptrs,
+            float *const *outputs,
+            int num_projections,
+            bool verifier_serial_mode,
+            Q8_1Block *q8_scratch,
+            std::span<float> partial_scratch,
+            CPUProjectionNumericalPolicy act_policy = CPUProjectionNumericalPolicy::BackendNative);
+
+        /**
+         * @brief Execute one pre-quantized projection strictly on the calling thread (zero OpenMP forks).
+         *
+         * Designed for per-expert-threaded MoE prefill regions where each worker thread owns whole
+         * routed experts end-to-end. Reuses exact 0-ULP AMX-INT8, AVX-512, AVX2, and scalar
+         * microkernels across all 23 codebooks. When @p caller_holds_amx_guard is true, skips
+         * per-call AMX tile configuration because the outer team holds AMXWorkerRegionGuard.
+         */
+        static bool projectPrequantizedSingleThread(
+            const Q8_1Block *q8_input,
+            int m,
+            int k,
+            const CPUNativeQuantisedPackedWeights &packed,
+            float *output,
+            bool caller_holds_amx_guard = false) noexcept;
 
     private:
         /**

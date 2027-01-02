@@ -1069,4 +1069,72 @@ namespace llaminar2
         EXPECT_FALSE(stage.execute(ctx_.get()));
     }
 
+    TEST_F(Test__FusedQKVGEMMStage, MixedFP16AndQuantizedQKVSubgroupsMatchIndividualProjections)
+    {
+        // Regression for mixed-precision quants (e.g. Unsloth UD-Q8_K_XL) where attention Q is
+        // FP16 (FloatingPointGemmKernel) while K/V are native-quantised (CPUNativeQuantisedGemmKernel).
+        std::vector<float> q_fp32(static_cast<size_t>(n_q_) * k_);
+        fill_random(q_fp32.data(), q_fp32.size(), 0.5f, 777);
+        std::vector<uint16_t> q_fp16_raw(q_fp32.size());
+        for (size_t i = 0; i < q_fp32.size(); ++i)
+            q_fp16_raw[i] = fp32_to_fp16(q_fp32[i]);
+        auto wq_fp16 = std::make_unique<FP16Tensor>(
+            std::vector<size_t>{static_cast<size_t>(n_q_), static_cast<size_t>(k_)},
+            q_fp16_raw);
+
+        auto mixed_fixture = test::makePreparedQKVFixture(
+            wq_fp16.get(), wk_.get(), wv_.get(), DeviceId::cpu(), 19);
+
+        for (int rows : {4, 1})
+        {
+            FP32Tensor in({static_cast<size_t>(rows), static_cast<size_t>(k_)}, DeviceId::cpu());
+            fill_random(in.mutable_data(), static_cast<size_t>(rows) * k_, 1.0f, 100u + rows);
+
+            FP32Tensor out_q({static_cast<size_t>(rows), static_cast<size_t>(n_q_)}, DeviceId::cpu());
+            FP32Tensor out_k({static_cast<size_t>(rows), static_cast<size_t>(n_k_)}, DeviceId::cpu());
+            FP32Tensor out_v({static_cast<size_t>(rows), static_cast<size_t>(n_v_)}, DeviceId::cpu());
+            FP32Tensor ref_q({static_cast<size_t>(rows), static_cast<size_t>(n_q_)}, DeviceId::cpu());
+            FP32Tensor ref_k({static_cast<size_t>(rows), static_cast<size_t>(n_k_)}, DeviceId::cpu());
+            FP32Tensor ref_v({static_cast<size_t>(rows), static_cast<size_t>(n_v_)}, DeviceId::cpu());
+
+            FusedQKVGEMMStage::Params params{
+                .input = &in,
+                .m = rows,
+                .k = k_,
+                .wq = wq_fp16.get(),
+                .output_q = &out_q,
+                .n_q = n_q_,
+                .wk = wk_.get(),
+                .output_k = &out_k,
+                .n_k = n_k_,
+                .wv = wv_.get(),
+                .output_v = &out_v,
+                .n_v = n_v_,
+                .prepared_ref_q = mixed_fixture.q_ref,
+                .prepared_ref_k = mixed_fixture.k_ref,
+                .prepared_ref_v = mixed_fixture.v_ref,
+                .prepared_store = mixed_fixture.store.get()};
+
+            FusedQKVGEMMStage stage(params);
+            test::CPUStageTestWorkspace stage_ws(stage, rows);
+            ASSERT_TRUE(stage.execute(ctx_.get()));
+
+            auto *kq = mixed_fixture.store->gemmKernel(mixed_fixture.q_ref);
+            auto *kk = mixed_fixture.store->gemmKernel(mixed_fixture.k_ref);
+            auto *kv = mixed_fixture.store->gemmKernel(mixed_fixture.v_ref);
+            ASSERT_NE(kq, nullptr);
+            ASSERT_NE(kk, nullptr);
+            ASSERT_NE(kv, nullptr);
+            test::CPUProjectionTestWorkspace ref_ws(
+                test::cpuProjectionTestRequirements(rows, {kq, kk, kv}));
+            ASSERT_TRUE(kq->multiply_tensor(&in, &ref_q, rows, n_q_, k_, true, 1.0f, 0.0f, nullptr, nullptr, -1, ref_ws.get(), 0));
+            ASSERT_TRUE(kk->multiply_tensor(&in, &ref_k, rows, n_k_, k_, true, 1.0f, 0.0f, nullptr, nullptr, -1, ref_ws.get(), 0));
+            ASSERT_TRUE(kv->multiply_tensor(&in, &ref_v, rows, n_v_, k_, true, 1.0f, 0.0f, nullptr, nullptr, -1, ref_ws.get(), 0));
+
+            EXPECT_LE(max_abs_diff(out_q.data(), ref_q.data(), static_cast<size_t>(rows) * n_q_), 1e-5f);
+            EXPECT_LE(max_abs_diff(out_k.data(), ref_k.data(), static_cast<size_t>(rows) * n_k_), 1e-5f);
+            EXPECT_LE(max_abs_diff(out_v.data(), ref_v.data(), static_cast<size_t>(rows) * n_v_), 1e-5f);
+        }
+    }
+
 } // namespace llaminar2
