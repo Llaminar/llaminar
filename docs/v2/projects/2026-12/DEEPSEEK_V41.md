@@ -118,8 +118,11 @@ its CPU experts twice: 1.19 GiB too much with chunks of 512 rows, 4.75 GiB with 
 it fits; two ranks plan it once. `--no-mmap` is accepted, but the cards then copy their dense weights, 4.6 GiB for 10 layers, and no plan
 contains these copies. Leave mapping on for this model.
 
-**File cache of other models.** Admission counts the free memory of a node, its inactive file cache, and half of the active one. After another
-large model was read, the table may therefore be refused although Linux could reclaim enough. `--ngram-storage mmap` starts then, but is slower.
+**File cache of other models.** Admission counts the free memory of a node, its inactive file cache, and the clean active one without the mapped pages
+and the low watermark of the node (`/proc/zoneinfo`; half of it when that file cannot be read). Before, it counted half, and the table was refused after
+another large model had been read. Measured on Linux 4.18 with 3 GiB free, 64 GiB inactive and 132 GiB active cache: a bound allocation of 157 GiB, 23 GiB more
+than the old rule allowed, took no swap, and 102 GiB of the active cache went. Reclaiming costs about 0.1 s per GiB. The last 41 GiB below the new limit were
+not touched. `--ngram-storage mmap` starts with less memory, but is slower.
 
 ## The two grids
 

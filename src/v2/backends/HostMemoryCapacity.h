@@ -27,10 +27,11 @@ namespace llaminar2
      * @brief One immutable host-memory observation from a single kernel view.
      *
      * `admission_available_bytes` starts from `MemFree` plus `Inactive(file)`
-     * and adds half of clean `Active(file)` (`Active(file) - Dirty - Writeback`,
-     * saturating at 0), matching Linux's conservative active file-cache reclaim
-     * margin when repeated reads promote clean filesystem cache onto the active
-     * file LRU. When kernel `MemAvailable` is present, active-file credit never
+     * and adds a part of clean `Active(file)` (`Active(file) - Dirty - Writeback`,
+     * saturating at 0), because repeated reads promote clean filesystem cache
+     * onto the active file LRU. For a node whose low watermark is known this is
+     * everything but the mapped pages and the watermark, and never less than half;
+     * otherwise it is half. When kernel `MemAvailable` is present, active-file credit never
      * exceeds `max(MemFree + Inactive(file), MemAvailable)`, and the result is
      * always capped by physical memory. `Shmem` is retained as diagnostic
      * evidence but is not subtracted: Linux classifies swap-backed tmpfs folios
@@ -64,14 +65,31 @@ namespace llaminar2
      * Unknown fields and malformed lines are ignored.
      *
      * @param text Complete contents of a Linux memory-information file.
+     * @param low_watermark_bytes Free memory that the kernel restores in the same
+     *        scope by reclaiming, from parseNodeLowWatermarkBytes(). Without it, or
+     *        without a `Mapped` field, half of the clean active file cache counts.
      * @return Parsed observation, or an invalid zero observation when no
      *         physical total was present.
      */
     [[nodiscard]] HostMemoryCapacityObservation parseLinuxHostMemoryInfo(
-        std::string_view text);
+        std::string_view text, std::optional<std::size_t> low_watermark_bytes = std::nullopt);
+
+    /**
+     * @brief Sum the low watermarks of the zones of one node.
+     * @param zoneinfo Text of `/proc/zoneinfo`.
+     * @param numa_node Node whose zones count.
+     * @param page_bytes Size of a base page, the unit of the file.
+     * @return Bytes, or nothing when the text has no watermark of this node.
+     */
+    [[nodiscard]] std::optional<std::size_t> parseNodeLowWatermarkBytes(
+        std::string_view zoneinfo, int numa_node, std::size_t page_bytes);
 
     /**
      * @brief Observe one NUMA node through its sysfs memory-information file.
+     *
+     * `/proc/zoneinfo` supplies the low watermark. A binding allocation makes the
+     * kernel reclaim clean active file cache of its node down to that mark,
+     * measured on Linux 4.18 with MPOL_BIND.
      *
      * If sysfs is unavailable, libnuma supplies total and raw-free bytes.  The
      * fallback deliberately cannot invent reclaimable-cache evidence.

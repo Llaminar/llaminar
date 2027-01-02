@@ -21,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -87,7 +88,8 @@ namespace llaminar2
             HostMemoryCapacityObservation &observation,
             bool saw_file_lru,
             std::size_t dirty_bytes,
-            std::size_t writeback_bytes) noexcept
+            std::size_t writeback_bytes,
+            std::optional<std::size_t> held_active_bytes) noexcept
         {
             std::size_t available = observation.free_bytes;
             if (saw_file_lru)
@@ -103,8 +105,9 @@ namespace llaminar2
                  *
                  * Repeated reads of container binaries/libraries/models promote
                  * clean page cache from Inactive(file) to Active(file). Admit
-                 * 100% of Inactive(file) plus a conservative 50% of clean
-                 * Active(file) (excluding Dirty + Writeback), never letting
+                 * 100% of Inactive(file) and, of clean Active(file) (excluding
+                 * Dirty + Writeback), what the caller does not name as held, at
+                 * least 50%. Without that evidence admit 50%. Never let
                  * active-file credit exceed kernel MemAvailable when reported.
                  */
                 const std::size_t base_available = saturatedAdd(
@@ -119,7 +122,9 @@ namespace llaminar2
                         observation.active_file_bytes > non_reclaimable_file
                             ? observation.active_file_bytes - non_reclaimable_file
                             : 0;
-                    available = saturatedAdd(available, clean_active_file / 2);
+                    const std::size_t reclaimable_active_file = held_active_bytes
+                        ? clean_active_file - std::min(clean_active_file, *held_active_bytes) : 0;
+                    available = saturatedAdd(available, std::max(clean_active_file / 2, reclaimable_active_file));
                     if (observation.kernel_available_bytes > 0)
                     {
                         const std::size_t upper = std::max(
@@ -143,13 +148,38 @@ namespace llaminar2
         }
     } // namespace
 
+    std::optional<std::size_t> parseNodeLowWatermarkBytes(
+        std::string_view zoneinfo, int numa_node, std::size_t page_bytes)
+    {
+        // "Node 0, zone   Normal" opens the lines of a zone; "        low      76944" is one of them.
+        std::istringstream lines(std::string{zoneinfo});
+        std::optional<std::size_t> bytes;
+        bool own = false;
+        for (std::string line; std::getline(lines, line);)
+        {
+            std::istringstream words(line);
+            std::string name;
+            words >> name;
+            if (name == "Node")
+            {
+                int node = -1;
+                own = static_cast<bool>(words >> node) && node == numa_node;
+            }
+            std::size_t pages = 0;
+            if (own && name == "low" && words >> pages)
+                bytes = saturatedAdd(bytes.value_or(0), pages * page_bytes);
+        }
+        return bytes;
+    }
+
     HostMemoryCapacityObservation parseLinuxHostMemoryInfo(
-        std::string_view text)
+        std::string_view text, std::optional<std::size_t> low_watermark_bytes)
     {
         HostMemoryCapacityObservation observation;
         bool saw_file_lru = false;
         std::size_t dirty_bytes = 0;
         std::size_t writeback_bytes = 0;
+        std::optional<std::size_t> mapped_bytes;
         std::istringstream lines(std::string{text});
         std::string line;
         while (std::getline(lines, line))
@@ -195,6 +225,8 @@ namespace llaminar2
                 dirty_bytes = bytes;
             else if (field == "Writeback")
                 writeback_bytes = bytes;
+            else if (field == "Mapped")
+                mapped_bytes = bytes;
             else if (field == "Shmem")
                 observation.shared_memory_bytes = bytes;
         }
@@ -203,7 +235,10 @@ namespace llaminar2
             observation,
             saw_file_lru,
             dirty_bytes,
-            writeback_bytes);
+            writeback_bytes,
+            // Another process may be using the mapped pages.
+            low_watermark_bytes && mapped_bytes
+                ? std::optional(saturatedAdd(*low_watermark_bytes, *mapped_bytes)) : std::nullopt);
         return observation;
     }
 
@@ -215,7 +250,9 @@ namespace llaminar2
         const std::string path =
             "/sys/devices/system/node/node" +
             std::to_string(numa_node) + "/meminfo";
-        auto observation = parseLinuxHostMemoryInfo(readTextFile(path));
+        const long page_bytes = ::sysconf(_SC_PAGESIZE);
+        auto observation = parseLinuxHostMemoryInfo(readTextFile(path), page_bytes > 0
+            ? parseNodeLowWatermarkBytes(readTextFile("/proc/zoneinfo"), numa_node, static_cast<std::size_t>(page_bytes)) : std::nullopt);
         if (observation.valid())
             return observation;
 

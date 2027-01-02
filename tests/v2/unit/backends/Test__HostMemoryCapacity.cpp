@@ -238,6 +238,81 @@ namespace llaminar2::test
         EXPECT_EQ(all_dirty.admission_available_bytes, 15000 * kKiB);
     }
 
+    namespace
+    {
+        /// Recorded on a host with two nodes after other large models were read (Linux 4.18).
+        constexpr std::string_view kNode0 =
+            "Node 0 MemTotal:       263385692 kB\n"
+            "Node 0 MemFree:        60782976 kB\n"
+            "Node 0 Active(file):   102697420 kB\n"
+            "Node 0 Inactive(file): 44545188 kB\n"
+            "Node 0 Dirty:                88 kB\n"
+            "Node 0 Writeback:             0 kB\n"
+            "Node 0 Mapped:           635464 kB\n"
+            "Node 0 Shmem:            657776 kB\n";
+        constexpr std::string_view kNode1 =
+            "Node 1 MemTotal:       264176056 kB\n"
+            "Node 1 MemFree:        32368772 kB\n"
+            "Node 1 Active(file):   111744604 kB\n"
+            "Node 1 Inactive(file): 45274728 kB\n"
+            "Node 1 Dirty:              1008 kB\n"
+            "Node 1 Writeback:             0 kB\n"
+            "Node 1 Mapped:          1447584 kB\n"
+            "Node 1 Shmem:           1878072 kB\n";
+        constexpr std::string_view kZones =
+            "Node 0, zone      DMA\n  per-node stats\n      nr_inactive_file 11136297\n"
+            "Node 0, zone    DMA32\n  pages free     280343\n        min      52\n        low      352\n        high     652\n        managed  310198\n"
+            "        protection: (0, 0, 255985, 255985, 255985)\n"
+            "Node 0, zone   Normal\n  pages free     14912695\n        min      11412\n        low      76944\n        high     142476\n        managed  65532385\n"
+            "  pagesets\n    cpu: 0\n              count: 117\n              high:  378\n              batch: 63\n"
+            "Node 0, zone  Movable\n  pages free     0\n        min      0\n        low      0\n        high     0\n"
+            "Node 1, zone      DMA\n  pages free     0\n        min      0\n        low      0\n        high     0\n"
+            "Node 1, zone   Normal\n  pages free     11800724\n        min      11501\n        low      77542\n        high     143583\n        managed  66044014\n";
+        constexpr std::size_t kLow0 = (352 + 76944) * 4 * kKiB, kLow1 = std::size_t{77542} * 4 * kKiB;
+    } // namespace
+
+    TEST(Test__HostMemoryCapacity, ReadsTheLowWatermarkOfANode)
+    {
+        EXPECT_EQ(parseNodeLowWatermarkBytes(kZones, 0, 4096), kLow0);
+        EXPECT_EQ(parseNodeLowWatermarkBytes(kZones, 1, 4096), kLow1);
+        EXPECT_EQ(parseNodeLowWatermarkBytes(kZones, 2, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeLowWatermarkBytes("", 0, 4096), std::nullopt);
+        EXPECT_EQ(parseNodeLowWatermarkBytes("Node 0, zone Normal\n        low\n", 0, 4096), std::nullopt);
+    }
+
+    /**
+     * Regression: the complete DeepSeek-V4.1 model was refused after other models had been read, although their cache was clean.
+     * The kernel reclaims it for a bound allocation, so all of it counts but the mapped pages and the low watermark.
+     */
+    TEST(Test__HostMemoryCapacity, AdmitsCleanActiveFileCacheDownToTheLowWatermark)
+    {
+        const auto before = parseLinuxHostMemoryInfo(kNode0).admission_available_bytes + parseLinuxHostMemoryInfo(kNode1).admission_available_bytes;
+        const auto first = parseLinuxHostMemoryInfo(kNode0, kLow0).admission_available_bytes, second = parseLinuxHostMemoryInfo(kNode1, kLow1).admission_available_bytes;
+        EXPECT_EQ(first, (60782976ull + 44545188ull + 102697420ull - 88ull - 635464ull) * kKiB - kLow0);
+        EXPECT_EQ(second, (32368772ull + 45274728ull + 111744604ull - 1008ull - 1447584ull) * kKiB - kLow1);
+        // What the two ranks of a refused start planned. Its log has only the sums of the nodes (189 and 158 GB); the files above are of a later
+        // moment on the same host, which would have been refused as well.
+        constexpr std::size_t kPlanned = 281537800032ull + 65698460928ull;
+        EXPECT_LT(before, kPlanned);
+        EXPECT_GT(first + second, kPlanned);
+    }
+
+    TEST(Test__HostMemoryCapacity, ActiveFileCreditKeepsHalfWithoutEvidenceAndBesideMappedFiles)
+    {
+        const auto available = [](std::string_view more, std::optional<std::size_t> low) {
+            return parseLinuxHostMemoryInfo("Node 0 MemTotal: 100000 kB\nNode 0 MemFree: 10000 kB\nNode 0 Inactive(file): 5000 kB\nNode 0 Active(file): 40000 kB\n" + std::string(more), low)
+                       .admission_available_bytes / kKiB;
+        };
+        const std::string mapped = "Node 0 Mapped: 4000 kB\n", many = "Node 0 Mapped: 39000 kB\n", dirty = "Node 0 Dirty: 30000 kB\n";
+        EXPECT_EQ(available(mapped, std::nullopt), 35000u) << "no /proc/zoneinfo";
+        EXPECT_EQ(available("", 1000 * kKiB), 35000u) << "no Mapped field";
+        EXPECT_EQ(available(mapped, 1000 * kKiB), 50000u);
+        EXPECT_EQ(available(many, 1000 * kKiB), 35000u) << "never less than without the watermark";
+        EXPECT_EQ(available(mapped + dirty, 1000 * kKiB), 20000u) << "dirty pages are not clean";
+        EXPECT_EQ(available(mapped + dirty, 90000 * kKiB), 20000u);
+        EXPECT_EQ(available(mapped, 1u << 30), 35000u);
+    }
+
     TEST(Test__HostMemoryCapacity, CapsActiveFileCreditAtKernelMemAvailable)
     {
         const auto observation = parseLinuxHostMemoryInfo(
