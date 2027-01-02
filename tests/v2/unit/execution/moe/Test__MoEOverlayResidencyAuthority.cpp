@@ -4419,6 +4419,8 @@ namespace llaminar2::test
                 ASSERT_NO_THROW(transaction = authority.proposeFromFrozenHistogramWindow(observed));
                 ASSERT_TRUE(transaction.valid());
                 EXPECT_LE(transaction.migration_cycles.size(), 3u);
+                EXPECT_LE(authority.stats().bounded_candidate_snapshot_builds, generation)
+                    << "Trying a cycle must not build the complete placement";
                 if (transaction.empty())
                     break;
                 ASSERT_TRUE(transaction.host_admission.has_value());

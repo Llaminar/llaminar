@@ -215,6 +215,33 @@ namespace llaminar2
                 std::move(subset_snapshot), movement_objectives);
         };
 
+        /**
+         * Project closed cycles of one source transaction onto a trial without a candidate snapshot.
+         *
+         * Selection compares edges, cycles, shadow slots and prices. None of them needs the complete
+         * placement, whose construction walks every expert of the model. Selecting a wave of N cycles
+         * therefore builds it once, for the selection, instead of once per tried cycle.
+         * Closed cycles preserve capacity by construction; the final build proves it again.
+         */
+        const auto project_cycles = [&](const MoEOverlayResidencyTransaction &source,
+                                        std::span<const std::size_t> cycle_indices)
+        {
+            MoEOverlayResidencyTransaction result;
+            result.expected_epoch = previous->epoch;
+            result.histogram_generation = transaction.histogram_generation;
+            result.histogram_window = transaction.histogram_window;
+            result.previous = previous;
+            for (const std::size_t selected : cycle_indices)
+                for (const std::size_t index : source.migration_cycles.at(selected).migration_indices)
+                    result.migrations.push_back(source.migrations.at(index));
+            // buildMigrations() emits the same edges in this canonical order.
+            std::sort(result.migrations.begin(), result.migrations.end(), [](const auto &left, const auto &right)
+                { return std::pair{left.layer_idx, left.expert_id} < std::pair{right.layer_idx, right.expert_id}; });
+            result.migration_cycles = buildMoEOverlayMigrationCycles(result.migrations);
+            result.shadow_requirements = buildMoEOverlayShadowRequirements(result.migrations);
+            return result;
+        };
+
         /*
          * Participant makespan is a property of the epoch this bounded wave
          * can actually publish, not of the tier optimizer's eventual target.
@@ -573,8 +600,6 @@ namespace llaminar2
                 return build_candidate(std::move(subset_plan), &subset_ownership, exact_targets);
             };
 
-            participant_base_candidate =
-                build_tier_subset(selected_tier_cycles);
             std::size_t attempted_tier_cycles = 0u;
             for (const std::size_t cycle_index : tier_cycle_order)
             {
@@ -583,9 +608,7 @@ namespace llaminar2
                 ++attempted_tier_cycles;
                 auto trial_cycles = selected_tier_cycles;
                 trial_cycles.push_back(cycle_index);
-                auto trial_candidate = build_tier_subset(trial_cycles);
-                const auto trial_transaction =
-                    build_transaction(trial_candidate, {});
+                const auto trial_transaction = project_cycles(tier_target_transaction, trial_cycles);
                 const bool shadow_safe = std::all_of(
                     trial_transaction.shadow_requirements.begin(),
                     trial_transaction.shadow_requirements.end(),
@@ -601,9 +624,8 @@ namespace llaminar2
                 if (!shadow_safe)
                     continue;
                 selected_tier_cycles = std::move(trial_cycles);
-                participant_base_candidate =
-                    std::move(trial_candidate);
             }
+            participant_base_candidate = build_tier_subset(selected_tier_cycles);
             participant_base_tier_cycles =
                 selected_tier_cycles.size();
 
@@ -1910,9 +1932,10 @@ namespace llaminar2
          * @brief Materialize one exact subset of candidate closed cycles.
          *
          * The subset starts from the published epoch and applies both typed
-         * placement axes together. Rebuilding through the canonical snapshot
-         * constructor is intentional: it proves capacity conservation and
-         * exposes any physical cycle recomposition before economy admission.
+         * placement axes together. Rebuilding the selected wave through the
+         * canonical snapshot constructor is intentional: it proves capacity
+         * conservation. Trials use project_cycles(), which already recomposes
+         * the physical cycles of their joint edges before economy admission.
          */
         const auto build_cycle_subset_transaction = [&]
             (const std::vector<std::size_t> &cycle_indices)
@@ -2007,7 +2030,6 @@ namespace llaminar2
         };
         std::optional<DependentCycleCohort> dependent_cycle_cohort;
         std::uint64_t dependent_cohort_candidates = 0u;
-        std::uint64_t dependent_cohort_snapshot_builds = 0u;
         std::uint64_t dependent_cohort_payoff_rejections = 0u;
         if (config_.migration_economy_policy)
         {
@@ -2091,9 +2113,7 @@ namespace llaminar2
                     continue;
                 }
 
-                ++dependent_cohort_snapshot_builds;
-                auto candidate =
-                    build_cycle_subset_transaction(candidate_indices);
+                auto candidate = project_cycles(full_transaction, candidate_indices);
                 if (candidate.empty() || !fits_wave_budget(candidate))
                     continue;
                 const auto score = score_economy_transaction(candidate);
@@ -2561,8 +2581,7 @@ namespace llaminar2
             !dependent_cycle_cohort;
         std::set<std::size_t>
             dependent_payoff_rejected_cycle_indices;
-        std::uint64_t bounded_snapshot_builds =
-            dependent_cohort_snapshot_builds;
+        std::uint64_t bounded_snapshot_builds = 0u;
         std::set<std::size_t> capacity_rejected_cycle_indices;
         std::set<std::size_t>
             participant_axis_budget_rejected_cycle_indices;
@@ -2640,8 +2659,7 @@ namespace llaminar2
              * explicit candidate axis: deriving it again from cold-start order
              * would erase a same-tier skew correction or invent extra copies.
              */
-            ++bounded_snapshot_builds;
-            auto trial = build_cycle_subset_transaction(trial_cycles);
+            auto trial = project_cycles(full_transaction, trial_cycles);
             if (trial.empty())
                 continue;
             if (!fits_wave_budget(trial))
@@ -2744,6 +2762,23 @@ namespace llaminar2
                 rejectUnadmittedTailForCapacity(order_position + 1u);
                 break;
             }
+        }
+
+        if (bounded)
+        {
+            ++bounded_snapshot_builds;
+            auto selected = build_cycle_subset_transaction(selected_cycles);
+            const auto same_edges = std::equal(
+                selected.migrations.begin(), selected.migrations.end(),
+                bounded->migrations.begin(), bounded->migrations.end(),
+                [](const auto &left, const auto &right)
+                {
+                    return left.layer_idx == right.layer_idx && left.expert_id == right.expert_id &&
+                           left.source == right.source && left.destination == right.destination;
+                });
+            if (!same_edges || selected.migration_cycles.size() != bounded->migration_cycles.size())
+                throw std::logic_error("ExpertOverlay selected wave differs from the trial that was priced");
+            bounded = std::move(selected);
         }
 
         bounded_candidate_snapshot_builds_.fetch_add(
