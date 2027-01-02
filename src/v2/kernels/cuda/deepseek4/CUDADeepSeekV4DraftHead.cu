@@ -2,6 +2,7 @@
  * @brief Cold encoder of CUDADraftHeadPlane, and the projection of the rows of a draft block.
  */
 #include "CUDADeepSeekV4DraftHead.cuh"
+#include "backends/cuda/CUDADriverApi.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -52,23 +53,32 @@ namespace
     {
         static_assert(kBanks >= 1 && kBanks <= 3);
         constexpr int kPassRows = kBanks * 8;
+        // Multi-bank passes perform 2x-3x the tensor-core work per prefetched block, so a 4-block double-buffer
+        // hides global weight latency while cutting Chunk register live state in half (zero spills across sm_80-sm_90).
+        constexpr int kStep = kBanks >= 2 ? 4 : draft_head::kAhead;
         extern __shared__ unsigned char dynSmem[];
         auto *const held = reinterpret_cast<draft_head::Rows *>(dynSmem);
         const int totalRows = requests * proposals;
-        const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, blocks = plane.width / CUDADraftHeadPlane::kBlock, step = static_cast<int>(gridDim.x) * 8;
+        const int blocks = plane.width / CUDADraftHeadPlane::kBlock;
+        const int step = static_cast<int>(gridDim.x) * 8;
 #pragma unroll 1
         for (int base = 0; base < totalRows; base += kPassRows)
         {
-            const int rem = totalRows - base;
-            const int passN = rem < kPassRows ? rem : kPassRows;
-#pragma unroll 1
-            for (int r = 0; r < passN; ++r)
+            const int passN = totalRows - base < kPassRows ? totalRows - base : kPassRows;
             {
-                const int idx = base + r, req = idx / proposals, loc = idx % proposals;
-                draft_head::roundNoSync(hidden + static_cast<std::size_t>(req * blockStride + loc) * plane.width, plane.width, r & 7, held[r >> 3]);
+                int req = base / proposals, loc = base % proposals;
+#pragma unroll 1
+                for (int r = 0; r < passN; ++r)
+                {
+                    draft_head::roundNoSync(hidden + static_cast<std::size_t>(req * blockStride + loc) * plane.width, plane.width, r & 7, held[r >> 3]);
+                    if (++loc == proposals)
+                    {
+                        loc = 0;
+                        ++req;
+                    }
+                }
             }
             __syncthreads();
-            constexpr int kStep = (kBanks >= 3) ? 2 : draft_head::kAhead;
             draft_head::Chunk<kStep> arriving;
             int group = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x >> 5);
             draft_head::request<kStep>(plane, group, 0, arriving);
@@ -84,6 +94,7 @@ namespace
                     draft_head::request<kStep>(plane, last ? group + step : group, last ? 0 : first + kStep, arriving);
                     draft_head::accumulateBanks<kBanks, kStep>(now, held, first, sum);
                 }
+                const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
                 for (int bank = 0; bank < kBanks; ++bank)
                 {
@@ -116,9 +127,17 @@ void CUDADraftHeadPlane::recordBatch(const float *hidden, int requests, int prop
     if (!codes || !scales || !admits(width) || columns <= 0 || !hidden || !logits || requests <= 0 || proposals <= 0 || blockStride < proposals || processors <= 0 || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
         throw std::invalid_argument("DeepSeek-V4 draft head: incomplete operands for the batched projection");
     const int totalRows = requests * proposals;
-    int maxOptinSmem = 0, dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess)
-        maxOptinSmem = static_cast<int>(cudaHardwareMetadata().at(dev).shared_memory_optin_per_block);
+    const auto native = static_cast<cudaStream_t>(stream);
+    int dev = -1;
+    CUcontext currentCtx = nullptr, streamCtx = nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 ||
+        CUDADriverApi::instance().ctxGetCurrent(&currentCtx) != CUDA_SUCCESS || !currentCtx ||
+        CUDADriverApi::instance().streamGetCtx(native, &streamCtx) != CUDA_SUCCESS || streamCtx != currentCtx)
+        throw std::invalid_argument("DeepSeek-V4 draft head: current CUDA device must own the explicit stream");
+    const auto &hwInv = cudaHardwareMetadata();
+    if (static_cast<std::size_t>(dev) >= hwInv.size())
+        throw std::out_of_range("DeepSeek-V4 draft head: CUDA device ordinal outside admitted hardware inventory");
+    const std::size_t maxOptinSmem = hwInv.at(dev).shared_memory_optin_per_block;
     const auto launch = [&]<int kBanks>() {
         constexpr std::size_t smem = static_cast<std::size_t>(kBanks) * sizeof(draft_head::Rows);
         const auto kernel = projectDraftHeadBatchKernel<kBanks>;
@@ -128,13 +147,13 @@ void CUDADraftHeadPlane::recordBatch(const float *hidden, int requests, int prop
             if (attr != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: failed to raise dynamic shared memory limit");
             (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         }
-        kernel<<<std::min((groups(columns) + 7) / 8, processors * kResidents), 256, smem, static_cast<cudaStream_t>(stream)>>>(
+        kernel<<<std::min((groups(columns) + 7) / 8, processors * kResidents), 256, smem, native>>>(
             *this, hidden, requests, proposals, blockStride, logits);
         if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DeepSeek-V4 draft head: the batched projection was not launched");
     };
-    if (totalRows > 16 && maxOptinSmem >= static_cast<int>(3u * sizeof(draft_head::Rows)))
+    if (totalRows > 16 && maxOptinSmem >= 3u * sizeof(draft_head::Rows))
         launch.template operator()<3>();
-    else if (totalRows > 8)
+    else if (totalRows > 8 && maxOptinSmem >= 2u * sizeof(draft_head::Rows))
         launch.template operator()<2>();
     else
         launch.template operator()<1>();

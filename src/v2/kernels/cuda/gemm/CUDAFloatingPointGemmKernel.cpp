@@ -1870,14 +1870,24 @@ namespace llaminar2
 
         bool CUDAFloatingPointGemmKernel::canUseBF16ExactTCLMHead(
             const TensorBase *A, const TensorBase *C,
-            int m, int n, int k, const TensorBase *bias) const noexcept
+            int m, int n, int k, const TensorBase *bias,
+            int activation_row_offset) const noexcept
         {
+            const auto expected_device = DeviceId::cuda(cuda_device_id_);
             if (precision_ != Precision::BF16 ||
                 operand_precision_ != FloatingActivationOperandPrecision::Native ||
                 !A || !C || bias != nullptr ||
                 A->native_type() != TensorType::FP32 ||
                 C->native_type() != TensorType::FP32 ||
-                m < 1 || n < 16384 || k < 256 || (k & 63) != 0 ||
+                A->current_device() != expected_device ||
+                C->current_device() != expected_device ||
+                C->isMapped() ||
+                m < 1 || activation_row_offset < 0 ||
+                n < 16384 || k < 256 || (k & 63) != 0 ||
+                static_cast<std::size_t>(n) != N_ ||
+                static_cast<std::size_t>(k) != K_ ||
+                A->numel() < (static_cast<std::size_t>(activation_row_offset) + static_cast<std::size_t>(m)) * K_ ||
+                C->numel() < static_cast<std::size_t>(m) * N_ ||
                 !d_weights_ || !gpu_stream_)
                 return false;
             const void *d_a = A->gpu_data_ptr();
@@ -1886,8 +1896,19 @@ namespace llaminar2
                 (reinterpret_cast<std::uintptr_t>(d_a) & 15u) != 0u ||
                 (reinterpret_cast<std::uintptr_t>(d_weights_) & 15u) != 0u)
                 return false;
-            const auto &hw = cudaHardwareMetadata().at(cuda_device_id_);
-            return hw.sm_major >= 8;
+            try
+            {
+                const auto &hw_inv = cudaHardwareMetadata();
+                if (cuda_device_id_ < 0 || static_cast<std::size_t>(cuda_device_id_) >= hw_inv.size())
+                    return false;
+                const auto &hw = hw_inv.at(cuda_device_id_);
+                // BN=128 requires 61,440 B dynamic SMEM (60 KiB).
+                return hw.sm_major >= 8 && hw.shared_memory_optin_per_block >= 61440u;
+            }
+            catch (...)
+            {
+                return false;
+            }
         }
 
         bool CUDAFloatingPointGemmKernel::multiply_bf16_exact_tc_lmhead(
@@ -1897,7 +1918,7 @@ namespace llaminar2
             const DeviceRowRange *row_range,
             const DeviceRequestRowRanges *request_rows)
         {
-            if (!canUseBF16ExactTCLMHead(A, C, m, n, k, nullptr))
+            if (!canUseBF16ExactTCLMHead(A, C, m, n, k, nullptr, activation_row_offset))
                 return false;
             const float *d_A = static_cast<const float *>(A->gpu_data_ptr()) +
                                static_cast<std::size_t>(activation_row_offset) * static_cast<std::size_t>(k);

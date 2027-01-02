@@ -624,3 +624,72 @@ TEST_F(DeepSeekV4CUDAKernels, DSparkSharedVocabularyReplay)
         }
     }
 }
+
+/**
+ * @test Batched eight-bit draft-head projection is bit-for-bit identical to single-row record() across kBanks=1, 2, 3,
+ * partial tail banks, strided request blocks (blockStride > proposals), and multi-pass batches (> 24 rows), inside a captured graph.
+ */
+TEST_F(DeepSeekV4CUDAKernels, DraftHeadBatchReplay)
+{
+    constexpr int columns = 419, width = 1024;
+    constexpr float poison = -77.25f;
+    int ordinal = -1, processors = 0;
+    CUDA_OK(cudaGetDevice(&ordinal));
+    CUDA_OK(cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, ordinal));
+    const auto half = [](float v) { return static_cast<std::uint16_t>(qat::bitsOf(v) >> 16); };
+    const auto weightFloats = randomVector(std::size_t(columns) * width, 701, 0.25f);
+    std::vector<std::uint16_t> weightWords(weightFloats.size());
+    std::ranges::transform(weightFloats, weightWords.begin(), half);
+    DeviceBuffer<std::uint16_t> weights(weightWords.size());
+    upload(weights, weightWords);
+    DeviceBuffer<std::byte> planeBytes(llaminar2::deepseek4::CUDADraftHeadPlane::bytes(columns, width));
+    const auto plane = llaminar2::deepseek4::CUDADraftHeadPlane::encode(
+        weights.data, 0, columns, width, {planeBytes.data, planeBytes.count}, stream_);
+
+    struct Case { int requests; int proposals; int blockStride; };
+    const Case cases[] = {
+        {2, 3, 3}, // 6 rows -> kBanks=1 (kStep=8), partial bank
+        {4, 3, 5}, // 12 rows -> kBanks=2 (kStep=4), strided blockStride > proposals, partial bank 1
+        {8, 2, 2}, // 16 rows -> kBanks=2 (kStep=4), full 2 banks
+        {8, 3, 5}, // 24 rows -> kBanks=3 (kStep=4 on Hopper / kBanks=2 2-pass on smaller SMEM), strided
+        {6, 5, 6}, // 30 rows -> multi-pass across base loop, strided, partial tail pass
+    };
+    for (const Case c : cases)
+    {
+        SCOPED_TRACE("reqs=" + std::to_string(c.requests) + " props=" + std::to_string(c.proposals) + " stride=" + std::to_string(c.blockStride));
+        const int totalRows = c.requests * c.proposals;
+        const std::size_t inputRows = std::size_t(c.requests) * c.blockStride;
+        const auto hostInput = randomVector(inputRows * width, 710 + totalRows + c.blockStride, 1.5f);
+        DeviceBuffer<float> hidden(hostInput.size());
+        upload(hidden, hostInput);
+
+        // Reference: project each live row individually with single-row record().
+        std::vector<float> expected(std::size_t(totalRows) * columns);
+        DeviceBuffer<float> oneRow(columns);
+        for (int req = 0; req < c.requests; ++req)
+        {
+            for (int loc = 0; loc < c.proposals; ++loc)
+            {
+                const int row = req * c.proposals + loc;
+                plane.record(hidden.data + std::size_t(req * c.blockStride + loc) * width, 1, oneRow.data, processors, stream_);
+                const auto gotOne = download(oneRow);
+                std::memcpy(expected.data() + std::size_t(row) * columns, gotOne.data(), std::size_t(columns) * sizeof(float));
+            }
+        }
+
+        // Batched projection inside a captured graph with trailing poison guard.
+        constexpr std::size_t kGuard = 64;
+        DeviceBuffer<float> logits(std::size_t(totalRows) * columns + kGuard);
+        upload(logits, std::vector<float>(logits.count, poison));
+        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+        ASSERT_TRUE(graph.beginCapture());
+        plane.recordBatch(hidden.data, c.requests, c.proposals, c.blockStride, logits.data, processors, stream_);
+        ASSERT_TRUE(graph.endCapture());
+        ASSERT_EQ(graph.computeNodeCount(), 1u);
+        ASSERT_TRUE(graph.instantiate());
+        ASSERT_TRUE(graph.launch());
+        const auto got = download(logits);
+        EXPECT_EQ(std::memcmp(got.data(), expected.data(), expected.size() * sizeof(float)), 0);
+        EXPECT_TRUE(std::all_of(got.begin() + std::ptrdiff_t(expected.size()), got.end(), [](float v) { return v == poison; }));
+    }
+}

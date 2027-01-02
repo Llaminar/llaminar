@@ -705,7 +705,7 @@ namespace
     __device__ __forceinline__ void split3_bf16_limbs(float v, uint16_t &h0, uint16_t &h1, uint16_t &h2)
     {
         const __nv_bfloat16 b0 = __float2bfloat16_rn(v);
-        const float r1 = v - __bfloat162float(b0);
+        const float r1 = isfinite(v) ? (v - __bfloat162float(b0)) : 0.f;
         const __nv_bfloat16 b1 = __float2bfloat16_rn(r1);
         const float r2 = r1 - __bfloat162float(b1);
         const __nv_bfloat16 b2 = __float2bfloat16_rn(r2);
@@ -2180,13 +2180,19 @@ extern "C" bool cudaFp32xBf16_exact_3limb_tc_lmhead(
         return false;
     if (cudaSetDevice(device_id) != cudaSuccess)
         return false;
-    const auto &hardware = ::llaminar2::cudaHardwareMetadata().at(device_id);
+    const auto &hw_inv = ::llaminar2::cudaHardwareMetadata();
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= hw_inv.size())
+        return false;
+    const auto &hardware = hw_inv.at(device_id);
     if (hardware.sm_major < 8)
         return false;
+    const std::size_t max_optin_smem = hardware.shared_memory_optin_per_block;
     return llaminar2::FloatingProjectionRows::dispatchNative(M, row_range, request_rows, [&](auto rows) {
         using Rows = decltype(rows);
         const auto launch = [&]<int BN>() -> bool {
             constexpr int smem = exact3LimbTCLMHeadSmemBytes<BN>();
+            if (max_optin_smem < static_cast<std::size_t>(smem))
+                return false;
             const auto kernel = fp32_x_bf16_exact_3limb_tc_lmhead_kernel<BN, Rows>;
             if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
                 return false;
@@ -2198,7 +2204,8 @@ extern "C" bool cudaFp32xBf16_exact_3limb_tc_lmhead(
                 d_A, static_cast<const uint16_t *>(d_B_bf16), d_C, M, N, K, rows);
             return cudaGetLastError() == cudaSuccess;
         };
-        if (hardware.sm_major >= 9 && N >= 256 * hardware.sm_count)
+        if (hardware.sm_major >= 9 && N >= 256 * hardware.sm_count &&
+            max_optin_smem >= static_cast<std::size_t>(exact3LimbTCLMHeadSmemBytes<256>()))
             return launch.template operator()<256>();
         return launch.template operator()<128>();
     });
