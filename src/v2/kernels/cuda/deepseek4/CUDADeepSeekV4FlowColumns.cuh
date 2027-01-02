@@ -147,7 +147,8 @@ namespace llaminar2::deepseek4::cuda::held_columns
     __device__ __forceinline__ void split2BF16Pair(float v0, float v1, unsigned &h0, unsigned &h1)
     {
         const __nv_bfloat16 a0 = __float2bfloat16_rn(v0), b0 = __float2bfloat16_rn(v1);
-        const float r1a = v0 - __bfloat162float(a0), r1b = v1 - __bfloat162float(b0);
+        const float r1a = isfinite(v0) ? (v0 - __bfloat162float(a0)) : 0.f;
+        const float r1b = isfinite(v1) ? (v1 - __bfloat162float(b0)) : 0.f;
         const __nv_bfloat16 a1 = __float2bfloat16_rn(r1a), b1 = __float2bfloat16_rn(r1b);
         h0 = unsigned(__bfloat16_as_ushort(a0)) | (unsigned(__bfloat16_as_ushort(b0)) << 16);
         h1 = unsigned(__bfloat16_as_ushort(a1)) | (unsigned(__bfloat16_as_ushort(b1)) << 16);

@@ -181,7 +181,7 @@ namespace llaminar2
 
             /** @return Whether this BF16 kernel supports the batch-invariant 3-limb Tensor-Core LM-head path. */
             bool canUseBF16ExactTCLMHead(const TensorBase *A, const TensorBase *C,
-                int m, int n, int k, const TensorBase *bias) const noexcept;
+                int m, int n, int k, const TensorBase *bias, int activation_row_offset = 0) const noexcept;
 
             /**
              * @brief Enqueue batch-invariant 3-limb exact BF16 Tensor-Core LM-head (`0-ULP M=1 == M=2..N`).
