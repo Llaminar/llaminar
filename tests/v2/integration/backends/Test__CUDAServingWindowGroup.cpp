@@ -500,12 +500,14 @@ TEST(CUDAServingWindowGroup, AMissingLaunchOfOneCardEndsTheSession)
     for (const auto &r : longTraffic(3)) server.submit(r);
     for (int i = 0; i < 6; ++i) server.step();
     ASSERT_EQ(server.error, "");
+    for (auto &card : server.cards) card.model->waits_for_gpu = true;
     server.cards[1].model->fails_at = server.cards[1].model->launches + 2;
     const auto start = std::chrono::steady_clock::now();
     server.step();
     EXPECT_NE(server.error.find("told to fail"), std::string::npos) << server.error;
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2)) << "the other card was not released";
     EXPECT_EQ(server.steps.aborts, 1);
+    for (const auto &card : server.cards) EXPECT_TRUE(card.model->abandoned) << "its host still waits for a GPU that cannot continue";
 }
 
 /** The abort word never goes back, so this has a process of its own. */

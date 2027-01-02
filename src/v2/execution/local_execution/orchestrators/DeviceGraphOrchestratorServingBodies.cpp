@@ -440,6 +440,12 @@ bool DeviceGraphOrchestrator::launchHostedBody(const HostedServingLaunch &launch
         launch.stream, [&](void *) { return !launch.behind || launch.behind(); }, &error);
 }
 
+void DeviceGraphOrchestrator::abandonHostedBodies() noexcept
+{
+    // The bodies were all captured before the first window, so nobody changes these lists any more.
+    for (const auto &signature : hosted_serving_bodies_) forward_engine_->abandonCapturedTickets(signature);
+}
+
 bool DeviceGraphOrchestrator::admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error)
 {
     auto *const backend = getBackendFor(state_.device_id);

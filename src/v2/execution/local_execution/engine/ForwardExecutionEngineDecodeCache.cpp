@@ -9,6 +9,7 @@
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
 #include "kernels/common/PagedBodyRecorder.h"
+#include "execution/compute_stages/stages/MoEExpertDispatchStage.h"
 
 namespace llaminar2
 {
@@ -1905,6 +1906,17 @@ namespace llaminar2
         kernels.all = native.retained_parent_capture ? native.retained_parent_capture->computeNodeCount()
                                                      : std::accumulate(kernels.units.begin(), kernels.units.end(), std::size_t{0});
         return kernels;
+    }
+
+    void ForwardExecutionEngine::abandonCapturedTickets(const ForwardGraphSignature &signature) const noexcept
+    {
+        const auto cached = cache_.find(signature);
+        if (cached == cache_.end() || !cached->second.graph) return;
+        auto &graph = *cached->second.graph;
+        for (const auto &name : graph.getExecutionOrder())
+            if (const auto *node = graph.getNode(name))
+                if (const auto *dispatch = dynamic_cast<const MoEExpertDispatchStage *>(node->stage.get()); dispatch && dispatch->params().ticket_storage)
+                    dispatch->params().ticket_storage->abandonCapturedPublication();
     }
 
     std::optional<std::vector<

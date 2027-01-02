@@ -15,6 +15,7 @@
 #include "MoEOverlayActivationPayloadLayout.h"
 #include "MoEOverlayReturnLayout.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -353,6 +354,11 @@ namespace llaminar2
          * @return True when the payload is visible, or for a CPU ticket.
          */
         bool awaitCapturedPublication(std::string *error = nullptr) noexcept;
+        /**
+         * @brief End every wait of awaitCapturedPublication(), now and later, because the GPU will not get there. Any thread may call it.
+         * The ticket cannot be used again. Without this, such a wait ends at its deadline.
+         */
+        void abandonCapturedPublication() noexcept { publication_abandoned_.store(true, std::memory_order_release); }
 
         /** @return Whether this GPU ticket owns a complete mapped publication edge. */
         bool hasCapturedPublicationContract() const noexcept;
@@ -392,6 +398,7 @@ namespace llaminar2
         std::shared_ptr<MappedHostTransferRegion> publication_region_;
         /** Stable host alias at byte zero of @ref publication_region_. */
         std::uint64_t *publication_timeline_ = nullptr;
+        std::atomic<bool> publication_abandoned_{false};
         DeviceId source_device_ = DeviceId::cpu();
         int layer_idx_ = -1;
         int bucket_rows_ = 0;

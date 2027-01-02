@@ -4486,6 +4486,8 @@ namespace llaminar2
         std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) override;
         /** @copydoc IServingBodySource::launchHostedBody */
         bool launchHostedBody(const HostedServingLaunch &launch, std::string &error) override;
+        /** @copydoc IServingBodySource::abandonHostedBodies */
+        void abandonHostedBodies() noexcept override;
         /** @copydoc IServingBodySource::admitPromptRows */
         bool admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error) override;
         /** @copydoc IServingBodySource::pairRows */

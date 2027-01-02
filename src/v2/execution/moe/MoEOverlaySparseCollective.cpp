@@ -847,6 +847,11 @@ namespace llaminar2
                 return true;
             if (status == CapturedPublicationPollStatus::Error)
                 return false;
+            if ((polls & 63u) == 63u && publication_abandoned_.load(std::memory_order_acquire))
+            {
+                if (error) *error = "another card of the group failed, so the GPU cannot reach this ticket";
+                return false;
+            }
             if ((polls & 4095u) == 4095u &&
                 std::chrono::steady_clock::now() >= deadline)
             {

@@ -1136,6 +1136,8 @@ namespace llaminar2
         };
         /** @return The kernels of a retained graph, or zeros if there is none. It reads the native graphs, so use it at setup only. */
         RetainedKernelCount retainedDecodeKernelCount(const ForwardGraphSignature &signature) const;
+        /** @brief End the host's waits for the tickets of a retained graph, see MoEOverlayDispatchTicketStorage::abandonCapturedPublication(). */
+        void abandonCapturedTickets(const ForwardGraphSignature &signature) const noexcept;
 
 
         /**

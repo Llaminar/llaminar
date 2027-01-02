@@ -94,5 +94,10 @@ public:
         error = "this model has no bodies that need the host";
         return false;
     }
+    /**
+     * @brief Another card of the group failed: end the waits of launchHostedBody() for this card's GPU, which cannot continue alone.
+     * Called from another thread while a launch runs, or before it. No body can be launched afterwards.
+     */
+    virtual void abandonHostedBodies() noexcept {}
 };
 } // namespace llaminar2

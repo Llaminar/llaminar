@@ -8,6 +8,7 @@
 #include "execution/serving/ServingWindowCalibrator.h"
 #include "utils/Logger.h"
 
+#include <atomic>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -53,7 +54,7 @@ struct CUDAServingWindowGroup::Impl
     std::vector<std::unique_ptr<CUDAServingWindowDevice>> windows;
     JoinedPages upward, downward;
     std::string sealed;       ///< Why no window may start any more.
-    bool aborted = false;
+    std::atomic<bool> aborted = false; ///< A card can end the exchange from its worker.
     bool stuck = false;       ///< A card did not end after the abort.
 
     /** @brief Do the same on the worker of every card, at the same time. @return Whether all succeeded; @p error is that of the first which did not. */
@@ -79,7 +80,7 @@ struct CUDAServingWindowGroup::Impl
     }
     void abort()
     {
-        if (std::exchange(aborted, true)) return;
+        if (aborted.exchange(true)) return;
         if (!limits.abort || !limits.abort()) LOG_ERROR("[Serving] The exchange between the cards could not be ended");
     }
     /** @brief Poll the first @p count cards round-robin until all have ended. @return False if @p most expires. */
@@ -282,7 +283,17 @@ bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::s
         }
         try
         {
-            if (!d.onAll(why, [&](std::size_t i, std::string &reason) { return d.windows[i]->runTurn(turn, reason); })) return fail(why);
+            // A card that launched waits here for the tickets of its GPU, and that GPU for the sums of a card that did not launch.
+            // So a failing card releases the others at once. Behind onAll() each of them would have waited for its ticket deadline.
+            if (!d.onAll(why, [&](std::size_t i, std::string &reason) {
+                    const bool ran = d.windows[i]->runTurn(turn, reason);
+                    if (!ran)
+                    {
+                        d.abort();
+                        for (const auto &card : d.cards) card.source->abandonHostedBodies();
+                    }
+                    return ran;
+                })) return fail(why);
         }
         catch (const std::exception &e)
         {
