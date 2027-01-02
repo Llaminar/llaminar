@@ -2375,6 +2375,7 @@ TEST(AutomaticOrchestrationCandidates, Track85HeterogeneousKStagePipelineDPAndWi
 /**
  * @test Mapped 2xCUDA + 2xCPU QFN ExpertOverlay admits capture-enforced BoundedMegakernel
  *       graph reservations instead of multi-GiB General slots on the CUDA continuation tier.
+ *       A server resolves the same candidates: a refusal in resolve() would end the whole search.
  */
 TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMegakernel)
 {
@@ -2394,6 +2395,10 @@ TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMega
     config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::CPU, 2}};
     config.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
 
+    for (const bool serve : {false, true})
+    {
+    SCOPED_TRACE(serve ? "serve" : "benchmark");
+    config.serve_mode = serve;
     std::size_t checked = 0;
     visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
         if (proposal.strategy != OrchestrationStrategy::ExpertOverlay) return;
@@ -2401,6 +2406,7 @@ TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMega
         const auto resolved = ResolvedRankOrchestration::resolve(
             proposal.config, qfn, proposal.membership.inventory(), builder, 0);
         ASSERT_TRUE(resolved.overlayExecution().has_value());
+        EXPECT_EQ(resolved.rankPlan().runtime.overlay_serving_seats, 0) << "only DeepSeek-V4 has a session with CPU experts";
         const auto &cfg = resolved.config();
         if (!cfg.moe_routed_expert_plan) return;
         const auto &overlay = *cfg.moe_routed_expert_plan;
@@ -2438,6 +2444,7 @@ TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMega
             << "Mapped 2xCUDA+2xCPU QFN must reserve BoundedMegakernel, not multi-GiB General slots";
     });
     EXPECT_GT(checked, 0u);
+    }
 }
 
 /**
