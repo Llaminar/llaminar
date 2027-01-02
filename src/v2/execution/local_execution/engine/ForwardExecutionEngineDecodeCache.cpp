@@ -2120,7 +2120,7 @@ namespace llaminar2
         // hide a changed owner; accepting a caller-supplied empty descriptor
         // previously dropped the maintenance branch only on hosted verification.
         const auto auxiliary_branch_factory =
-            host.forwardGraphAuxiliaryBranchFactory(ctx->deviceId());
+            host.forwardGraphAuxiliaryBranchFactory(ctx->deviceId(), /*decode=*/true);
         const bool sealed_retained_parent_fast_path =
             cache.segment_cache.retained_composed_parent_replay.valid() &&
             cache.segment_cache.retained_composed_parent_replay.graph == cache.graph.get() &&

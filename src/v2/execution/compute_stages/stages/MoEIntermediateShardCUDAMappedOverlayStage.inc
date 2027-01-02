@@ -397,6 +397,11 @@ public:
                 const auto &storage = *tk.canonical_route_ticket_storage;
                 if (tk.output && !tk.output->gpu_data_ptr())
                     throw std::runtime_error("CUDAMappedOverlayReturnFoldGate canonical ticket output not device-resident");
+                // The retired consume stage proved this binding before every capture. A raw cohort
+                // must keep that proof, because its control node waits on the ticket without a timeout.
+                if (decl_.slot_publication && (!storage.hasValidBoundIdentity() ||
+                    storage.continuationDevice() != device() || storage.layerIndex() != decl_.layer_idx))
+                    throw std::logic_error("CUDAMappedOverlayReturnFoldGate cohort lost its original CPU ticket");
                 inv.canonical_tickets[t] = MoEOverlayCanonicalRouteTicketConsumeLaunch{
                     .control = storage.controlDeviceAlias(),
                     .original_route_slots =
@@ -556,6 +561,11 @@ public:
             return false;
         for (const auto &p : inouts_) execution.publish(p.tensor);
         for (const auto &p : outputs_) execution.publish(p.tensor);
+        // A cohort replaces the separate consume stages, so it also owes their consumer evidence.
+        if (decl_.slot_publication && inv_.canonical_ticket_count)
+            PerfStatsCollector::addCounter("moe_overlay_participant_graph", "rank_local_canonical_ticket_consumer_launches",
+                static_cast<double>(inv_.canonical_ticket_count), isGraphCaptureActive() ? "graph_capture" : "direct_execution",
+                device().toString(), {{"layer", std::to_string(decl_.layer_idx)}, {"ticket_kind", "canonical_route"}});
         PerfStatsCollector::addCounter(
             "qfn_cuda_megakernel",
             "cuda_mapped_overlay_return_fold_gate_launched",
@@ -610,6 +620,18 @@ public:
             mix(reinterpret_cast<std::uintptr_t>(inv_.return_lanes));
             mix(reinterpret_cast<std::uintptr_t>(inv_.slot_remote_tag));
             mix(reinterpret_cast<std::uintptr_t>(inv_.combined_output));
+            for (std::uint32_t t = 0u; t < inv_.canonical_ticket_count; ++t)
+            {
+                const auto &ticket = inv_.canonical_tickets[t];
+                mix(reinterpret_cast<std::uintptr_t>(ticket.control));
+                mix(reinterpret_cast<std::uintptr_t>(ticket.original_route_slots));
+                mix(reinterpret_cast<std::uintptr_t>(ticket.compact_route_slots));
+                mix(reinterpret_cast<std::uintptr_t>(ticket.compact_preweighted_contributions_fp32));
+                mix(reinterpret_cast<std::uintptr_t>(ticket.canonical_route_contributions_fp32));
+                mix(static_cast<std::uint64_t>(ticket.route_capacity));
+                mix(static_cast<std::uint64_t>(ticket.payload));
+                mix(static_cast<std::uint64_t>(ticket.output_fixed_point_int32_bits));
+            }
             mix(static_cast<std::uint64_t>(inv_.fuse_direct_p2p_broadcast));
             mix(static_cast<std::uint64_t>(inv_.direct_p2p_broadcast_fp16));
             mix(static_cast<std::uint64_t>(inv_.prefolded_cohort_rows));

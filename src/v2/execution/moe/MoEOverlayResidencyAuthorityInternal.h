@@ -2142,6 +2142,11 @@ namespace llaminar2
             migration_cost_rows; ///< Dense source/destination complete-target slots, not physical participant IDs.
         std::optional<PlacementDemandForecast> forecast;
         std::vector<uint64_t> last_moved_generation;
+        std::array<MoEOverlayServiceTimeScale, kExpertHistogramProductionSourceCount> service_scale; ///< Real per predicted time.
+        std::array<uint64_t, kExpertHistogramProductionSourceCount> scaled_steps{};       ///< Last measurement that entered it,
+        std::array<uint64_t, kExpertHistogramProductionSourceCount> scaled_step_tokens{}; ///< and its step size.
+        MoEOverlayDemandHistory demand_history; ///< Shows how long a demand has lasted.
+        uint64_t scaled_generation = 0; ///< Last demand window that the two members above have seen.
 
         /** @param target Actual whole/cohort word. @return Checked internal execution-vertex index. */
         size_t targetIndex(MoEOverlayRouteTarget target) const {

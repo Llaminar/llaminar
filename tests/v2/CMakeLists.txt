@@ -2993,10 +2993,28 @@ add_v2_test(V2_Integration_MoERoutedExpertStartupSeedingReplay
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERoutedExpertStartupSeedingReplay)
 add_v2_routed_expert_policy_unit(
+    v2_unit_moe_overlay_movement_pace
+    V2_Unit_MoEOverlayMovementPace
+    unit/execution/moe/Test__MoEOverlayMovementPace.cpp
+)
+add_v2_test(V2_Integration_MoEOverlayMovementPaceReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_movement_pace>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayMovementPaceReplay)
+add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_residency_authority
     V2_Unit_MoEOverlayResidencyAuthority
     unit/execution/moe/Test__MoEOverlayResidencyAuthority.cpp
 )
+add_v2_test(V2_Integration_MoEMeasuredMovementPricingReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_residency_authority>
+        --gtest_filter=Test__MoEOverlayResidencyAuthority.MeasuredPricing*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEMeasuredMovementPricingReplay)
 add_v2_test(V2_Integration_MoETypedMigrationInterferenceReplay
     COMMAND $<TARGET_FILE:v2_unit_moe_overlay_residency_authority>
         --gtest_filter=Test__MoEOverlayResidencyAuthority.TypedMigrationInterferencePreservesAcceptanceAndPayoff
@@ -5766,6 +5784,10 @@ add_test(NAME V2_Unit_BatchedServingBenchmark
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_batched_serving_benchmark.py)
 set_tests_properties(V2_Unit_BatchedServingBenchmark PROPERTIES
     LABELS "V2;Unit;HTTP;OpenCode;Benchmark;DeviceFree" TIMEOUT 30)
+add_test(NAME V2_Unit_ExpertMovementCampaign
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_expert_movement_campaign.py)
+set_tests_properties(V2_Unit_ExpertMovementCampaign PROPERTIES
+    LABELS "V2;Unit;MoE;Benchmark;DeviceFree" TIMEOUT 60)
 add_test(NAME V2_Integration_OpenCodeContextAdmission
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_opencode_context_admission.py)
 set_tests_properties(V2_Integration_OpenCodeContextAdmission PROPERTIES
@@ -26999,6 +27021,18 @@ if(HAVE_CUDA OR HAVE_ROCM)
         TIMEOUT 60
         NO_MODELS
     )
+    if(HAVE_CUDA)
+        # A finite pass beside inference once stalled a decode step for up to 190 ms.
+        add_v2_test(V2_Integration_MappedTransferFinitePassGivesWay_CUDA
+            COMMAND $<TARGET_FILE:v2_unit_gpu_expert_transfer>
+                    --gtest_filter=MappedTransferProgressEpochIntegration.CUDAFinitePassGivesWayToInferenceAndResumes
+                    --gtest_brief=1
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;TransferEngine;MoE;ExpertOverlay;ByteExact;Regression"
+            GPU_DEVICES 1 MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+        if(TEST V2_Integration_MappedTransferFinitePassGivesWay_CUDA)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MappedTransferFinitePassGivesWay_CUDA)
+        endif()
+    endif()
     foreach(_maintenance_backend CUDA ROCm)
         if((_maintenance_backend STREQUAL "CUDA" AND NOT HAVE_CUDA) OR
            (_maintenance_backend STREQUAL "ROCm" AND NOT HAVE_ROCM))
@@ -31551,7 +31585,7 @@ add_v2_test(V2_Unit_ExpertTierWeightStream
 )
 add_v2_test(V2_Integration_ExpertTierCodedSourcePlanes
     COMMAND $<TARGET_FILE:v2_test_expert_tier_weight_stream>
-        --gtest_filter=ExpertTierWeightStream.CodedSourcePlanesRoundTripWithoutRequantization:ExpertTierWeightStream.CodedMidSuperblockChunksRetainExactPlanes:ExpertTierWeightStream.ResidentCodedCpuOriginRequiresSourceSuperblockBoundary:ExpertTierWeightStream.DirectCPUOriginalRootsAllFormatsPreserveIndependentStridesAndDirtyNeighbours:ExpertTierWeightStream.NativeCpuRectanglesUseOnlyLivePlanesAndIndependentRootStrides
+        --gtest_filter=ExpertTierWeightStream.CodedSourcePlanesRoundTripWithoutRequantization:ExpertTierWeightStream.CodedMidSuperblockChunksRetainExactPlanes:ExpertTierWeightStream.ResidentCodedCpuOriginRequiresSourceSuperblockBoundary:ExpertTierWeightStream.DirectCPUOriginalRootsAllFormatsPreserveIndependentStridesAndDirtyNeighbours:ExpertTierWeightStream.NativeCpuRectanglesUseOnlyLivePlanesAndIndependentRootStrides:ExpertTierWeightStream.PayloadHashMatchesPublishedXXH64
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MoE;Transfer;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ExpertTierCodedSourcePlanes)

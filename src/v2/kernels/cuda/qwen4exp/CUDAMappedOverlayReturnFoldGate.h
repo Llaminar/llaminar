@@ -64,7 +64,9 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         bool retire_final_stage = false;                       ///< True on final MoE layer to publish native receipts.
 
         MoEOverlayCanonicalRouteTicketConsumeLaunch canonical_tickets[kMaxInlineCanonicalTickets]{};
-        std::uint32_t canonical_ticket_count = 0u;             ///< Number of inline colocated CPU canonical tickets (`0..8`).
+        /** Number of inline colocated CPU canonical tickets (`0..8`). A raw cohort takes them only with
+         * `live_rows`: the control node that sizes its grid is also the one that awaits the CPU. */
+        std::uint32_t canonical_ticket_count = 0u;
 
         bool has_route_fold = false;                           ///< Perform node-local peer consume + canonical fold.
         bool prefolded_cohort_rows = false;                    ///< ContinuationCohort peers publish pre-weighted `[M, H]` row sums instead of `[M*K, H]` raw slots.
@@ -158,6 +160,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
      * @brief Launch the persistent cooperative Region-2 Return + Fold + SharedGate megakernel.
      *
      * Enqueues exactly ONE capture-safe cooperative kernel on the caller's exact non-null stream.
+     * A raw cohort with a device row count adds one control kernel, which awaits the inline CPU
+     * tickets and sizes the cooperative grid from live rows.
      */
     bool launchCUDAMappedOverlayReturnFoldGate(
         DeviceId device,

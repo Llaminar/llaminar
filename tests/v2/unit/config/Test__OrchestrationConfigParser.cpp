@@ -300,10 +300,7 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
         config.moe_rebalance.max_window_size,
         static_cast<int>(
             moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens));
-    EXPECT_EQ(
-        config.moe_rebalance.migration_payoff_horizon_tokens,
-        moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens);
-    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 256u);
+    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 0u) << "0 derives the horizon from inference";
     EXPECT_EQ(
         config.moe_rebalance.migration_transfer_slots,
         moe_rebalance_policy::kDefaultMigrationTransferSlots);
@@ -2390,6 +2387,35 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_MoEHotExpertCache)
     }
 }
 
+/** @test Experts on GPUs and CPUs move in larger waves by default. Any given number wins, in every spelling. */
+TEST(Test__OrchestrationConfigParser, MixedExpertTiersGetLargerMovementWaves)
+{
+    namespace policy = moe_rebalance_policy;
+    constexpr const char *gpu = "main=cuda:0,cuda:1;priority=0";
+    constexpr const char *cpu = "capacity=cpu:0,cpu:1;priority=10";
+    const auto slots = [](auto... arguments)
+    {
+        ArgvHelper args{"llaminar2", arguments...};
+        const auto config = OrchestrationConfigParser{}.parseArgs(args.argc(), args.argv());
+        EXPECT_EQ(config.moe_rebalance.resolvedMigrationCyclesPerWave(), config.moe_rebalance.migration_transfer_slots);
+        EXPECT_EQ(deserializeOrchestrationConfig(serializeOrchestrationConfig(config)).moe_rebalance.migration_transfer_slots,
+                  config.moe_rebalance.migration_transfer_slots);
+        return config.moe_rebalance.migration_transfer_slots;
+    };
+    EXPECT_EQ(slots("--expert-tier", gpu, "--expert-tier", cpu), policy::kDefaultMixedTierMigrationTransferSlots);
+    EXPECT_EQ(slots("--expert-tier", gpu), policy::kDefaultMigrationTransferSlots);
+    EXPECT_EQ(slots("--expert-tier", cpu), policy::kDefaultMigrationTransferSlots);
+    EXPECT_EQ(slots("--threads", "4"), policy::kDefaultMigrationTransferSlots);
+    EXPECT_EQ(slots("--expert-tier", gpu, "--expert-tier", cpu, "--moe-migration-transfer-slots", "16"), 16u);
+    EXPECT_EQ(slots("--moe-migration-transfer-slots=7", "--expert-tier", gpu, "--expert-tier", cpu), 7u);
+
+    OrchestrationConfigParser parser;
+    EXPECT_EQ(parser.parseYamlString("moe:\n  migration_transfer_slots: 16\n").moe_rebalance.migration_transfer_slots, 16u);
+    EXPECT_EQ(parser.parseYamlString("moe_migration_transfer_slots: 9\n").moe_rebalance.migration_transfer_slots, 9u);
+    EXPECT_EQ(parser.parseYamlString("threads: 4\n").moe_rebalance.migration_transfer_slots,
+              policy::kDefaultMigrationTransferSlots);
+}
+
 TEST(Test__OrchestrationConfigParser, ParseArgs_MoERebalance)
 {
     ArgvHelper args{"llaminar2",
@@ -2591,7 +2617,7 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_InvalidMoEConfig_Throws)
         ArgvHelper args{
             "llaminar2",
             "--moe-migration-payoff-horizon-tokens",
-            "0"};
+            "-1"};
         OrchestrationConfigParser parser;
         EXPECT_THROW(
             parser.parseArgs(args.argc(), args.argv()),

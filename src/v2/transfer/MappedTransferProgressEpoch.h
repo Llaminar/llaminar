@@ -18,6 +18,7 @@
 #include "backends/DeviceId.h"
 #include "execution/local_execution/graph/IGraphCaptureAuxiliaryBranch.h"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -263,9 +264,15 @@ namespace llaminar2
          * for SDMA and finite coded work, with no captured service branch. This is a backend-owned
          * mechanism distinction, not a runtime retry or alternate inference mode.
          * The factory retains this authority; every cache owns one private
-         * mapped lifetime word and one bounded co-resident service CTA.
+         * device lifetime word and one bounded co-resident service CTA.
+         *
+         * @param run CapturedInterval for long graphs, whose transfers must progress even if
+         *        they start while the graph runs. CapturedWhileOutstanding for decode graphs,
+         *        which would pay for an idle worker with every token.
+         * @throws std::invalid_argument For a lifetime that no graph bounds.
          */
-        [[nodiscard]] GraphCaptureAuxiliaryBranchFactory graphBranchFactory();
+        [[nodiscard]] GraphCaptureAuxiliaryBranchFactory graphBranchFactory(
+            MappedTransferServiceRun run = MappedTransferServiceRun::CapturedInterval);
 
         /** Destroy only after every command and event is quiescent. */
         ~MappedTransferProgressEpoch();
@@ -419,6 +426,10 @@ namespace llaminar2
         std::shared_ptr<MappedHostTransferRegion> service_inbox_;
         /** Sole GPU-owned claimant/cursor authority shared by all graph branches. */
         std::shared_ptr<DeviceTransferBuffer> service_cursors_;
+        /** Whether an inference graph with a service branch runs. Starts as InferenceComplete. */
+        std::shared_ptr<DeviceTransferBuffer> service_wake_;
+        /** Earliest next finite pass. While inference runs each pass leaves at once, so they must stay rare. */
+        std::chrono::steady_clock::time_point next_idle_service_{};
         /** At most one independently queued finite idle pass is outstanding. */
         enum class IdleServiceSubmission : std::uint8_t { Quiescent, InFlight };
         IdleServiceSubmission idle_service_ = IdleServiceSubmission::Quiescent;

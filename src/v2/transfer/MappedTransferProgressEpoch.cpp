@@ -42,8 +42,9 @@ namespace llaminar2
     /**
      * @brief One cache-owned CUDA service interval with a fork/close/join DAG.
      *
-     * The root opens a private device-visible lifetime word, the worker services
-     * every physical inbox until Close, and the terminal closes the interval.
+     * The root marks inference as running in the epoch's device word, the worker services
+     * every physical inbox until Close, and the terminal marks it as complete.
+     * Graphs of one epoch never overlap, so they share the word with finite passes.
      * Exactly one CTA remains co-resident so incremental CPU preparation cannot
      * strand later batches, while the former four-CTA inference tax is avoided.
      * Epoch storage outlives every captured pointer because the branch retains
@@ -54,22 +55,13 @@ namespace llaminar2
     {
     public:
         /** @brief Prepare graph-only open, bounded worker and close fragments. */
-        explicit CapturedBranch(std::shared_ptr<MappedTransferProgressEpoch> epoch)
+        CapturedBranch(std::shared_ptr<MappedTransferProgressEpoch> epoch, MappedTransferServiceRun run)
             : epoch_(std::move(epoch))
         {
             auto &context = *epoch_->context_;
             context.submitAndWait([&]
             {
                 TransferEngine transfers;
-                const DeviceId devices[] = {device()};
-                wake_ = transfers.allocateMappedHostRegion(
-                    sizeof(std::uint64_t), devices);
-                std::atomic_ref<std::uint64_t>(
-                    *static_cast<std::uint64_t *>(wake_->mutableHostData()))
-                    .store(
-                        static_cast<std::uint64_t>(
-                            MappedTransferWakeState::InferenceComplete),
-                        std::memory_order_release);
                 // All source fragments are cold, graph-only recordings. They
                 // share one setup stream and consume no runtime queue at replay.
                 void *stream = context.getOrCreateAuxiliaryStream(
@@ -89,20 +81,18 @@ namespace llaminar2
                     if (index == 0u)
                     {
                         transfers.enqueueMappedTransferWakeState(
-                            *wake_, MappedTransferWakeState::InferenceActive,
-                            device(), stream);
+                            *epoch_->service_wake_, MappedTransferWakeState::InferenceActive, stream);
                     }
                     else if (index == 1u)
                     {
                         transfers.enqueueMappedTransferService(*epoch_->service_inbox_,
-                            *epoch_->service_cursors_, epoch_->maximumBytes(), wake_.get(),
-                            MappedTransferServiceRun::CapturedInterval, stream);
+                            *epoch_->service_cursors_, epoch_->maximumBytes(), epoch_->service_wake_.get(),
+                            run, stream);
                     }
                     else
                     {
                         transfers.enqueueMappedTransferWakeState(
-                            *wake_, MappedTransferWakeState::InferenceComplete,
-                            device(), stream);
+                            *epoch_->service_wake_, MappedTransferWakeState::InferenceComplete, stream);
                     }
                     capture.finish();
                 }
@@ -115,7 +105,6 @@ namespace llaminar2
             epoch_->context_->submitAndWait([&]
             {
                 for (auto &fragment : fragments_) fragment.reset();
-                wake_.reset();
             });
         }
         /** @copydoc IGraphCaptureAuxiliaryBranch::authorityIdentity */
@@ -158,18 +147,19 @@ namespace llaminar2
         /** One cold attachment replaces paired, cross-thread capture flags/events. */
         enum class AttachmentState { Prepared, Attached };
         std::shared_ptr<MappedTransferProgressEpoch> epoch_;
-        std::shared_ptr<MappedHostTransferRegion> wake_;
         std::array<std::unique_ptr<IGPUGraphCapture>, 3> fragments_;
         AttachmentState state_ = AttachmentState::Prepared;
     };
 
-    GraphCaptureAuxiliaryBranchFactory MappedTransferProgressEpoch::graphBranchFactory()
+    GraphCaptureAuxiliaryBranchFactory MappedTransferProgressEpoch::graphBranchFactory(MappedTransferServiceRun run)
     {
+        if (!mappedTransferServiceIsCaptured(run))
+            throw std::invalid_argument("A mapped transfer graph branch requires a captured service lifetime");
         if (!config_.device.is_cuda()) return {};
         return {.authority_identity = this, .device = device(),
-            .co_residency = NativeCoResidencyReservation::reserveProcessors(kMappedTransferCapturedServiceBlocks),
-            .create = [epoch = shared_from_this()]
-            { return std::make_unique<CapturedBranch>(epoch); }};
+            .co_residency = NativeCoResidencyReservation::reserveProcessors(kMappedTransferServiceBlocks),
+            .create = [epoch = shared_from_this(), run]
+            { return std::make_unique<CapturedBranch>(epoch, run); }};
     }
 
     namespace
@@ -607,6 +597,7 @@ namespace llaminar2
                             lane.stream = nullptr;
                         }
                         service_cursors_.reset();
+                        service_wake_.reset();
                         service_inbox_.reset();
                     });
             }
@@ -672,12 +663,15 @@ namespace llaminar2
                 const auto capacity = config_.execution_lane_capacity;
                 constexpr auto record_bytes = sizeof(MappedTransferProgressCommand) +
                                               sizeof(MappedTransferProgressCompletion);
-                if (capacity > std::numeric_limits<std::size_t>::max() / record_bytes)
+                if (capacity > (std::numeric_limits<std::size_t>::max() - sizeof(MappedTransferServiceDoorbell)) / record_bytes)
                     throw std::overflow_error("Mapped transfer physical inbox extent overflowed");
                 const DeviceId devices[] = {config_.device};
-                service_inbox_ = transfers.allocateMappedHostRegion(capacity * record_bytes, devices);
+                service_inbox_ = transfers.allocateMappedHostRegion(mappedTransferServiceInboxBytes(capacity), devices);
                 service_cursors_ = transfers.allocateMappedTransferServiceCursors(
                     capacity, config_.device, executionStream());
+                service_wake_ = transfers.allocateDeviceTransferBuffer(sizeof(std::uint64_t), config_.device);
+                transfers.enqueueMappedTransferWakeState(
+                    *service_wake_, MappedTransferWakeState::InferenceComplete, executionStream());
                 auto *const setup_event = execution_lanes_.front().terminal_event;
                 if (!context_->recordEventChecked(setup_event, executionStream()))
                     throw std::runtime_error("Mapped transfer service setup event publication failed");
@@ -1182,6 +1176,9 @@ namespace llaminar2
         auto *service_completions = service_inbox_
             ? reinterpret_cast<MappedTransferProgressCompletion *>(
                 service_commands + execution_lanes_.size()) : nullptr;
+        auto *service_doorbell = service_inbox_
+            ? reinterpret_cast<MappedTransferServiceDoorbell *>(
+                service_completions + execution_lanes_.size()) : nullptr;
 
         /* Completion belongs to the execution lane, not the permanent command
          * slot. Query every busy lane once, then publish the matching slot's
@@ -1265,6 +1262,9 @@ namespace llaminar2
             runtime.execution_lane_index = no_index;
             runtime.lifecycle = SlotLifecycle::CompletionPublished;
             lane.active_slot = no_index;
+            if (service_doorbell)
+                (void)std::atomic_ref<std::uint64_t>(service_doorbell->retired)
+                    .fetch_add(1u, std::memory_order_release);
         }
 
         std::size_t free_lane_cursor = 0u;
@@ -1383,6 +1383,9 @@ namespace llaminar2
                     // immutable physical IO storage, never a queued-worker lock.
                     std::atomic_ref<std::uint64_t>(inbox.generation)
                         .store(inbox_generation, std::memory_order_release);
+                    // Ring last: a worker that acquires the new count also sees the command.
+                    (void)std::atomic_ref<std::uint64_t>(service_doorbell->published)
+                        .fetch_add(1u, std::memory_order_release);
                     ++submissions;
                     continue;
                 }
@@ -1458,15 +1461,17 @@ namespace llaminar2
                         throw std::runtime_error("Mapped transfer idle completion query failed");
                     if (ready) idle_service_ = IdleServiceSubmission::Quiescent;
                 }
-                if (idle_service_ == IdleServiceSubmission::Quiescent &&
+                const auto now = std::chrono::steady_clock::now();
+                if (idle_service_ == IdleServiceSubmission::Quiescent && now >= next_idle_service_ &&
                     std::any_of(execution_lanes_.begin(), execution_lanes_.end(),
                         [](const ExecutionLaneRuntime &lane) { return lane.busy(); }))
                 {
                     transfer_engine.enqueueMappedTransferService(*service_inbox_, *service_cursors_,
-                        maximumBytes(), nullptr,
+                        maximumBytes(), service_wake_.get(),
                         MappedTransferServiceRun::FinitePass,
                         executionStream());
                     idle_service_ = IdleServiceSubmission::InFlight;
+                    next_idle_service_ = now + std::chrono::milliseconds(1);
                     if (!context_->recordEventChecked(execution_lanes_.front().terminal_event, executionStream()))
                         throw std::runtime_error("Mapped transfer idle terminal publication failed");
                 }

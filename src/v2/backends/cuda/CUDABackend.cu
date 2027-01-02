@@ -4381,11 +4381,9 @@ namespace llaminar2
         MappedTransferServiceRun run, int device_id, void *stream)
     {
         const auto native = requireExplicitStream(stream, "enqueueMappedTransferService");
-        if (!commands || !completions || !cursors || !capacity || !maximum_bytes ||
-            (run != MappedTransferServiceRun::CapturedInterval &&
+        if (!commands || !completions || !cursors || !capacity || !maximum_bytes || !wake ||
+            (!mappedTransferServiceIsCaptured(run) &&
              run != MappedTransferServiceRun::FinitePass) ||
-            ((run == MappedTransferServiceRun::CapturedInterval) !=
-             (wake != nullptr)) ||
             !setDevice(device_id))
             return false;
         return launchMappedTransferServiceCUDA(commands, completions, cursors,

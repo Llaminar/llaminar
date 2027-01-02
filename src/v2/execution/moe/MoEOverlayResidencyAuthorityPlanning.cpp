@@ -3,7 +3,7 @@
  * @brief Residency authority frozen histogram derivation, authoritative plan export, and rebalance proposals.
  */
 #include "MoEOverlayResidencyAuthorityInternal.h"
-#include "MoEOverlayAsyncContentionPolicy.h"
+#include "MoEOverlayMovementPace.h"
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "utils/Logger.h"
 
@@ -89,6 +89,127 @@ namespace llaminar2
                 observed_evidence, economy_state_->production_topology,
                 economy_state_->participant_service_cost_rows,
                 economy_state_->execution_targets);
+
+        // Without a configured horizon, movement is priced from completed inference steps.
+        const bool observed_pricing = config_.migration_economy_policy &&
+            config_.migration_economy_policy->payoff_horizon_tokens == 0u;
+        const auto movement_pace = movement_pace_.pace();
+        std::array<double, kExpertHistogramProductionSourceCount> service_scale{};
+        if (observed_pricing)
+        {
+            auto &state = *economy_state_;
+            const auto &tokens = transaction.histogram_window->source_token_counts;
+            if (state.scaled_generation != transaction.histogram_generation)
+            {
+                state.scaled_generation = transaction.histogram_generation;
+                state.demand_history.observe(transaction.histogram_window->source_expert_counts, observed_evidence.tokenCount());
+                std::array<double, kExpertHistogramProductionSourceCount> predicted{};
+                std::vector<std::int32_t> owners;
+                for (int row = 0; row < state.num_layers; ++row)
+                {
+                    const int layer = state.first_model_layer + row;
+                    owners.assign(observed_service->numExperts(), -1);
+                    for (const auto &owner : previous->placementOwnerMap().placementsForLayer(layer))
+                        owners.at(static_cast<std::size_t>(owner.expert_id)) = observed_service->targetIndex(owner);
+                    const auto cost = observed_service->score(layer, owners, owners);
+                    for (std::size_t phase = 0; phase < predicted.size(); ++phase)
+                        predicted[phase] += static_cast<double>(cost.by_phase[phase].before_ns);
+                }
+                for (std::size_t phase = 0; phase < predicted.size(); ++phase)
+                {
+                    if (tokens[phase] == 0u) continue;
+                    const auto step = movement_pace_.usualStep(phase, tokens[phase]);
+                    // The same measurement beside another placement would teach a wrong relation.
+                    if (!step || (step->first.steps == state.scaled_steps[phase] && step->second == state.scaled_step_tokens[phase]))
+                        continue;
+                    state.scaled_steps[phase] = step->first.steps;
+                    state.scaled_step_tokens[phase] = step->second;
+                    state.service_scale[phase].observe(predicted[phase] / static_cast<double>(tokens[phase]),
+                                                       step->first.ns / static_cast<double>(step->second), tokens[phase]);
+                }
+            }
+            for (std::size_t phase = 0; phase < service_scale.size(); ++phase)
+                service_scale[phase] = state.service_scale[phase].value();
+        }
+
+        /** @return Per phase, how long demand has favoured these closed cycles of one transaction. */
+        const auto demand_persistence = [&](const MoEOverlayResidencyTransaction &source,
+                                            std::span<const MoEOverlayTierMigrationCycle> cycles)
+        {
+            std::array<double, kExpertHistogramProductionSourceCount> result{};
+            if (!observed_pricing) return result;
+            // A wave lasts as long as its cycles do on average, weighted by their edges.
+            double weight = 0.0;
+            std::vector<MoEOverlayDemandHistory::Edge> edges;
+            for (const auto &cycle : cycles)
+            {
+                edges.clear();
+                for (const auto index : cycle.migration_indices)
+                {
+                    const auto &move = source.migrations.at(index);
+                    edges.push_back({.expert = economy_state_->expertOffset(move.layer_idx, move.expert_id),
+                        .direction = move.direction == MoEOverlayTierMigrationDirection::Promotion ? 1
+                            : move.direction == MoEOverlayTierMigrationDirection::Demotion ? -1 : 0});
+                }
+                const auto persistence = economy_state_->demand_history.persistence(edges);
+                const double share = static_cast<double>(edges.size());
+                for (std::size_t phase = 0; phase < result.size(); ++phase) result[phase] += persistence[phase] * share;
+                weight += share;
+            }
+            for (auto &value : result) value = weight > 0.0 ? value / weight : 1.0;
+            return result;
+        };
+
+        /** @brief Real-time gain and cost of one candidate, on the one scale that admission compares. */
+        struct MovementPrice
+        {
+            uint64_t service_gain_ns = 0;
+            uint64_t exposed_cost_ns = 0;
+            uint64_t net_benefit_ns = 0;
+        };
+        /**
+         * Price a candidate. Every cycle, every trial wave and the final wave use this one rule.
+         * @param gain_by_phase Predicted service saving over the observed window.
+         * @param persistence Per phase, how long the demand behind the gain has lasted, in observed windows.
+         * @param transfer Calibrated transfer and repack time.
+         * @param interference Slowdown from a calibration beside inference, 0 if there was none.
+         *
+         * A configured horizon keeps its meaning: the gain counts for that many tokens, and inference is
+         * assumed to lose the complete transfer.
+         */
+        const auto price_movement = [&](const std::array<WideCost, kExpertHistogramProductionSourceCount> &gain_by_phase,
+                                        const std::array<double, kExpertHistogramProductionSourceCount> &persistence,
+                                        WideCost transfer, WideCost interference)
+        {
+            if (observed_evidence.tokenCount() == 0)
+                throw std::logic_error("ExpertOverlay cannot score migration economy from a zero-token histogram window");
+            MovementPrice price;
+            if (observed_pricing)
+            {
+                std::array<double, kExpertHistogramProductionSourceCount> gain{};
+                for (std::size_t phase = 0; phase < gain.size(); ++phase)
+                    gain[phase] = static_cast<double>(gain_by_phase[phase]);
+                const auto quote = quoteMoEOverlayMovement(gain, persistence,
+                    service_scale, movement_pace, checkedCostToU64(transfer, "movement transfer cost"),
+                    checkedCostToU64(interference, "movement interference cost"));
+                price.service_gain_ns = quote.service_gain_ns;
+                price.exposed_cost_ns = quote.exposed_cost_ns;
+            }
+            else
+            {
+                WideCost gain = 0, cost = transfer;
+                for (const auto phase_gain : gain_by_phase) checkedAddWide(&gain, phase_gain, "movement service gain");
+                checkedAddWide(&cost, interference, "movement cost");
+                price.service_gain_ns = checkedCostToU64(
+                    checkedMultiplyWide(gain, config_.migration_economy_policy->payoff_horizon_tokens,
+                                        "token-horizon projected service gain") / observed_evidence.tokenCount(),
+                    "projected service gain");
+                price.exposed_cost_ns = checkedCostToU64(cost, "projected movement cost");
+            }
+            price.net_benefit_ns = price.service_gain_ns > price.exposed_cost_ns
+                ? price.service_gain_ns - price.exposed_cost_ns : 0u;
+            return price;
+        };
 
         MoERoutedExpertPlacementPlannerOptions options;
         options.decode_histogram_window = planning_window;
@@ -213,6 +334,33 @@ namespace llaminar2
             requireCapacityPreserving(*previous, *subset_snapshot);
             return build_transaction(
                 std::move(subset_snapshot), movement_objectives);
+        };
+
+        /**
+         * Project closed cycles of one source transaction onto a trial without a candidate snapshot.
+         *
+         * Selection compares edges, cycles, shadow slots and prices. None of them needs the complete
+         * placement, whose construction walks every expert of the model. Selecting a wave of N cycles
+         * therefore builds it once, for the selection, instead of once per tried cycle.
+         * Closed cycles preserve capacity by construction; the final build proves it again.
+         */
+        const auto project_cycles = [&](const MoEOverlayResidencyTransaction &source,
+                                        std::span<const std::size_t> cycle_indices)
+        {
+            MoEOverlayResidencyTransaction result;
+            result.expected_epoch = previous->epoch;
+            result.histogram_generation = transaction.histogram_generation;
+            result.histogram_window = transaction.histogram_window;
+            result.previous = previous;
+            for (const std::size_t selected : cycle_indices)
+                for (const std::size_t index : source.migration_cycles.at(selected).migration_indices)
+                    result.migrations.push_back(source.migrations.at(index));
+            // buildMigrations() emits the same edges in this canonical order.
+            std::sort(result.migrations.begin(), result.migrations.end(), [](const auto &left, const auto &right)
+                { return std::pair{left.layer_idx, left.expert_id} < std::pair{right.layer_idx, right.expert_id}; });
+            result.migration_cycles = buildMoEOverlayMigrationCycles(result.migrations);
+            result.shadow_requirements = buildMoEOverlayShadowRequirements(result.migrations);
+            return result;
         };
 
         /*
@@ -350,16 +498,15 @@ namespace llaminar2
                 const auto &state = *economy_state_;
                 const auto &policy = *config_.migration_economy_policy;
                 const auto observed_cost = isolated_cycle_service(cycle);
-                WideCost service_gain_one_window = 0;
+                std::array<WideCost, kExpertHistogramProductionSourceCount> gain_by_phase{};
                 bool phase_safe = true;
-                for (const auto &phase : observed_cost.by_phase)
+                for (std::size_t phase = 0; phase < gain_by_phase.size(); ++phase)
                 {
-                    if (phase.after_ns > phase.before_ns)
+                    const auto &cost = observed_cost.by_phase[phase];
+                    if (cost.after_ns > cost.before_ns)
                         phase_safe = false;
                     else
-                        checkedAddWide(&service_gain_one_window,
-                                       phase.before_ns - phase.after_ns,
-                                       "observed bounded tier service gain");
+                        gain_by_phase[phase] = cost.before_ns - cost.after_ns;
                 }
 
                 WideCost transfer = 0;
@@ -426,56 +573,12 @@ namespace llaminar2
                     }
                 }
 
-                const bool async_pricing = policy.token_period_ns > 0u;
-                WideCost effective_horizon = policy.payoff_horizon_tokens;
-                WideCost exposed_cost = transfer;
-                if (async_pricing)
-                {
-                    WideCost activation_ns = transfer;
-                    checkedAddWide(
-                        &activation_ns,
-                        policy.extra_async_delay_ns,
-                        "bounded tier async activation time");
-                    const WideCost lag_tokens =
-                        (activation_ns + policy.token_period_ns - 1u) /
-                        policy.token_period_ns;
-                    effective_horizon = lag_tokens < effective_horizon
-                        ? (effective_horizon - lag_tokens)
-                        : 0;
-                    exposed_cost = interference > 0
-                        ? interference
-                        : (transfer /
-                           moe_rebalance_policy::kDefaultUnmeasuredAsyncContentionDivisor);
-                    checkedAddWide(
-                        &exposed_cost,
-                        policy.publish_fence_ns,
-                        "bounded tier async exposed cost");
-                }
-                else
-                {
-                    checkedAddWide(
-                        &exposed_cost,
-                        interference,
-                        "bounded tier measured movement cost");
-                }
-                const WideCost projected_gain = checkedMultiplyWide(
-                    service_gain_one_window,
-                    effective_horizon,
-                    "bounded tier projected service gain") /
-                    observed_evidence.tokenCount();
-                const WideCost net_benefit =
-                    projected_gain > exposed_cost
-                        ? projected_gain - exposed_cost
-                        : 0;
-                score.projected_service_gain_ns = checkedCostToU64(
-                    projected_gain,
-                    "bounded tier projected service gain");
-                score.projected_net_benefit_ns = checkedCostToU64(
-                    net_benefit,
-                    "bounded tier projected net benefit");
+                const auto price = price_movement(gain_by_phase,
+                    demand_persistence(tier_target_transaction, std::span{&cycle, 1u}), transfer, interference);
+                score.projected_service_gain_ns = price.service_gain_ns;
+                score.projected_net_benefit_ns = price.net_benefit_ns;
                 score.eligible = phase_safe && residency_eligible &&
-                                 net_benefit >
-                                     policy.minimum_net_benefit_ns;
+                                 price.net_benefit_ns > policy.minimum_net_benefit_ns;
                 return score;
             };
 
@@ -573,8 +676,6 @@ namespace llaminar2
                 return build_candidate(std::move(subset_plan), &subset_ownership, exact_targets);
             };
 
-            participant_base_candidate =
-                build_tier_subset(selected_tier_cycles);
             std::size_t attempted_tier_cycles = 0u;
             for (const std::size_t cycle_index : tier_cycle_order)
             {
@@ -583,9 +684,7 @@ namespace llaminar2
                 ++attempted_tier_cycles;
                 auto trial_cycles = selected_tier_cycles;
                 trial_cycles.push_back(cycle_index);
-                auto trial_candidate = build_tier_subset(trial_cycles);
-                const auto trial_transaction =
-                    build_transaction(trial_candidate, {});
+                const auto trial_transaction = project_cycles(tier_target_transaction, trial_cycles);
                 const bool shadow_safe = std::all_of(
                     trial_transaction.shadow_requirements.begin(),
                     trial_transaction.shadow_requirements.end(),
@@ -601,9 +700,8 @@ namespace llaminar2
                 if (!shadow_safe)
                     continue;
                 selected_tier_cycles = std::move(trial_cycles);
-                participant_base_candidate =
-                    std::move(trial_candidate);
             }
+            participant_base_candidate = build_tier_subset(selected_tier_cycles);
             participant_base_tier_cycles =
                 selected_tier_cycles.size();
 
@@ -939,22 +1037,13 @@ namespace llaminar2
             return true;
         };
 
-        /** Sum phase-pure costs only after their independent gate passes. */
-        const auto aggregate_makespan = [&]
-            (const std::array<
-                 WideCost,
-                 kExpertHistogramProductionSourceCount> &by_phase,
-             const char *description)
+        /** @return Predicted saving per phase. Call only after phases_do_not_regress() passed. */
+        const auto phase_gains = [](const ParticipantMakespanScore &score)
         {
-            WideCost total = 0;
-            for (const WideCost phase_cost : by_phase)
-            {
-                checkedAddWide(
-                    &total,
-                    phase_cost,
-                    description);
-            }
-            return total;
+            std::array<WideCost, kExpertHistogramProductionSourceCount> gains{};
+            for (std::size_t phase = 0; phase < gains.size(); ++phase)
+                gains[phase] = score.service_before_by_phase_ns[phase] - score.service_after_by_phase_ns[phase];
+            return gains;
         };
 
         /*
@@ -1159,81 +1248,14 @@ namespace llaminar2
                 score.payoff = CyclePayoffDisposition::PhaseRegression;
                 return score;
             }
-            const WideCost service_before_ns =
-                aggregate_makespan(
-                    makespan.service_before_by_phase_ns,
-                    "aggregate participant critical path before movement");
-            const WideCost service_after_ns =
-                aggregate_makespan(
-                    makespan.service_after_by_phase_ns,
-                    "aggregate participant critical path after movement");
-            const WideCost service_gain_one_window =
-                service_before_ns > service_after_ns
-                    ? service_before_ns - service_after_ns
-                    : 0;
-            if (observed_evidence.tokenCount() == 0)
-            {
-                throw std::logic_error(
-                    "ExpertOverlay cannot score migration economy from a zero-token histogram window");
-            }
-            const bool async_pricing = policy.token_period_ns > 0u;
-            WideCost effective_horizon = policy.payoff_horizon_tokens;
-            WideCost measured_cost = score.transfer_and_repack_ns;
-            if (async_pricing)
-            {
-                WideCost activation_ns = score.transfer_and_repack_ns;
-                checkedAddWide(
-                    &activation_ns,
-                    policy.extra_async_delay_ns,
-                    "async cycle activation time");
-                const WideCost lag_tokens =
-                    (activation_ns + policy.token_period_ns - 1u) /
-                    policy.token_period_ns;
-                effective_horizon = lag_tokens < effective_horizon
-                    ? (effective_horizon - lag_tokens)
-                    : 0;
-                measured_cost =
-                    moe_rebalance_policy::effectiveAsyncInterferenceNs(
-                        score.transfer_and_repack_ns,
-                        score.inference_interference_ns);
-                checkedAddWide(
-                    &measured_cost,
-                    policy.publish_fence_ns,
-                    "projected async exposed migration cost");
-                score.inference_interference_ns = checkedCostToU64(
-                    measured_cost,
-                    "projected async exposed migration cost");
-            }
-            else
-            {
-                checkedAddWide(
-                    &measured_cost,
-                    score.inference_interference_ns,
-                    "projected measured migration cost");
-            }
-            const WideCost projected_gain_numerator = checkedMultiplyWide(
-                service_gain_one_window,
-                effective_horizon,
-                "token-horizon projected service gain");
-            /*
-             * Scale the observed window to a stable token lifetime. Integer
-             * floor is conservative: a fractional nanosecond of projected
-             * benefit can never make a migration eligible.
-             */
-            const WideCost projected_gain =
-                projected_gain_numerator / observed_evidence.tokenCount();
-            score.projected_service_gain_ns = checkedCostToU64(
-                projected_gain,
-                "projected service gain");
-            if (projected_gain > measured_cost)
-            {
-                score.projected_net_benefit_ns = checkedCostToU64(
-                    projected_gain - measured_cost,
-                    "projected net benefit");
-            }
+            const auto price = price_movement(
+                phase_gains(makespan), demand_persistence(candidate, std::span{&cycle, 1u}), score.transfer_and_repack_ns, score.inference_interference_ns);
+            score.projected_service_gain_ns = price.service_gain_ns;
+            if (observed_pricing) score.inference_interference_ns = price.exposed_cost_ns;
+            score.projected_net_benefit_ns = price.net_benefit_ns;
             score.payoff = score.projected_net_benefit_ns > policy.minimum_net_benefit_ns
                 ? CyclePayoffDisposition::Accepted
-                : (projected_gain == 0 ? CyclePayoffDisposition::NoProjectedGain
+                : (price.service_gain_ns == 0 ? CyclePayoffDisposition::NoProjectedGain
                                        : CyclePayoffDisposition::InsufficientPayoff);
             return score;
         };
@@ -1294,76 +1316,16 @@ namespace llaminar2
                 score.payoff = CyclePayoffDisposition::PhaseRegression;
                 return score;
             }
-            const WideCost service_before_ns =
-                aggregate_makespan(
-                    makespan.service_before_by_phase_ns,
-                    "aggregate participant critical path before movement");
-            const WideCost service_after_ns =
-                aggregate_makespan(
-                    makespan.service_after_by_phase_ns,
-                    "aggregate participant critical path after movement");
-            const WideCost service_gain_one_window =
-                service_before_ns > service_after_ns
-                    ? service_before_ns - service_after_ns
-                    : 0;
-            const bool async_pricing = policy.token_period_ns > 0u;
-            WideCost effective_horizon = policy.payoff_horizon_tokens;
-            WideCost measured_cost = transfer;
-            if (async_pricing)
-            {
-                WideCost activation_ns = transfer;
-                checkedAddWide(
-                    &activation_ns,
-                    policy.extra_async_delay_ns,
-                    "transaction async activation time");
-                const WideCost lag_tokens =
-                    (activation_ns + policy.token_period_ns - 1u) /
-                    policy.token_period_ns;
-                effective_horizon = lag_tokens < effective_horizon
-                    ? (effective_horizon - lag_tokens)
-                    : 0;
-                measured_cost = interference > 0
-                    ? interference
-                    : (transfer /
-                       moe_rebalance_policy::kDefaultUnmeasuredAsyncContentionDivisor);
-                checkedAddWide(
-                    &measured_cost,
-                    policy.publish_fence_ns,
-                    "transaction async exposed migration cost");
-                interference = measured_cost;
-            }
-            else
-            {
-                checkedAddWide(
-                    &measured_cost,
-                    interference,
-                    "transaction measured migration cost");
-            }
-            const WideCost projected_service_gain =
-                checkedMultiplyWide(
-                    service_gain_one_window,
-                    effective_horizon,
-                    "transaction token-horizon service gain") /
-                observed_evidence.tokenCount();
-
-            score.projected_service_gain_ns = checkedCostToU64(
-                projected_service_gain,
-                "transaction service gain");
-            score.transfer_and_repack_ns = checkedCostToU64(
-                transfer,
-                "transaction transfer/repack cost");
-            score.inference_interference_ns = checkedCostToU64(
-                interference,
-                "transaction inference interference");
-            if (projected_service_gain > measured_cost)
-            {
-                score.projected_net_benefit_ns = checkedCostToU64(
-                    projected_service_gain - measured_cost,
-                    "transaction net benefit");
-            }
+            const auto price = price_movement(phase_gains(makespan),
+                demand_persistence(candidate, candidate.migration_cycles), transfer, interference);
+            score.projected_service_gain_ns = price.service_gain_ns;
+            score.transfer_and_repack_ns = checkedCostToU64(transfer, "transaction transfer/repack cost");
+            score.inference_interference_ns = observed_pricing
+                ? price.exposed_cost_ns : checkedCostToU64(interference, "transaction inference interference");
+            score.projected_net_benefit_ns = price.net_benefit_ns;
             score.payoff = score.projected_net_benefit_ns > policy.minimum_net_benefit_ns
                 ? CyclePayoffDisposition::Accepted
-                : (projected_service_gain == 0 ? CyclePayoffDisposition::NoProjectedGain
+                : (price.service_gain_ns == 0 ? CyclePayoffDisposition::NoProjectedGain
                                                : CyclePayoffDisposition::InsufficientPayoff);
             return score;
         };
@@ -1645,8 +1607,8 @@ namespace llaminar2
                 policy.historical_window_weight;
             economy_evidence.current_window_weight =
                 policy.current_window_weight;
-            economy_evidence.payoff_horizon_tokens =
-                policy.payoff_horizon_tokens;
+            economy_evidence.payoff_horizon_tokens = observed_pricing
+                ? std::max<uint64_t>(1u, economy_state_->demand_history.tokens()) : policy.payoff_horizon_tokens;
             economy_evidence.minimum_net_benefit_ns =
                 policy.minimum_net_benefit_ns;
             economy_evidence.minimum_residency_generations =
@@ -1698,10 +1660,10 @@ namespace llaminar2
                      * without enabling verbose per-cycle logging.
                      */
                     WideCost required_gain =
-                        policy.token_period_ns > 0u
+                        observed_pricing
                             ? WideCost{score.inference_interference_ns}
                             : WideCost{score.transfer_and_repack_ns};
-                    if (policy.token_period_ns == 0u)
+                    if (!observed_pricing)
                     {
                         checkedAddWide(
                             &required_gain,
@@ -1758,8 +1720,7 @@ namespace llaminar2
                 throw std::logic_error(
                     "ExpertOverlay selected a dependent migration transaction rejected by its economy policy");
             }
-            evidence.async_wall_pricing =
-                config_.migration_economy_policy->token_period_ns > 0u;
+            evidence.async_wall_pricing = observed_pricing;
             evidence.projected_service_gain_ns =
                 transaction_score.projected_service_gain_ns;
             evidence.projected_transfer_and_repack_ns =
@@ -1910,9 +1871,10 @@ namespace llaminar2
          * @brief Materialize one exact subset of candidate closed cycles.
          *
          * The subset starts from the published epoch and applies both typed
-         * placement axes together. Rebuilding through the canonical snapshot
-         * constructor is intentional: it proves capacity conservation and
-         * exposes any physical cycle recomposition before economy admission.
+         * placement axes together. Rebuilding the selected wave through the
+         * canonical snapshot constructor is intentional: it proves capacity
+         * conservation. Trials use project_cycles(), which already recomposes
+         * the physical cycles of their joint edges before economy admission.
          */
         const auto build_cycle_subset_transaction = [&]
             (const std::vector<std::size_t> &cycle_indices)
@@ -2007,7 +1969,6 @@ namespace llaminar2
         };
         std::optional<DependentCycleCohort> dependent_cycle_cohort;
         std::uint64_t dependent_cohort_candidates = 0u;
-        std::uint64_t dependent_cohort_snapshot_builds = 0u;
         std::uint64_t dependent_cohort_payoff_rejections = 0u;
         if (config_.migration_economy_policy)
         {
@@ -2091,9 +2052,7 @@ namespace llaminar2
                     continue;
                 }
 
-                ++dependent_cohort_snapshot_builds;
-                auto candidate =
-                    build_cycle_subset_transaction(candidate_indices);
+                auto candidate = project_cycles(full_transaction, candidate_indices);
                 if (candidate.empty() || !fits_wave_budget(candidate))
                     continue;
                 const auto score = score_economy_transaction(candidate);
@@ -2561,8 +2520,7 @@ namespace llaminar2
             !dependent_cycle_cohort;
         std::set<std::size_t>
             dependent_payoff_rejected_cycle_indices;
-        std::uint64_t bounded_snapshot_builds =
-            dependent_cohort_snapshot_builds;
+        std::uint64_t bounded_snapshot_builds = 0u;
         std::set<std::size_t> capacity_rejected_cycle_indices;
         std::set<std::size_t>
             participant_axis_budget_rejected_cycle_indices;
@@ -2640,8 +2598,7 @@ namespace llaminar2
              * explicit candidate axis: deriving it again from cold-start order
              * would erase a same-tier skew correction or invent extra copies.
              */
-            ++bounded_snapshot_builds;
-            auto trial = build_cycle_subset_transaction(trial_cycles);
+            auto trial = project_cycles(full_transaction, trial_cycles);
             if (trial.empty())
                 continue;
             if (!fits_wave_budget(trial))
@@ -2744,6 +2701,23 @@ namespace llaminar2
                 rejectUnadmittedTailForCapacity(order_position + 1u);
                 break;
             }
+        }
+
+        if (bounded)
+        {
+            ++bounded_snapshot_builds;
+            auto selected = build_cycle_subset_transaction(selected_cycles);
+            const auto same_edges = std::equal(
+                selected.migrations.begin(), selected.migrations.end(),
+                bounded->migrations.begin(), bounded->migrations.end(),
+                [](const auto &left, const auto &right)
+                {
+                    return left.layer_idx == right.layer_idx && left.expert_id == right.expert_id &&
+                           left.source == right.source && left.destination == right.destination;
+                });
+            if (!same_edges || selected.migration_cycles.size() != bounded->migration_cycles.size())
+                throw std::logic_error("ExpertOverlay selected wave differs from the trial that was priced");
+            bounded = std::move(selected);
         }
 
         bounded_candidate_snapshot_builds_.fetch_add(

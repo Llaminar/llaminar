@@ -44,10 +44,16 @@ namespace llaminar2::moe_rebalance_policy
     /** Maximum device-authored command records retained for one wave. */
     constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 32u;
     constexpr uint64_t kDefaultDynamicMinWindowActivations = 64u;
-    /** Expected interactive routed-token horizon used by the payoff test. */
+    /** Routed-token horizon of the payoff test in device-resident controllers, which cannot observe step times. */
     constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 256u;
     /** Portable physical migration-cycle capacity retained by default. */
     constexpr uint32_t kDefaultMigrationTransferSlots = 16u;
+    /**
+     * Default when experts live on GPUs and CPUs. A wave publishes between two graph runs, and a long
+     * prefill chunk allows only one, so its size bounds how fast a placement adapts. Measured on
+     * DeepSeek-V4 with two H100 and two sockets: four prompts of 32,000 tokens take 81 s instead of 89 s.
+     */
+    constexpr uint32_t kDefaultMixedTierMigrationTransferSlots = 32u;
     /** Portable default for the per-GPU background migration stream pool. */
     constexpr uint32_t kDefaultMigrationExecutionStreams = 4u;
     constexpr uint32_t kDefaultDeviceMinLoadSpreadImprovementDivisor = 15u;

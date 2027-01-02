@@ -1225,11 +1225,6 @@ namespace llaminar2
         {
             errors.push_back("MoE rebalance window growth factor must be > 0");
         }
-        if (moe_rebalance.migration_payoff_horizon_tokens == 0)
-        {
-            errors.push_back(
-                "MoE migration payoff horizon tokens must be > 0");
-        }
         if (moe_rebalance.migration_transfer_slots == 0)
         {
             errors.push_back(

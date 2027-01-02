@@ -2569,25 +2569,23 @@ namespace llaminar2
             size_t capacity, DeviceId device, void *stream) const;
 
         /**
-         * @brief Record a graph-private mapped wake-state transition.
-         * @param wake Registered host word retained by one graph cache.
+         * @brief Record when an inference graph starts or ends.
+         * @param wake Word in the memory of the executing GPU, retained by one transfer epoch.
          * @param value InferenceActive at the root or InferenceComplete at the terminal.
-         * @param device Exact GPU consuming the mapped alias.
-         * @param stream Exact capture stream.
+         * @param stream Exact capture stream of that GPU.
          * @throws std::invalid_argument for incomplete ownership or invalid state.
          * @throws std::runtime_error for native launch failure.
          */
         void enqueueMappedTransferWakeState(
-            MappedHostTransferRegion &wake, MappedTransferWakeState value,
-            DeviceId device, void *stream) const;
+            DeviceTransferBuffer &wake, MappedTransferWakeState value, void *stream) const;
 
         /**
          * @brief Submit a bounded resumable worker through the transfer authority.
-         * @param inbox Mapped slab of commands followed by completion records.
+         * @param inbox Mapped slab of mappedTransferServiceInboxBytes(): commands, completion records, doorbell.
          * @param cursors Device-only array whose extent defines physical capacity.
          * @param maximum_bytes Immutable admitted extent limit per command.
-         * @param wake Private graph lifetime word, required only for
-         *        CapturedInterval.
+         * @param wake Word of the epoch. A captured worker leaves when its graph has ended, a finite
+         *        pass leaves when a graph runs, so both never share the processor left free for them.
          * @param run Explicit captured-interval or finite-pass lifetime.
          * @param stream Exact prepared auxiliary or idle execution stream.
          * @throws std::invalid_argument for mismatched endpoint, bounds or lifetime.
@@ -2596,7 +2594,7 @@ namespace llaminar2
         void enqueueMappedTransferService(
             const MappedHostTransferRegion &inbox,
             DeviceTransferBuffer &cursors, size_t maximum_bytes,
-            const MappedHostTransferRegion *wake,
+            const DeviceTransferBuffer *wake,
             MappedTransferServiceRun run, void *stream) const;
 
         /**

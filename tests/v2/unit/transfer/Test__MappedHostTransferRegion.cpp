@@ -567,27 +567,26 @@ TEST_F(Test__MappedHostTransferRegion, ResumableServiceUsesExactBindingsWithoutB
         auto &spy = device.is_cuda() ? *cuda_ : *rocm_;
         constexpr size_t capacity = 7u;
         const DeviceId devices[] = {device};
-        auto inbox = engine_.allocateMappedHostRegion(capacity *
-            (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion)), devices);
-        auto wake = engine_.allocateMappedHostRegion(sizeof(std::uint64_t), devices);
+        auto inbox = engine_.allocateMappedHostRegion(mappedTransferServiceInboxBytes(capacity), devices);
+        auto wake = engine_.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device);
         auto *stream = reinterpret_cast<void *>(0x12340u);
         auto cursors = engine_.allocateMappedTransferServiceCursors(capacity, device, stream);
         engine_.enqueueMappedTransferWakeState(
-            *wake, MappedTransferWakeState::InferenceActive, device, stream);
+            *wake, MappedTransferWakeState::InferenceActive, stream);
         engine_.enqueueMappedTransferService(*inbox, *cursors, 4099u, wake.get(),
             MappedTransferServiceRun::CapturedInterval, stream);
         EXPECT_EQ(spy.service_capacity, capacity);
         EXPECT_EQ(spy.service_ordinal, device.gpu_ordinal());
         EXPECT_EQ(spy.service_stream, stream);
-        EXPECT_EQ(spy.service_wake, wake->deviceAlias(device));
+        EXPECT_EQ(spy.service_wake, wake->deviceData());
         EXPECT_EQ(spy.service_commands, inbox->deviceAlias(device));
         EXPECT_EQ(spy.service_completions,
             inbox->deviceAlias(device, capacity * sizeof(MappedTransferProgressCommand)));
         engine_.enqueueMappedTransferWakeState(
-            *wake, MappedTransferWakeState::InferenceComplete, device, stream);
-        engine_.enqueueMappedTransferService(*inbox, *cursors, 4099u, nullptr,
+            *wake, MappedTransferWakeState::InferenceComplete, stream);
+        engine_.enqueueMappedTransferService(*inbox, *cursors, 4099u, wake.get(),
             MappedTransferServiceRun::FinitePass, stream);
-        EXPECT_EQ(spy.service_wake, nullptr);
+        EXPECT_EQ(spy.service_wake, wake->deviceData()); // A finite pass must see when inference starts.
         EXPECT_EQ(spy.service_run, MappedTransferServiceRun::FinitePass);
         EXPECT_EQ(spy.service_initializations, 1u);
         EXPECT_EQ(spy.service_transitions, 2u);
@@ -605,34 +604,41 @@ TEST_F(Test__MappedHostTransferRegion, ResumableServiceRejectsIncompleteOrContra
     auto inbox = engine_.allocateMappedHostRegion(4096u, devices);
     auto cursors = engine_.allocateDeviceTransferBuffer(sizeof(MappedTransferServiceCursor), device);
     auto odd = engine_.allocateDeviceTransferBuffer(sizeof(MappedTransferServiceCursor) + 1u, device);
+    // Three pages hold exactly 32 records, which leaves no room for the doorbell behind them.
+    constexpr size_t page_records = 3u * 4096u /
+        (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion));
+    static_assert(mappedTransferServiceInboxBytes(page_records) == 3u * 4096u + sizeof(MappedTransferServiceDoorbell));
+    auto unbelled = engine_.allocateMappedHostRegion(3u * 4096u, devices);
+    auto page_cursors = engine_.allocateDeviceTransferBuffer(page_records * sizeof(MappedTransferServiceCursor), device);
     auto oversized = engine_.allocateDeviceTransferBuffer(
         (inbox->sizeBytes() /
             (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion)) + 1u) *
             sizeof(MappedTransferServiceCursor), device);
-    auto wake = engine_.allocateMappedHostRegion(sizeof(std::uint64_t), devices);
-    const DeviceId foreign_devices[] = {DeviceId::rocm(0)};
-    auto foreign = engine_.allocateMappedHostRegion(
-        sizeof(std::uint64_t), foreign_devices);
+    auto wake = engine_.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device);
+    auto foreign = engine_.allocateDeviceTransferBuffer(sizeof(std::uint64_t), DeviceId::rocm(0));
     auto *stream = reinterpret_cast<void *>(0x12340u);
     EXPECT_THROW((void)engine_.allocateMappedTransferServiceCursors(0u, device, stream), std::invalid_argument);
     EXPECT_THROW((void)engine_.allocateMappedTransferServiceCursors(1u, device, nullptr), std::invalid_argument);
     EXPECT_THROW(engine_.enqueueMappedTransferWakeState(*wake,
-        static_cast<MappedTransferWakeState>(7u), device, stream), std::invalid_argument);
-    for (const auto *bad : {static_cast<const MappedHostTransferRegion *>(nullptr),
-                           static_cast<const MappedHostTransferRegion *>(foreign.get())})
-        EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, bad,
-            MappedTransferServiceRun::CapturedInterval, stream), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
-        MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
+        static_cast<MappedTransferWakeState>(7u), stream), std::invalid_argument);
+    for (const auto *bad : {static_cast<const DeviceTransferBuffer *>(nullptr),
+                           static_cast<const DeviceTransferBuffer *>(foreign.get())})
+        for (const auto run : {MappedTransferServiceRun::CapturedInterval,
+                               MappedTransferServiceRun::CapturedWhileOutstanding,
+                               MappedTransferServiceRun::FinitePass})
+            EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, bad,
+                run, stream), std::invalid_argument);
     EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
         MappedTransferServiceRun::CapturedInterval, nullptr), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *oversized, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *oversized, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *odd, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*unbelled, *page_cursors, 4096u, wake.get(),
+        MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *odd, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
     EXPECT_EQ(cuda_->service_calls, 0u);
     cuda_->progress_calls_succeed = false;
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::runtime_error);
     EXPECT_EQ(cuda_->service_calls, 1u); // One failure, no retry through another mechanism.
 }

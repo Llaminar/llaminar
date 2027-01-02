@@ -105,7 +105,7 @@ namespace llaminar2
     }
 
 
-    /** Device-owned lifetime of one graph-bounded CUDA transfer service. */
+    /** Device word of one epoch: does an inference graph that carries a transfer service run right now? */
     enum class MappedTransferWakeState : std::uint64_t
     {
         InferenceActive = 0u, ///< Root opened the service interval.
@@ -123,11 +123,31 @@ namespace llaminar2
     enum class MappedTransferServiceRun : std::uint8_t
     {
         CapturedInterval, ///< Progress until the primary graph closes the interval.
-        FinitePass, ///< Visit the currently published inbox once and return.
+        /**
+         * Like CapturedInterval, but retire as soon as no published command is outstanding.
+         * A resident kernel delays every kernel launched beside it, which a short decode
+         * graph with hundreds of launches pays for every token. Work published after the
+         * retirement is served by the next graph, or by a finite pass when none runs.
+         */
+        CapturedWhileOutstanding,
+        /**
+         * Visit the published inbox once, and only while no inference graph runs. The pass leaves
+         * within one copy quantum after a graph starts, and the service of that graph resumes at
+         * the same byte. A pass that stayed would hold a processor beside that service, and every
+         * cooperative inference kernel would wait until the whole inbox is copied.
+         */
+        FinitePass,
     };
 
-    /** @brief Exact permanent CTA extent of the CUDA service paired with a retained inference graph. */
-    inline constexpr unsigned kMappedTransferCapturedServiceBlocks = 1u;
+    /** @return Whether a graph owns the service and a lifetime word bounds it. */
+    constexpr bool mappedTransferServiceIsCaptured(MappedTransferServiceRun run) noexcept
+    {
+        return run == MappedTransferServiceRun::CapturedInterval ||
+               run == MappedTransferServiceRun::CapturedWhileOutstanding;
+    }
+
+    /** @brief Exact CTA extent of every CUDA service launch. Inference graphs leave this many processors free. */
+    inline constexpr unsigned kMappedTransferServiceBlocks = 1u;
 
     /**
      * @brief Device-only claimant and generation ledger for one bounded inbox.
@@ -244,6 +264,28 @@ namespace llaminar2
         std::uint64_t reserved[4] = {};
     };
 
+    /**
+     * @brief Host publication counts behind the records of one service inbox.
+     *
+     * The owner increments `published` after release-storing a command's generation.
+     * An idle graph-owned worker polls these words alone. Reading every inbox over
+     * PCIe instead measurably slows the inference graph that it accompanies.
+     */
+    struct alignas(64) MappedTransferServiceDoorbell
+    {
+        std::uint64_t published = 0u; ///< Commands published so far, over all inboxes.
+        std::uint64_t retired = 0u;   ///< Commands whose receipt the owner has acquired.
+        std::uint64_t reserved[6] = {};
+    };
+
+    /** @return Mapped bytes of @p capacity commands, their completions and the doorbell behind them. */
+    constexpr std::size_t mappedTransferServiceInboxBytes(std::size_t capacity) noexcept
+    {
+        return capacity * (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion)) +
+               sizeof(MappedTransferServiceDoorbell);
+    }
+
+    static_assert(sizeof(MappedTransferServiceDoorbell) == 64u);
     static_assert(sizeof(MappedTransferProgressCommand) == 320u);
     static_assert(sizeof(MappedTransferProgressClaim) == 64u);
     static_assert(sizeof(MappedTransferProgressCompletion) == 64u);

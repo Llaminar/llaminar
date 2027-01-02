@@ -151,30 +151,32 @@ namespace llaminar2::moe_node_local_route_device
 
     /**
      * @brief Wait until the root has consumed the producer's prior payload.
+     * @param launch Immutable lane, source bank and ownership ledger.
+     * @return On thread zero, whether the lane may publish its next epoch. Every other
+     *         thread returns false. A refused lane has already been aborted on both ends.
      *
-     * Block-coalesces the 64-byte control cache line into one PCIe read before
-     * thread zero owns the dynamic epoch decision.
+     * Exactly one block may call this, with all of its threads: it coalesces the
+     * 64-byte control cache line into one PCIe read before thread zero owns the
+     * dynamic epoch decision.
      */
-    static __global__ void beginRoutePublishKernel(
-        MoENodeLocalRoutePublishLaunch launch)
+    __device__ __forceinline__ bool acquireRoutePublication(
+        const MoENodeLocalRoutePublishLaunch &launch)
     {
-        if (blockIdx.x != 0u)
-            return;
         auto lane = launch.lane;
         if (!launch.valid())
         {
             if (threadIdx.x == 0u)
                 abortLane(lane, MoENodeLocalRouteExchangeCode::InvalidControl, 0u);
-            return;
+            return false;
         }
         const auto initial =
             moe_activation_packet_device::snapshotPeerPublishedBlock(lane.control);
         if (threadIdx.x != 0u)
-            return;
+            return false;
         if (!validControlSnapshot(initial, lane))
         {
             abortLane(lane, MoENodeLocalRouteExchangeCode::InvalidControl, 0u);
-            return;
+            return false;
         }
         const std::uint64_t produced = initial.produced_epoch;
         std::uint64_t consumed = initial.consumed_epoch;
@@ -183,13 +185,14 @@ namespace llaminar2::moe_node_local_route_device
             laneAbortedSnapshot(initial))
         {
             abortLane(lane, MoENodeLocalRouteExchangeCode::PeerAborted, produced);
-            return;
+            return false;
         }
         if (produced == consumed)
         {
-            if (produced + 1u == kMoENodeLocalRouteExchangeAbortEpoch)
-                abortLane(lane, MoENodeLocalRouteExchangeCode::EpochOverflow, produced);
-            return;
+            if (produced + 1u != kMoENodeLocalRouteExchangeAbortEpoch)
+                return true;
+            abortLane(lane, MoENodeLocalRouteExchangeCode::EpochOverflow, produced);
+            return false;
         }
         while (true)
         {
@@ -197,18 +200,19 @@ namespace llaminar2::moe_node_local_route_device
             if (consumed == kMoENodeLocalRouteExchangeAbortEpoch)
             {
                 abortLane(lane, MoENodeLocalRouteExchangeCode::PeerAborted, produced);
-                return;
+                return false;
             }
             if (produced == consumed)
             {
-                if (produced + 1u == kMoENodeLocalRouteExchangeAbortEpoch)
-                    abortLane(lane, MoENodeLocalRouteExchangeCode::EpochOverflow, produced);
-                return;
+                if (produced + 1u != kMoENodeLocalRouteExchangeAbortEpoch)
+                    return true;
+                abortLane(lane, MoENodeLocalRouteExchangeCode::EpochOverflow, produced);
+                return false;
             }
             if (laneAborted(lane))
             {
                 abortLane(lane, MoENodeLocalRouteExchangeCode::PeerAborted, produced);
-                return;
+                return false;
             }
 #if defined(__CUDA_ARCH__)
             __nanosleep(64u);
@@ -216,6 +220,14 @@ namespace llaminar2::moe_node_local_route_device
             __builtin_amdgcn_s_sleep(1u);
 #endif
         }
+    }
+
+    /** @brief Separately scheduled acquisition before an uncounted multi-block payload. */
+    static __global__ void beginRoutePublishKernel(
+        MoENodeLocalRoutePublishLaunch launch)
+    {
+        if (blockIdx.x == 0u)
+            (void)acquireRoutePublication(launch);
     }
 
     /**
@@ -654,11 +666,17 @@ namespace llaminar2::moe_node_local_route_device
         });
     }
 
-    /** @brief Release the complete sparse payload as one monotonic epoch. */
-    static __global__ void finishRoutePublishKernel(
-        MoENodeLocalRoutePublishLaunch launch)
+    /**
+     * @brief Release the complete sparse payload as one monotonic epoch.
+     * @param launch Immutable lane whose prior epoch acquireRoutePublication() acquired.
+     *
+     * Exactly one block may call this, with all of its threads, after every payload
+     * block has completed or joined a grid barrier. An aborted lane stays aborted.
+     */
+    __device__ __forceinline__ void releaseRoutePublication(
+        const MoENodeLocalRoutePublishLaunch &launch)
     {
-        if (blockIdx.x != 0u || !launch.valid())
+        if (!launch.valid())
             return;
         const auto snap =
             moe_activation_packet_device::snapshotPeerPublishedBlock(launch.lane.control);
@@ -673,6 +691,14 @@ namespace llaminar2::moe_node_local_route_device
         __threadfence_system();
         storeSystemRelease64(
             &launch.lane.control->produced_epoch, next_epoch);
+    }
+
+    /** @brief Separately scheduled release behind an uncounted multi-block payload. */
+    static __global__ void finishRoutePublishKernel(
+        MoENodeLocalRoutePublishLaunch launch)
+    {
+        if (blockIdx.x == 0u)
+            releaseRoutePublication(launch);
     }
 
     /**

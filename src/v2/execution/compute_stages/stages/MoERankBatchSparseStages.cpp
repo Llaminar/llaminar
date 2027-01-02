@@ -632,6 +632,7 @@ namespace llaminar2
                 return false;
             }
 
+            // A captured ticket holds hidden rows only for tokens with a CPU route. Read no other row of it.
             const float *hidden = ticket ? ticket->hidden_rows_fp32
                                          : params_.hidden->data();
             const int logical_seq_len =

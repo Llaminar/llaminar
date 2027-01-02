@@ -441,7 +441,7 @@ namespace llaminar2
             else if (normalized_key == "migration_payoff_horizon_tokens")
             {
                 config.moe_rebalance.migration_payoff_horizon_tokens =
-                    parsePositiveUint64Value(
+                    parseNonNegativeUint64Value(
                         value,
                         "moe.migration_payoff_horizon_tokens");
             }
@@ -1452,6 +1452,28 @@ namespace llaminar2
                 c.*member = *parsed;
             };
         }
+
+        /** Parsers start with this value, which no user can enter, and settle it once the tiers are known. */
+        constexpr std::uint32_t kTransferSlotsNotGiven = 0u;
+
+        /**
+         * @brief Choose the movement capacity that the user did not give.
+         *
+         * Runs after parsing, so memory planning and the runtime see one final number.
+         */
+        void settleMovementCapacity(OrchestrationConfig &config)
+        {
+            auto &slots = config.moe_rebalance.migration_transfer_slots;
+            if (slots != kTransferSlotsNotGiven)
+                return;
+            bool cpu = false, gpu = false;
+            if (const auto &plan = config.moe_routed_expert_plan; plan && plan->enabled)
+                for (const auto &domain : plan->domains)
+                    for (const auto &participant : domain.participants)
+                        (participant.isCPU() ? cpu : gpu) = true;
+            slots = cpu && gpu ? moe_rebalance_policy::kDefaultMixedTierMigrationTransferSlots
+                               : moe_rebalance_policy::kDefaultMigrationTransferSlots;
+        }
     } // namespace
 
     CliSpec<OrchestrationConfig> OrchestrationConfigParser::buildSpec()
@@ -2267,16 +2289,16 @@ namespace llaminar2
             .category = "MoE Configuration",
             .value_label = "<tokens>",
             .description =
-                std::string(
-                    "Expected routed-token residency lifetime used to amortize measured expert migration cost (default: ") +
+                "Tokens over which an expert move must pay off. 0 derives this, the gain and the cost of moving from "
+                "completed inference steps (default: 0). Placements without CPU experts use " +
                 std::to_string(
                     moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens) +
-                ")",
+                " instead of 0",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
                     c.moe_rebalance.migration_payoff_horizon_tokens =
-                        parsePositiveUint64Value(
+                        parseNonNegativeUint64Value(
                             v,
                             "--moe-migration-payoff-horizon-tokens");
                 }),
@@ -2290,7 +2312,10 @@ namespace llaminar2
                     "Preallocated expert-migration staging/event/command slots (default: ") +
                 std::to_string(
                     moe_rebalance_policy::kDefaultMigrationTransferSlots) +
-                ")",
+                ", or " +
+                std::to_string(
+                    moe_rebalance_policy::kDefaultMixedTierMigrationTransferSlots) +
+                " when expert tiers are declared on GPUs and CPUs)",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
@@ -4093,7 +4118,9 @@ namespace llaminar2
         // First pass: if --config <path> was supplied, load the YAML file as
         // the base config. The second pass (full CLI parse) will override any
         // individual fields specified on the command line.
+        // A loaded file settles its own movement capacity.
         OrchestrationConfig config;
+        config.moe_rebalance.migration_transfer_slots = kTransferSlotsNotGiven;
         for (size_t i = 0; i < args.size(); ++i)
         {
             if (args[i] == "--config" && i + 1 < args.size())
@@ -4132,6 +4159,8 @@ namespace llaminar2
         {
             throw std::invalid_argument(formatMoERoutedExpertPlacementValidationErrors(normalize_errors));
         }
+
+        settleMovementCapacity(config);
 
         auto overlay_errors = validateMoERoutedExpertPlacementConfig(config);
         if (!overlay_errors.empty())
@@ -4180,6 +4209,7 @@ namespace llaminar2
             return config;
         }
         OrchestrationConfig config;
+        config.moe_rebalance.migration_transfer_slots = kTransferSlotsNotGiven;
 
         parseMoERoutedExpertPlacementYamlBlock(yaml, config);
 
@@ -4587,7 +4617,7 @@ namespace llaminar2
             else if (normalized_key == "moe_migration_payoff_horizon_tokens")
             {
                 config.moe_rebalance.migration_payoff_horizon_tokens =
-                    parsePositiveUint64Value(
+                    parseNonNegativeUint64Value(
                         value,
                         "moe_migration_payoff_horizon_tokens");
             }
@@ -4779,6 +4809,7 @@ namespace llaminar2
         {
             throw std::invalid_argument(formatMoERoutedExpertPlacementValidationErrors(normalize_errors));
         }
+        settleMovementCapacity(config);
 
         config.ngram_table_policy.validate();
         publishOrchestrationStartupPolicy(config);

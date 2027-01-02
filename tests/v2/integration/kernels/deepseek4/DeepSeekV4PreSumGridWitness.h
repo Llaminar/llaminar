@@ -37,6 +37,7 @@ namespace llaminar2::deepseek4::cuda::test_detail
                 CUDA_OK(cudaFuncGetName(&entryName, params.func));
                 const std::string_view name(entryName);
                 if (name.contains(selector)) { ++selectors; continue; }
+                if (name.contains("publishSubmittedGrid")) continue; // A third role that already is a probe.
                 const bool pre = name.contains(preEntry);
                 ASSERT_NE(pre, isPost(name)) << name;
                 if (pre) ++pres; else ++posts;

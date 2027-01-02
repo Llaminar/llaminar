@@ -2372,9 +2372,11 @@ namespace llaminar2
                             .model_metadata = metadata,
                             .economy_policy =
                                 MoEOverlayMigrationEconomyPolicy{
+                                    // Device-resident controllers cannot observe step times.
                                     .payoff_horizon_tokens =
-                                        config_.moe_rebalance
-                                            .migration_payoff_horizon_tokens,
+                                        config_.moe_rebalance.migration_payoff_horizon_tokens != 0u
+                                            ? config_.moe_rebalance.migration_payoff_horizon_tokens
+                                            : moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens,
                                 },
                             .production_topology = production_topology,
                             .prepared_target_service_plan = prepared_target_service_plan,
@@ -5007,6 +5009,25 @@ namespace llaminar2
                         "Continuation retired-prefill progress exceeds the typed command sideband";
                 }
                 return false;
+            };
+        }
+
+        else if (config_.moe_rebalance.mode ==
+                     MoERebalanceRuntimeMode::Dynamic &&
+                 moe_expert_overlay_maintenance_service_ &&
+                 local_rank == source_rank)
+        {
+            /* A prompt of many chunks runs for seconds. The host authority prices movement from step times,
+             * so it needs the end of each chunk, not only the end of the prompt. */
+            retired_prefill_progress_sink =
+                [this](std::uint64_t completed_tokens, std::string *error) -> bool
+            {
+                if (error) error->clear();
+                host_retired_prefill_tokens_.fetch_add(completed_tokens, std::memory_order_acq_rel);
+                moe_expert_overlay_maintenance_service_->notifyInferenceProgress({
+                    .phase = MoEOverlayInferenceProgressPhase::Prefill,
+                    .completed_logical_tokens = completed_tokens});
+                return true;
             };
         }
 

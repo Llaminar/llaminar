@@ -210,6 +210,10 @@ namespace llaminar2
          * certification quarantine and must not schedule a live-bank probe. */
         if (config_.authority->optimizationDemandActive())
         {
+            config_.authority->movementPace().completeStep(
+                progress.phase == MoEOverlayInferenceProgressPhase::Prefill
+                    ? ExpertHistogramSource::PrefillChunk : ExpertHistogramSource::DecodeToken,
+                progress.completed_logical_tokens, moeOverlaySteadyNanoseconds());
             saturatingAtomicAdd(
                 inference_progress_tokens_,
                 progress.completed_logical_tokens);
@@ -990,6 +994,11 @@ namespace llaminar2
         const bool dynamic = config_.authority->migrationEnabled();
         if (dynamic)
         {
+            if (config_.authority->movementPace().needsUndisturbedStep())
+            {
+                state_.store(MoEOverlayMaintenanceState::Waiting, std::memory_order_release);
+                return;
+            }
             const auto window_result = progressAuthoritativeHistogramWindow();
             if (window_result.progress == MoEOverlayHistogramWindowProgress::Pending)
             {
@@ -1024,6 +1033,11 @@ namespace llaminar2
         auto &publisher = *config_.proposal_publisher;
         if (publisher.isCoordinator() && !proposal_exchange_active_)
         {
+            if (config_.authority->movementPace().needsUndisturbedStep())
+            {
+                state_.store(MoEOverlayMaintenanceState::Waiting, std::memory_order_release);
+                return;
+            }
             const auto window_result =
                 progressAuthoritativeHistogramWindow();
             if (window_result.progress == MoEOverlayHistogramWindowProgress::Pending)
@@ -1080,7 +1094,12 @@ namespace llaminar2
                         : std::string{"disabled"})
                 << " projected_net_benefit_ns="
                 << retained_transaction_.economy
-                       .projected_net_benefit_ns);
+                       .projected_net_benefit_ns
+                << " projected_cost_ns="
+                << retained_transaction_.economy.projected_inference_interference_ns
+                << " horizon_tokens=" << retained_transaction_.economy.payoff_horizon_tokens
+                << " cost_source="
+                << (config_.authority->movementPace().pace().cost_measured ? "measured_steps" : "calibrated_transfer"));
             return;
         }
 
@@ -1303,6 +1322,7 @@ namespace llaminar2
         case MoEOverlayResidencyApplyStatus::Started:
             retained_transaction_state_ =
                 MoEOverlayRetainedTransactionState::Active;
+            config_.authority->movementPace().beginWave();
             waves_started_.fetch_add(1, std::memory_order_relaxed);
             recordPerfCounter("maintenance_waves_started");
             state_.store(
@@ -1390,6 +1410,8 @@ namespace llaminar2
                 std::memory_order_release);
             return;
         case MoEOverlayResidencyApplyStatus::Published:
+            config_.authority->movementPace().endWave(
+                retained_transaction_.economy.projected_transfer_and_repack_ns);
             if ((!config_.proposal_publisher || config_.proposal_publisher->isCoordinator()) &&
                 !shutdown_requested_.load(std::memory_order_acquire) && healthy() &&
                 retained_transaction_.purpose == MoEOverlayResidencyTransactionPurpose::PlacementChange &&
@@ -1416,6 +1438,7 @@ namespace llaminar2
                 std::memory_order_release);
             return;
         case MoEOverlayResidencyApplyStatus::Deferred:
+            config_.authority->movementPace().endWave(0u);
             retained_transaction_state_ =
                 MoEOverlayRetainedTransactionState::ReadyToStage;
             deferred_attempts_.fetch_add(1, std::memory_order_relaxed);

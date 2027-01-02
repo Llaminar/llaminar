@@ -801,11 +801,12 @@ namespace llaminar2
             throw std::logic_error(
                 "ExpertOverlay economy composer returned incomplete certified profiles");
         }
-        // Track 100: when caller leaves token_period_ns == 0 on certified production
-        // profiles, derive a strictly conservative decode token period from calibrated
-        // per-layer decode service costs (floored at 1 ms) so async lag pricing activates
-        // symmetrically across both DetachedDeviceAuthority and ResidencyAuthority.
-        if (profiles.policy.token_period_ns == 0u && profiles.service)
+        // Track 100: a device-resident controller has no timing of real steps. When the caller
+        // leaves token_period_ns == 0, derive a strictly conservative decode token period from
+        // calibrated per-layer decode service costs (floored at 1 ms) to activate its async lag
+        // pricing. The host authority observes real steps instead (MoEOverlayMovementPace.h).
+        if (config_.target == MoEOverlayEconomyCertificationTarget::DetachedDeviceAuthority &&
+            profiles.policy.token_period_ns == 0u && profiles.service)
         {
             std::map<int, std::uint64_t> min_decode_ns_by_layer;
             for (const auto &row : profiles.service->costs)

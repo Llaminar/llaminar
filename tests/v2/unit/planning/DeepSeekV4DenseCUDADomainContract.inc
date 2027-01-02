@@ -277,7 +277,8 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAArrivalQuoteCountsOnlyItsOriginalWork
     for (auto selected : {0u, 21u, 43u})
         EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, selected, true), 88u);
     constexpr auto mapped = deepseek4::CUDARouteTransfer::MappedCohort;
-    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, mapped), 131u);
+    // The root of a mapped cohort also sizes its return and its outbound hand-over.
+    EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 43, 21, true, mapped), 174u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::FixedDecodePosition, 43, 21, true, mapped), 0u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 6, 2, true), 14u);
     EXPECT_EQ(deepseek4::denseTPCUDAArrivalSites(Phase::CountedPrefill, 1, 0, false), 3u);
