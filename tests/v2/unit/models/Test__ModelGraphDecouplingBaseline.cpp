@@ -51,6 +51,8 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
+#include "models/nemochonk/NemoChonkBufferId.h"
 
 namespace llaminar2::test
 {
@@ -297,8 +299,8 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4SchemaShardingAndArenaLayoutPinned)
     EXPECT_EQ(resolver_cfg.custom_formulas.at("dsv4_oa_width"), 32u);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("moe_top_k"), 2u);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("moe_activation_rows"), 8u);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_hc_mixes"), BufferId::DSV4_HC_MIXES);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_q"), BufferId::DSV4_Q);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_hc_mixes"), deepseek4::DSV4_HC_MIXES);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("dsv4_q"), deepseek4::DSV4_Q);
 
     const auto bytes = resolvedBufferBytes(schema, resolver_cfg);
     EXPECT_EQ(bytes.at("hidden"), 8u * 256u * sizeof(float));
@@ -370,9 +372,9 @@ TEST(ModelGraphDecouplingBaseline, NemoChonkSchemaShardingAndLiveBuffersPinned)
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_gdp_layers"), 2u);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_mqa_cache_layers"), 2u); // 1 trunk MQA + 1 MTP
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_max_seq_len"), 512u);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_streams"), BufferId::NEMOCHONK_STREAMS);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_megakernel_scratch"), BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH);
-    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_mqa_k_cache"), BufferId::NEMOCHONK_MQA_K_CACHE);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_streams"), nemochonk::NEMOCHONK_STREAMS);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_megakernel_scratch"), nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH);
+    EXPECT_EQ(resolver_cfg.buffer_name_to_id.at("nemochonk_mqa_k_cache"), nemochonk::NEMOCHONK_MQA_K_CACHE);
 
     const auto bytes = resolvedBufferBytes(schema, resolver_cfg);
     EXPECT_EQ(bytes.at("hidden"), 8u * 128u * sizeof(float));
@@ -490,14 +492,14 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4CaptureIdentityAuthenticatesScalars
                 .outputEps = output_eps,
                 .sinkhornIters = sinkhorn_iters,
                 .trunk = FloatBinding{trunk, BufferId::HIDDEN_STATE, trunk_byte_offset},
-                .mixes = FloatBinding{mixes, BufferId::DSV4_HC_MIXES},
+                .mixes = FloatBinding{mixes, deepseek4::DSV4_HC_MIXES},
                 .scale = ImmutableWeightBinding{scale_tensor},
                 .base = ImmutableWeightBinding{base},
                 .gain = ImmutableWeightBinding{gain},
                 .mixed = std::nullopt,
                 .output = FloatBinding{output, BufferId::NORMALIZED},
-                .post = FloatBinding{post, BufferId::DSV4_HC_POST},
-                .comb = FloatBinding{comb, BufferId::DSV4_HC_COMB},
+                .post = FloatBinding{post, deepseek4::DSV4_HC_POST},
+                .comb = FloatBinding{comb, deepseek4::DSV4_HC_COMB},
             },
         });
     };
@@ -536,7 +538,7 @@ TEST(ModelGraphDecouplingBaseline, DeepSeekV4CaptureIdentityAuthenticatesScalars
                 .inverse = inverse,
                 .quant = quant,
                 .positions = IntInput{IntBinding{positions, BufferId::REQUEST_POSITION_IDS}},
-                .data = FloatBinding{head_data, BufferId::DSV4_Q},
+                .data = FloatBinding{head_data, deepseek4::DSV4_Q},
             },
         });
     };

@@ -11,6 +11,7 @@
 #include "QwenSparseAttentionStage.h"
 #include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "../../../../kernels/KernelFactory.h"
 #include "../../../../tensors/Tensors.h"
@@ -57,7 +58,7 @@ template<TensorType Type>
 void QwenSparseAttentionStage::add(Qwen4ExpArenaBinding<Type> binding, std::size_t extent,
     Access access, const char *name, bool exactAlias)
 {
-    require(binding.tensor && binding.tensor->native_type() == Type && binding.buffer < BufferId::_COUNT,
+    require(binding.tensor && binding.tensor->native_type() == Type && isValidBufferId(binding.buffer),
             "QSA stage requires native typed arena bindings with canonical buffer identity");
     require(extent && extent%4 == 0 && binding.byteOffset%4 == 0 &&
             binding.byteOffset <= binding.tensor->size_bytes() && extent <= binding.tensor->size_bytes()-binding.byteOffset,
@@ -116,7 +117,7 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
         },
         [&](const SnapshotPrior& a) {
             if(a.terminalCounters)a.terminalCounters->requireFor(device());
-            require(a.traffic.buffer==BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,
+            require(a.traffic.buffer==qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,
                 "QSA prior snapshot requires its exact native traffic role");
             add(a.acceptedPartial,bytes(4,128),Access::Input,"accepted_partial");
             addTransactionPrior(a.output,Access::Output);
@@ -146,7 +147,7 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
             add(a.pooledKeys,bytes(a.blockCapacity,128),Access::Output,"pooled_keys");
             if (a.pooledKeysQ8) {
                 require(qwen4exp::supportsQwenSparseQ8Screening(device().type) &&
-                        a.pooledKeysQ8->buffer == BufferId::QFN_QSA_POOLED_KEYS_Q8 &&
+                        a.pooledKeysQ8->buffer == qwen4exp::QFN_QSA_POOLED_KEYS_Q8 &&
                         a.pooledKeysQ8->byteOffset % alignof(qwen4exp::QwenSparsePoolQ8Record) == 0,
                     "QSA indexer Q8 pool sidecar requires a Phase 2A Q8-capable backend and aligned QFN_QSA_POOLED_KEYS_Q8 binding");
                 const auto q8PoolBytes = bytes(a.blockCapacity, sizeof(qwen4exp::QwenSparsePoolQ8Record) / 4);
@@ -155,7 +156,7 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
             }
             if (a.queryQ8Meta) {
                 require(qwen4exp::supportsQwenSparseQ8Screening(device().type) && a.pooledKeysQ8.has_value() &&
-                        a.queryQ8Meta->buffer == BufferId::QFN_QSA_QUERY_Q8_META &&
+                        a.queryQ8Meta->buffer == qwen4exp::QFN_QSA_QUERY_Q8_META &&
                         a.queryQ8Meta->byteOffset % alignof(qwen4exp::QwenSparseQueryQ8Meta) == 0,
                     "QSA indexer Q8 query metadata requires a Phase 2A Q8-capable backend, paired Q8 pool sidecar, and 16B-aligned QFN_QSA_QUERY_Q8_META");
                 if (!noRanking)
@@ -241,9 +242,9 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
             acceptedPublicationOutputs_[0] = {
                 a.priorPartial.buffer, BufferAccess::WRITE, "FP32", false};
             if(a.terminalCounters)a.terminalCounters->requireRequest(device(),a.requestIndex);
-            require(a.rawKey.buffer==BufferId::QFN_QSA_RAW_KEY &&
-                a.retainedRawKey.buffer==BufferId::QFN_QSA_CANDIDATE_RAW_KEYS &&
-                a.copiedBytes.buffer==BufferId::QFN_QSA_CANDIDATE_COPY_BYTES,
+            require(a.rawKey.buffer==qwen4exp::QFN_QSA_RAW_KEY &&
+                a.retainedRawKey.buffer==qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS &&
+                a.copiedBytes.buffer==qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES,
                 "QSA candidate retention requires exact raw, retained and SparseMTP byte-counter roles");
             require(a.copiedBytes.byteOffset%alignof(std::uint64_t)==0,
                 "QSA candidate retention byte observation requires UINT64 alignment");
@@ -323,7 +324,7 @@ bool QwenSparseAttentionStage::transitionGraphCaptureActivity(
 
 void QwenSparseAttentionStage::addTransactionPrior(QwenSparseTransactionPriorBinding binding,Access access)
 {
-    require(binding.storage.buffer==BufferId::QFN_QSA_TRANSACTION_PRIOR &&
+    require(binding.storage.buffer==qwen4exp::QFN_QSA_TRANSACTION_PRIOR &&
         binding.storage.byteOffset%alignof(qwen4exp::QwenSparseTransactionPrior)==0,
         "QSA immutable transaction prior requires its exact aligned packed role");
     if(access==Access::Input)require(params_.replay.tensor==binding.storage.tensor &&

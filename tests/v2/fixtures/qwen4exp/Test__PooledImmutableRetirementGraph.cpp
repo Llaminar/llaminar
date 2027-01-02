@@ -8,13 +8,14 @@
  */
 #include "PooledImmutableOriginalProgramReplay.h"
 #include "execution/qwen4exp/PooledImmutableParticipantRetirementGraph.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 /** @return Actual source→publication→Read/output descriptor under original ordered owners. */
 PooledImmutableReadCompletion retirementRead(SourceGraphCase& c){
     const auto source=appendPooledSourceCoordinatorMembers(c.graph,c.arena,c.sourceMembers,c.boundary,c.coordCode,*c.control,c.complete.last,"source",c.mixedVictim?&*c.mixedVictim:nullptr);
     const auto ready=appendPooledPublicationCoordinator(c.graph,c.arena,source,publicationMembers(c),c.coordCode,"publication");
     std::vector<q::PooledImmutableReadParticipant> members;for(size_t i=0;i<c.owners.size();++i){if(i==c.localCoordinate)members.emplace_back(c.localBinding);else members.emplace_back(q::PooledImmutableCapturedReadWave::bind(std::get<std::shared_ptr<const q::PooledImmutableCapturedPublicationWave>>(ready.owners[i]),c.memory));}
-    return appendPooledReadCoordinator(c.graph,c.arena,ready,members,{c.readOutput,BufferId::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)},"reads","actual_output");
+    return appendPooledReadCoordinator(c.graph,c.arena,ready,members,{c.readOutput,qwen4exp::QFN_PLE_EMBEDDING,0,16*160*sizeof(float)},"reads","actual_output");
 }
 /** @return Actual local binding or original remote retirement holder; never a replacement/root copy. */
 std::vector<q::PooledImmutableRetirementParticipant> retirementMembers(SourceGraphCase& c,const PooledImmutableReadCompletion& read){

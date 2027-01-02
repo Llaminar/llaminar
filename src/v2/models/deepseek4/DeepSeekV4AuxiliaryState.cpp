@@ -10,6 +10,7 @@
  * prefix-cache I/O boundary, not an execution hot path.
  */
 #include "DeepSeekV4AuxiliaryState.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "../../backends/BackendManager.h"
 #include "../../backends/ExplicitGPUStream.h"
@@ -62,17 +63,17 @@ DeepSeekV4AuxiliaryState::DeepSeekV4AuxiliaryState(Params params) : params_(std:
         const auto &l = g.layers[i];
         require(bank.layer >= 0 && (i == 0 || bank.layer > params_.layers[i - 1].layer),
                 "DeepSeek-V4 auxiliary layers must be unique and ascending");
-        view(bank.ring, static_cast<std::size_t>(g.window) * g.kvEntryBytes, BufferId::DSV4_RAW_RING);
+        view(bank.ring, static_cast<std::size_t>(g.window) * g.kvEntryBytes, deepseek4::DSV4_RAW_RING);
         if (l.ratio == 0) continue;
         const std::size_t state = static_cast<std::size_t>(2 * l.ratio) * l.compressorWidth * sizeof(float);
-        view(bank.compKV, state, BufferId::DSV4_COMP_RING_KV);
-        view(bank.compScore, state, BufferId::DSV4_COMP_RING_SCORE);
-        view(bank.compPool, poolCapacity(g, l.ratio) * g.kvEntryBytes, BufferId::DSV4_COMP_POOL);
+        view(bank.compKV, state, deepseek4::DSV4_COMP_RING_KV);
+        view(bank.compScore, state, deepseek4::DSV4_COMP_RING_SCORE);
+        view(bank.compPool, poolCapacity(g, l.ratio) * g.kvEntryBytes, deepseek4::DSV4_COMP_POOL);
         if (l.ratio != 4) continue;
         const std::size_t indexerState = std::size_t{8} * l.indexerWidth * sizeof(float);
-        view(bank.idxKV, indexerState, BufferId::DSV4_IDX_RING_KV);
-        view(bank.idxScore, indexerState, BufferId::DSV4_IDX_RING_SCORE);
-        view(bank.idxPool, poolCapacity(g, 4) * g.indexerEntryBytes, BufferId::DSV4_IDX_POOL);
+        view(bank.idxKV, indexerState, deepseek4::DSV4_IDX_RING_KV);
+        view(bank.idxScore, indexerState, deepseek4::DSV4_IDX_RING_SCORE);
+        view(bank.idxPool, poolCapacity(g, 4) * g.indexerEntryBytes, deepseek4::DSV4_IDX_POOL);
     }
 }
 

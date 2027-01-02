@@ -2501,6 +2501,9 @@ namespace llaminar2
                 }
             } });
 
+        state_.reset_zero_extension_buffers =
+            graph_builder_ ? graph_builder_->resetZeroExtensionBufferIds() : std::vector<BufferId>{};
+
         // Delegate core activation root authentication to the graph builder's
         // typed contract so fragmented per-op graphs and persistent megakernel
         // graphs each validate their exact live roots without placeholder slots.

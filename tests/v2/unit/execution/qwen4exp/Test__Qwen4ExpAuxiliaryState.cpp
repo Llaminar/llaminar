@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace
 {
@@ -34,13 +35,13 @@ struct AuxiliaryFixture
         Qwen4ExpAuxiliaryState::Params params{.cache=*cache,.device=DeviceId::cpu(),.requestCapacity=2,.eosToken=42};
         for(int request=0;request<2;++request) {
             params.sparseLayers.push_back({0,0,request,16,
-                {pools,BufferId::QFN_QSA_POOLED_KEYS,std::size_t(request)*4*128*4},
-                {partials,BufferId::QFN_QSA_PARTIAL_KEYS,std::size_t(request)*4*128*4}});
+                {pools,qwen4exp::QFN_QSA_POOLED_KEYS,std::size_t(request)*4*128*4},
+                {partials,qwen4exp::QFN_QSA_PARTIAL_KEYS,std::size_t(request)*4*128*4}});
             params.pleHistories.push_back({1,1,request,8,
-                {tokens,BufferId::QFN_PLE_TOKEN_HISTORY,std::size_t(request)*16},
-                {tokens,BufferId::QFN_PLE_TOKEN_HISTORY,std::size_t(request)*16+8},
-                {convolution,BufferId::QFN_PLE_CONV_HISTORY,std::size_t(request)*18*8*4},
-                {convolution,BufferId::QFN_PLE_CONV_HISTORY,std::size_t(request)*18*8*4+9*8*4}});
+                {tokens,qwen4exp::QFN_PLE_TOKEN_HISTORY,std::size_t(request)*16},
+                {tokens,qwen4exp::QFN_PLE_TOKEN_HISTORY,std::size_t(request)*16+8},
+                {convolution,qwen4exp::QFN_PLE_CONV_HISTORY,std::size_t(request)*18*8*4},
+                {convolution,qwen4exp::QFN_PLE_CONV_HISTORY,std::size_t(request)*18*8*4+9*8*4}});
         }
         std::fill_n(pools.mutable_data(),pools.numel(),-77.0f);
         auto state=std::make_unique<Qwen4ExpAuxiliaryState>(std::move(params));owner=state.get();

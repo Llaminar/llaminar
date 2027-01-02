@@ -2958,7 +2958,13 @@ namespace llaminar2
         mtp_verifier_position_ids_dev_ = nullptr;
         mtp_verifier_request_lengths_dev_ = nullptr;
 
-        // Create BufferArena with config
+        // Create BufferArena sized once for core + model-private BufferIds
+        if (graph_builder_)
+        {
+            arena_config.model_private_buffer_count = graph_builder_->modelPrivateBufferCount();
+            const auto names = graph_builder_->modelPrivateBufferNames();
+            arena_config.model_buffer_names.assign(names.begin(), names.end());
+        }
         arena_ = std::make_unique<BufferArena>(arena_config);
 
         // Admission and allocation resolve one physical root inventory. Alias
@@ -2979,7 +2985,7 @@ namespace llaminar2
             if (!arena_->registerBuffer(entry.id, entry.descriptor))
                 throw std::logic_error("Graph arena failed to register declared root: " + entry.descriptor.name);
             LOG_DEBUG("[DeviceGraphOrchestrator] Registered arena root: '" << entry.descriptor.name
-                << "' -> " << bufferIdName(entry.id) << " [" << arena_->getRows(entry.id)
+                << "' -> " << arena_->bufferName(entry.id) << " [" << arena_->getRows(entry.id)
                 << "x" << arena_->getCols(entry.id) << "]");
         }
         if (const auto &rows = config.deepseek_v4_serving_rows)

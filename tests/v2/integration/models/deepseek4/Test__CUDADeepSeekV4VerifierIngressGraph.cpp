@@ -37,6 +37,7 @@
 #include <fstream>
 #include <span>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::test
 {
@@ -85,17 +86,17 @@ void verifyIngress()
     ASSERT_NE(meta, nullptr);
     ASSERT_EQ(meta->dimensions, (std::vector<std::size_t>{cols, hidden}));
     constexpr auto normalized = BufferId::NORMALIZED;
-    constexpr auto control = BufferId::DSV4_COMP_KV;
-    constexpr auto frontierId = BufferId::DSPARK_POSITIONS;
-    constexpr auto queryId = BufferId::DSV4_Q, outputId = BufferId::DSV4_ATTN, keyId = BufferId::K_PROJ;
-    constexpr auto rawId = BufferId::DSV4_RAW_RING, compPoolId = BufferId::DSV4_COMP_POOL;
-    constexpr auto carryKVId = BufferId::DSV4_COMP_RING_KV, carryScoreId = BufferId::DSV4_COMP_RING_SCORE;
-    constexpr auto scoreId = BufferId::DSV4_COMP_SCORE, serialPartialId = BufferId::DSV4_ATTN_PARTIAL;
-    constexpr auto lowQId = BufferId::DSV4_QR, lowOutId = BufferId::DSV4_OA, projectedId = BufferId::ATTN_PROJ;
-    constexpr auto idxQueryId = BufferId::DSV4_IDX_Q, idxWeightsId = BufferId::DSV4_IDX_W;
-    constexpr auto idxKVId = BufferId::DSV4_IDX_KV, idxGateId = BufferId::DSV4_IDX_SCORE;
-    constexpr auto idxCarryKVId = BufferId::DSV4_IDX_RING_KV, idxCarryScoreId = BufferId::DSV4_IDX_RING_SCORE;
-    constexpr auto idxPoolId = BufferId::DSV4_IDX_POOL, idxScoresId = BufferId::DSV4_IDX_SCORES, serialIDs = BufferId::DSV4_IDX_SELECTED;
+    constexpr auto control = deepseek4::DSV4_COMP_KV;
+    constexpr auto frontierId = deepseek4::DSPARK_POSITIONS;
+    constexpr auto queryId = deepseek4::DSV4_Q, outputId = deepseek4::DSV4_ATTN, keyId = BufferId::K_PROJ;
+    constexpr auto rawId = deepseek4::DSV4_RAW_RING, compPoolId = deepseek4::DSV4_COMP_POOL;
+    constexpr auto carryKVId = deepseek4::DSV4_COMP_RING_KV, carryScoreId = deepseek4::DSV4_COMP_RING_SCORE;
+    constexpr auto scoreId = deepseek4::DSV4_COMP_SCORE, serialPartialId = deepseek4::DSV4_ATTN_PARTIAL;
+    constexpr auto lowQId = deepseek4::DSV4_QR, lowOutId = deepseek4::DSV4_OA, projectedId = BufferId::ATTN_PROJ;
+    constexpr auto idxQueryId = deepseek4::DSV4_IDX_Q, idxWeightsId = deepseek4::DSV4_IDX_W;
+    constexpr auto idxKVId = deepseek4::DSV4_IDX_KV, idxGateId = deepseek4::DSV4_IDX_SCORE;
+    constexpr auto idxCarryKVId = deepseek4::DSV4_IDX_RING_KV, idxCarryScoreId = deepseek4::DSV4_IDX_RING_SCORE;
+    constexpr auto idxPoolId = deepseek4::DSV4_IDX_POOL, idxScoresId = deepseek4::DSV4_IDX_SCORES, serialIDs = deepseek4::DSV4_IDX_SELECTED;
     const PackedKVEntryFormat format{model.headDim(), model.ropeDim()};
     const CompressorGeometry compression{policy.ratio, model.headDim(), context / policy.ratio, CompressedStream::Attention, model.ropeDim()};
     const PackedIndexerKeyFormat idxFormat{model.indexerHeadDim()};
@@ -107,20 +108,20 @@ void verifyIngress()
     const auto idxQueryCols = static_cast<std::size_t>(model.indexerHeads()) * model.indexerHeadDim();
     const auto f32 = BufferTensorType::FP32, i32 = BufferTensorType::INT32;
     std::vector<GraphArenaStorageEntry> roots(layout.entries().begin(), layout.entries().end());
-    roots.push_back({normalized, {.name = bufferIdName(normalized), .role = BufferRole::INPUT,
+    roots.push_back({normalized, {.name = deepseek4::bufferIdName(normalized), .role = BufferRole::INPUT,
         .shape = {maxRows, hidden}, .tensor_type = BufferTensorType::FP32, .device = device}});
-    roots.push_back({control, {.name = bufferIdName(control), .role = BufferRole::OUTPUT,
+    roots.push_back({control, {.name = deepseek4::bufferIdName(control), .role = BufferRole::OUTPUT,
         .shape = {1, cols}, .tensor_type = BufferTensorType::FP32, .device = device}});
     const auto root = [&](BufferId id, std::size_t rows, std::size_t columns, BufferTensorType type) {
-        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INOUT,
+        roots.push_back({id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::INOUT,
             .shape = {rows, columns}, .tensor_type = type, .device = device}});
     };
     root(frontierId, 1, width, i32);
     const auto branches = model.hcMult();
     root(BufferId::HIDDEN_STATE, maxRows, branches*hidden, f32);
-    root(BufferId::DSV4_HC_MIXES, maxRows, (2+branches)*branches, f32);
-    root(BufferId::DSV4_HC_POST, maxRows, branches, f32);
-    root(BufferId::DSV4_HC_COMB, maxRows, branches*branches, f32);
+    root(deepseek4::DSV4_HC_MIXES, maxRows, (2+branches)*branches, f32);
+    root(deepseek4::DSV4_HC_POST, maxRows, branches, f32);
+    root(deepseek4::DSV4_HC_COMB, maxRows, branches*branches, f32);
     if (joinedAttention)
     {
         root(queryId, maxRows, queryCols, f32);
@@ -248,9 +249,9 @@ void verifyIngress()
         ASSERT_EQ(static_cast<std::size_t>(format.headDim), hidden);
         const auto *frontier = static_cast<const std::int32_t *>(tensor(frontierId).gpu_data_ptr());
         constexpr auto trunk = BufferId::HIDDEN_STATE;
-        constexpr auto mix = BufferId::DSV4_HC_MIXES;
-        constexpr auto post = BufferId::DSV4_HC_POST;
-        constexpr auto comb = BufferId::DSV4_HC_COMB;
+        constexpr auto mix = deepseek4::DSV4_HC_MIXES;
+        constexpr auto post = deepseek4::DSV4_HC_POST;
+        constexpr auto comb = deepseek4::DSV4_HC_COMB;
         const int hc = model.hcMult();
         auto build = [&](int live) {
             ComputeGraph graph;

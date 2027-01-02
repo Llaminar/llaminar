@@ -106,7 +106,7 @@ public:
         worker(0)->submitAndWait([&]{
             boundary_=q::ImmutableLookupExecutionBoundary::createPooled(service_,q::PooledImmutableSourceGeometry::fromPlans(plans,cp,source,1),owners_,coordinator_,memory_,streams_[0]);
             PooledImmutableFactoryReplayAccess::bindOriginalPreparedWorkers(*boundary_->pooledStorage(),session_->source());
-            const std::array roles{BufferId::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,BufferId::QFN_PLE_EMBEDDING,BufferId::MTP_GENERATION_RESPONSE_TOKENS};
+            const std::array roles{qwen4exp::QFN_NGRAM_ROW_IDS,BufferId::PREFILL_CHUNK_GEOMETRY,BufferId::MTP_GENERATION_CONTROL,qwen4exp::QFN_PLE_EMBEDDING,BufferId::MTP_GENERATION_RESPONSE_TOKENS};
             for(std::size_t i=0;i<roles.size();++i){std::shared_ptr<TensorBase> root(declarations[i].materialize(memory_));
                 std::memset(root->raw_mutable_data(),0,root->size_bytes());TransferEngine::prepareDeviceInput(root.get(),devices_[0],streams_[0]);TransferEngine::requireDeviceInput(root.get(),devices_[0],streams_[0]);
                 requireProvider(arenas_[0]->registerExternalBuffer(roles[i],root),"Native source activation role changed");}
@@ -143,7 +143,7 @@ public:
     /** @brief A recorded GPU first error drains all native storage work and survives response admission. */
     void failedForward(std::span<const std::uint64_t> ids){
         admit(100);const int first=static_cast<int>(sampling_math::DeviceGenerationError::InvalidInitialization);
-        const auto output=arenas_[0]->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);
+        const auto output=arenas_[0]->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);
         const auto before=observe<float>(0,output->gpu_data_ptr(),output->numel());
         prepare(ids,0,first);cohort_->launch();join();
         const auto after=observe<float>(0,output->gpu_data_ptr(),output->numel());EXPECT_EQ(before,after);
@@ -208,7 +208,7 @@ private:
     void prepare(std::span<const std::uint64_t> ids,int healthy,int error){
         file_.requireAuthored(ids);requireProvider(ids.size()<=Maximum && !(ids.size()%16),"Native source trace violates admitted head geometry");
         worker(0)->submitAndWait([&]{
-            const auto input=arenas_[0]->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS),count=arenas_[0]->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY),controller=arenas_[0]->getSharedTensor(BufferId::MTP_GENERATION_CONTROL);
+            const auto input=arenas_[0]->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS),count=arenas_[0]->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY),controller=arenas_[0]->getSharedTensor(BufferId::MTP_GENERATION_CONTROL);
             std::memset(input->raw_mutable_data(),0xff,input->size_bytes());if(!ids.empty())std::memcpy(input->raw_mutable_data(),ids.data(),ids.size_bytes());
             *static_cast<int*>(count->raw_mutable_data())=ids.size()/16;std::memset(controller->raw_mutable_data(),0,controller->size_bytes());
             static_cast<int*>(controller->raw_mutable_data())[sampling_math::kDeviceGenerationControlOk]=healthy;
@@ -251,14 +251,14 @@ private:
     void build(){
         std::optional<PooledImmutableDirectedLookupEndpoints> endpoints;
         worker(0)->submitAndWait([&]{
-            const auto ids=arenas_[0]->getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS),count=arenas_[0]->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY),output=arenas_[0]->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);
+            const auto ids=arenas_[0]->getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS),count=arenas_[0]->getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY),output=arenas_[0]->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);
             const auto& sp=boundary_->pooledStorage()->geometry().parameters();q::PooledNativeOperandSpans inputs{};
-            inputs[static_cast<std::size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,Maximum*sizeof(std::uint64_t)};
+            inputs[static_cast<std::size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,Maximum*sizeof(std::uint64_t)};
             inputs[static_cast<std::size_t>(q::PooledNativeOperand::OriginalCount)]=q::PooledNativeTensorSpan{count,BufferId::PREFILL_CHUNK_GEOMETRY,0,sizeof(int)};
-            inputs[static_cast<std::size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{boundary_->pooledStorage()->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,sp.offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),sizeof(std::uint64_t)};
+            inputs[static_cast<std::size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{boundary_->pooledStorage()->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,sp.offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),sizeof(std::uint64_t)};
             const auto rows=DeviceRowRange::deviceCounted(Maximum/16,static_cast<const int*>(count->gpu_data_ptr())).repeatEachRow(16);
             endpoints=appendPooledImmutableDirectedLookupGraph(*graphs_[0],*arenas_[0],boundary_,transport_,code(0),{rows,n::OriginalIdWidth::UInt64},inputs,*control_,
-                {output,BufferId::QFN_PLE_EMBEDDING,0,output->size_bytes()},"native_storage/source","native_storage/output");
+                {output,qwen4exp::QFN_PLE_EMBEDDING,0,output->size_bytes()},"native_storage/source","native_storage/output");
         });
         std::vector<q::PooledImmutableCohortRemote> remotes;
         for(const auto& remote:transport_->remotes()){
@@ -331,7 +331,7 @@ private:
         const auto controller=observe<int>(0,control_->row(),sampling_math::kDeviceGenerationControlCount);EXPECT_EQ(controller[sampling_math::kDeviceGenerationControlOk],healthy);EXPECT_EQ(controller[sampling_math::kDeviceGenerationControlErrorCode],0);
         std::vector<std::byte> bytes(ids.size()*file_.row_bytes);for(std::size_t i=0;i<ids.size();++i){const auto row=file_.original(ids[i]);std::memcpy(bytes.data()+i*file_.row_bytes,row.data(),row.size());}
         std::vector<float> expected(ids.size()*file_.columns);if(!ids.empty())q::decodeCPUImmutableLookupRows(file_.type,file_.columns,file_.row_bytes,bytes.data(),ids.size(),expected.data());
-        const auto output=arenas_[0]->getSharedTensor(BufferId::QFN_PLE_EMBEDDING);const auto actual=observe<float>(0,output->gpu_data_ptr(),expected.size());
+        const auto output=arenas_[0]->getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING);const auto actual=observe<float>(0,output->gpu_data_ptr(),expected.size());
         if(!expected.empty())EXPECT_EQ(std::memcmp(actual.data(),expected.data(),expected.size()*sizeof(float)),0);EXPECT_EQ(transport_->remotes().front().read->captureIdentity(),captureIdentity_);
         std::cout<<"POOLED_NATIVE_STORAGE_UNION original_rank="<<rank_<<" backend="<<devices_[0].toString()<<" native_members="<<devices_.size()<<" query_readers=1 storage_only="<<owners_.size()<<" original_ids="<<ids.size()<<" hits="<<totalHits<<" native_peer=1 mapped_payload_bytes=0 retained_capture=1\n";
         return totalHits;

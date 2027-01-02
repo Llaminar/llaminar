@@ -13,6 +13,7 @@
 #include "execution/serving/GPUServingRecurrentStateBank.h"
 #include "kernels/common/PagedBodyRecorder.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.h"
@@ -386,7 +387,7 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     {
         const float *conf = nullptr;
         if (dspark_cuda_sidecar_ && dspark_cuda_sidecar_->manifest().method() != DrafterMethod::LearnedNextN)
-            if (const auto *tensor = arena_->getTensor(BufferId::DSPARK_CONFIDENCE)) conf = at(tensor);
+            if (const auto *tensor = arena_->getTensor(deepseek4::DSPARK_CONFIDENCE)) conf = at(tensor);
         return ServingBody{body->capture, nullptr, nullptr, false, conf};
     }
     if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");

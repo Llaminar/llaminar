@@ -27,6 +27,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 /** @brief Build the actual host-only role owners and exercise native executor setup on one backend. */
@@ -42,16 +43,16 @@ void proveColdSnapshot(DeviceId device,bool noRanking=false){
         void* stream=worker.defaultStream();ASSERT_NE(stream,nullptr);
         llaminar2::test::MockMPIContext mpi;TensorFactory factory(mpi);BufferArena arena(::llaminar2::test::cpuArenaFixtureConfig(&factory));
         const auto declare=[&](BufferId role,int n,int width,const char*type){ASSERT_TRUE(arena.registerBuffer(role,n,width,type,device));};
-        declare(BufferId::QFN_QSA_QUERY,rows,512,"FP32");declare(BufferId::QFN_QSA_RAW_KEY,rows,128,"FP32");
-        declare(BufferId::QFN_QSA_PARTIAL_KEYS,4,128,"FP32");declare(BufferId::QFN_QSA_POOLED_KEYS,blocks,128,"FP32");
-        declare(BufferId::QFN_QSA_PREPARED_QUERY,rows+1,512,"FP32");declare(BufferId::QFN_QSA_SCORES,rows,blocks,"FP32");
-        declare(BufferId::QFN_QSA_SELECTED,rows,2051,"INT32");declare(BufferId::QFN_QSA_SELECTED_COUNT,rows,1,"INT32");
-        declare(BufferId::QFN_QSA_REPLAY,1,3,"INT32");ASSERT_TRUE(arena.allocate());
+        declare(qwen4exp::QFN_QSA_QUERY,rows,512,"FP32");declare(qwen4exp::QFN_QSA_RAW_KEY,rows,128,"FP32");
+        declare(qwen4exp::QFN_QSA_PARTIAL_KEYS,4,128,"FP32");declare(qwen4exp::QFN_QSA_POOLED_KEYS,blocks,128,"FP32");
+        declare(qwen4exp::QFN_QSA_PREPARED_QUERY,rows+1,512,"FP32");declare(qwen4exp::QFN_QSA_SCORES,rows,blocks,"FP32");
+        declare(qwen4exp::QFN_QSA_SELECTED,rows,2051,"INT32");declare(qwen4exp::QFN_QSA_SELECTED_COUNT,rows,1,"INT32");
+        declare(qwen4exp::QFN_QSA_REPLAY,1,3,"INT32");ASSERT_TRUE(arena.allocate());
         const auto f=[&](BufferId role)->TensorBase&{auto*value=dynamic_cast<TensorBase*>(arena.getTensor(role));if(!value)throw std::logic_error("Missing cold QSA native owner");return *value;};
-        auto& query=f(BufferId::QFN_QSA_QUERY);auto& raw=f(BufferId::QFN_QSA_RAW_KEY);auto& partial=f(BufferId::QFN_QSA_PARTIAL_KEYS);
-        auto& pools=f(BufferId::QFN_QSA_POOLED_KEYS);auto& prepared=f(BufferId::QFN_QSA_PREPARED_QUERY);
-        auto& score=f(BufferId::QFN_QSA_SCORES);auto& selected=f(BufferId::QFN_QSA_SELECTED);
-        auto& counts=f(BufferId::QFN_QSA_SELECTED_COUNT);auto& replay=f(BufferId::QFN_QSA_REPLAY);
+        auto& query=f(qwen4exp::QFN_QSA_QUERY);auto& raw=f(qwen4exp::QFN_QSA_RAW_KEY);auto& partial=f(qwen4exp::QFN_QSA_PARTIAL_KEYS);
+        auto& pools=f(qwen4exp::QFN_QSA_POOLED_KEYS);auto& prepared=f(qwen4exp::QFN_QSA_PREPARED_QUERY);
+        auto& score=f(qwen4exp::QFN_QSA_SCORES);auto& selected=f(qwen4exp::QFN_QSA_SELECTED);
+        auto& counts=f(qwen4exp::QFN_QSA_SELECTED_COUNT);auto& replay=f(qwen4exp::QFN_QSA_REPLAY);
         for(auto* tensor:{&query,&raw,&partial,&pools,&prepared,&score,&selected,&counts,&replay})EXPECT_EQ(tensor->gpu_data_ptr(),nullptr);
         std::fill_n(static_cast<float*>(query.raw_mutable_data()),query.numel(),1.f);
         for(int row=0;row<rows;++row)std::fill_n(static_cast<float*>(raw.raw_mutable_data())+row*128,128,float(row+1));
@@ -62,13 +63,13 @@ void proveColdSnapshot(DeviceId device,bool noRanking=false){
         std::fill_n(gain.mutable_data(),gain.numel(),1.f);std::fill_n(cosine.mutable_data(),cosine.numel(),1.f);
         std::fill_n(sine.mutable_data(),sine.numel(),0.f);
         constexpr std::size_t offset=512*sizeof(float);
-        Stage::Indexer operation{Float(query,BufferId::QFN_QSA_QUERY),Float(raw,BufferId::QFN_QSA_RAW_KEY),
-            Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),Float(pools,BufferId::QFN_QSA_POOLED_KEYS),Weight(gain),Weight(gain),
-            Weight(cosine),Weight(sine),Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY,offset),Float(score,BufferId::QFN_QSA_SCORES),
-            Int(selected,BufferId::QFN_QSA_SELECTED),Int(counts,BufferId::QFN_QSA_SELECTED_COUNT),blocks,positions};
+        Stage::Indexer operation{Float(query,qwen4exp::QFN_QSA_QUERY),Float(raw,qwen4exp::QFN_QSA_RAW_KEY),
+            Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS),Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS),Weight(gain),Weight(gain),
+            Weight(cosine),Weight(sine),Float(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY,offset),Float(score,qwen4exp::QFN_QSA_SCORES),
+            Int(selected,qwen4exp::QFN_QSA_SELECTED),Int(counts,qwen4exp::QFN_QSA_SELECTED_COUNT),blocks,positions};
         if (noRanking) operation.queryDemand=qwen4exp::QwenSparseQueryDemand::ProvenNoRanking;
         ComputeGraph graph;graph.addNode("layer3_qsa_indexer",std::make_unique<Stage>(Stage::Params{
-            .device_id=device,.rowCapacity=rows,.tokenCapacity=context,.replay=Int(replay,BufferId::QFN_QSA_REPLAY),
+            .device_id=device,.rowCapacity=rows,.tokenCapacity=context,.replay=Int(replay,qwen4exp::QFN_QSA_REPLAY),
             .operation=operation}),device);
         int live=rows;std::map<std::string,std::size_t>observedRows;
         DeviceGraphExecutor executor;executor.setArena(&arena);

@@ -3,6 +3,7 @@
  * @brief Compose the CUDA NextN append and proposal steps from prepared operands and the target's own stages.
  */
 #include "DeepSeekV4NextNCUDAGraph.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
@@ -60,7 +61,7 @@ void require(bool valid, const char *why)
 /** @brief One device-only arena declaration. */
 GraphArenaStorageEntry entry(B id, DeviceId device, std::size_t rows, std::size_t columns, BufferTensorType type, BufferRole role)
 {
-    return {id, {.name = std::string(bufferIdName(id)), .role = role, .shape = {rows, columns}, .tensor_type = type, .device = device}};
+    return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = role, .shape = {rows, columns}, .tensor_type = type, .device = device}};
 }
 
 /** @brief Word layout of NEXTN_ROW_TOKENS on CUDA: tokens, residual indices, then the two counts. */
@@ -176,7 +177,7 @@ public:
         auto t = arena_.getSharedTensor(id);
         const char *problem = !t ? "is not registered" : t->is_view() || t->transferStorageOwner() != t.get() ? "borrows its storage"
             : t->native_type() != type ? "has another element type" : !t->gpu_data_ptr() ? "has no device storage" : nullptr;
-        if (problem) throw std::invalid_argument(std::string("DeepSeek-V4 NextN CUDA graph: ") + bufferIdName(id) + " " + problem);
+        if (problem) throw std::invalid_argument(std::string("DeepSeek-V4 NextN CUDA graph: ") + deepseek4::bufferIdName(id) + " " + problem);
         return t;
     }
     /** @return A root this program declared, with its exact admitted shape and claim. */
@@ -523,24 +524,24 @@ std::vector<GraphArenaStorageEntry> NextNCUDAGraph::declareActivations(const Dee
     include(DSparkCUDAQKVWave::declareActivations(m, device));
     include(DSparkCUDABlockAttention::declareActivations(m, device));
     include(DSparkCUDADraftPost::declareActivations(m, device));
-    include(std::array{entry(B::DSPARK_POSITIONS, device, 1, 1, T::INT32, R::OUTPUT),
-        entry(B::DSPARK_TRUNK, device, 1, g.hcWidth, T::FP32, R::OUTPUT),
-        entry(B::DSPARK_HEAD_MIX, device, 1, g.hc, T::FP32, R::SCRATCH),
-        entry(B::DSPARK_HEAD_RAW, device, 1, hidden, T::FP32, R::SCRATCH),
-        entry(B::DSPARK_LOGITS, device, 1, vocab, T::FP32, R::SCRATCH),
-        entry(B::DSPARK_TOPK_IDS, device, 1, 2 + kSplitHeadBlocks, T::INT32, R::SCRATCH),
-        entry(B::DSPARK_TOPK_VALS, device, 1, proposalScratch(g.vocab), T::FP32, R::SCRATCH),
-        entry(B::DSPARK_CONFIDENCE, device, steps, 1, T::FP32, R::OUTPUT),
-        entry(B::DSPARK_SUPPORT, device, steps, 1, T::INT32, R::OUTPUT),
-        entry(B::DSPARK_PROPOSALS, device, steps, 1, T::INT32, R::OUTPUT),
-        entry(B::DSPARK_PROBABILITY, device, steps, 1, T::FP32, R::OUTPUT),
-        entry(B::NEXTN_ROW_TOKENS, device, 1, RowWords{m.window()}.words(), T::INT32, R::SCRATCH),
-        entry(B::NEXTN_ROW_POSITIONS, device, window, 1, T::INT32, R::SCRATCH),
-        entry(B::NEXTN_JOINT, device, window * g.hc, 2 * hidden, T::FP32, R::SCRATCH),
-        entry(B::NEXTN_CONTEXT_TRUNK, device, window, g.hcWidth, T::FP32, R::SCRATCH),
-        entry(B::NEXTN_CONTEXT_MIX, device, window, g.hc, T::FP32, R::SCRATCH),
-        entry(B::NEXTN_CONTEXT_NORM, device, window, hidden, T::FP32, R::SCRATCH),
-        entry(B::NEXTN_PENDING_RAW, device, window, record / sizeof(std::int32_t), T::INT32, R::SCRATCH)});
+    include(std::array{entry(deepseek4::DSPARK_POSITIONS, device, 1, 1, T::INT32, R::OUTPUT),
+        entry(deepseek4::DSPARK_TRUNK, device, 1, g.hcWidth, T::FP32, R::OUTPUT),
+        entry(deepseek4::DSPARK_HEAD_MIX, device, 1, g.hc, T::FP32, R::SCRATCH),
+        entry(deepseek4::DSPARK_HEAD_RAW, device, 1, hidden, T::FP32, R::SCRATCH),
+        entry(deepseek4::DSPARK_LOGITS, device, 1, vocab, T::FP32, R::SCRATCH),
+        entry(deepseek4::DSPARK_TOPK_IDS, device, 1, 2 + kSplitHeadBlocks, T::INT32, R::SCRATCH),
+        entry(deepseek4::DSPARK_TOPK_VALS, device, 1, proposalScratch(g.vocab), T::FP32, R::SCRATCH),
+        entry(deepseek4::DSPARK_CONFIDENCE, device, steps, 1, T::FP32, R::OUTPUT),
+        entry(deepseek4::DSPARK_SUPPORT, device, steps, 1, T::INT32, R::OUTPUT),
+        entry(deepseek4::DSPARK_PROPOSALS, device, steps, 1, T::INT32, R::OUTPUT),
+        entry(deepseek4::DSPARK_PROBABILITY, device, steps, 1, T::FP32, R::OUTPUT),
+        entry(deepseek4::NEXTN_ROW_TOKENS, device, 1, RowWords{m.window()}.words(), T::INT32, R::SCRATCH),
+        entry(deepseek4::NEXTN_ROW_POSITIONS, device, window, 1, T::INT32, R::SCRATCH),
+        entry(deepseek4::NEXTN_JOINT, device, window * g.hc, 2 * hidden, T::FP32, R::SCRATCH),
+        entry(deepseek4::NEXTN_CONTEXT_TRUNK, device, window, g.hcWidth, T::FP32, R::SCRATCH),
+        entry(deepseek4::NEXTN_CONTEXT_MIX, device, window, g.hc, T::FP32, R::SCRATCH),
+        entry(deepseek4::NEXTN_CONTEXT_NORM, device, window, hidden, T::FP32, R::SCRATCH),
+        entry(deepseek4::NEXTN_PENDING_RAW, device, window, record / sizeof(std::int32_t), T::INT32, R::SCRATCH)});
     return out;
 }
 
@@ -619,13 +620,13 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingPieceStage(
     const auto native = owner->target_->nativeContextPreparation();
     require(native != nullptr, "target has no CUDA memory owner");
     const Arena roots(*owner, arena, native->memory());
-    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(B::DSPARK_RING);
+    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(deepseek4::DSPARK_RING);
     const auto layout = m.contextLayout();
     require(trunk->size_bytes() >= static_cast<std::size_t>(capacity) * g.hcWidth * sizeof(float) &&
         ring->size_bytes() == layout.ringBytes(), "serving piece source does not cover its admitted rows");
-    const auto words = roots.i(B::NEXTN_ROW_TOKENS), rowPositions = roots.i(B::NEXTN_ROW_POSITIONS);
-    const auto joint = roots.f(B::NEXTN_JOINT), input = roots.f(B::NEXTN_CONTEXT_TRUNK), mix = roots.f(B::NEXTN_CONTEXT_MIX),
-        norm = roots.f(B::NEXTN_CONTEXT_NORM);
+    const auto words = roots.i(deepseek4::NEXTN_ROW_TOKENS), rowPositions = roots.i(deepseek4::NEXTN_ROW_POSITIONS);
+    const auto joint = roots.f(deepseek4::NEXTN_JOINT), input = roots.f(deepseek4::NEXTN_CONTEXT_TRUNK), mix = roots.f(deepseek4::NEXTN_CONTEXT_MIX),
+        norm = roots.f(deepseek4::NEXTN_CONTEXT_NORM);
     const auto embedding = targetEmbedding(*owner, target);
     const auto raw = [&](S role) -> TensorBase & { return *owner->stage(0, role).tensor; };
     auto &mixer = raw(S::HCAttnFn), &scale = raw(S::HCAttnScale), &base = raw(S::HCAttnBase), &gain = raw(S::AttentionNorm),
@@ -634,9 +635,9 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingPieceStage(
     Sealed sealed{.inputs = {trunk, ring}, .outputs = {words, rowPositions, joint, input, mix, norm, ring},
         .weights = {&mixer, &scale, &base, &gain, &kvGain, owner->global(G::EmbeddingNorm).tensor, owner->global(G::HiddenNorm).tensor},
         .contract = StageBufferContract::build()
-            .addInput(B::HIDDEN_STATE, "FP32").addInOut(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_ROW_TOKENS, "INT32")
-            .addOutput(B::NEXTN_ROW_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32").addOutput(B::NEXTN_CONTEXT_TRUNK, "FP32")
-            .addOutput(B::NEXTN_CONTEXT_MIX, "FP32").addOutput(B::NEXTN_CONTEXT_NORM, "FP32"),
+            .addInput(B::HIDDEN_STATE, "FP32").addInOut(deepseek4::DSPARK_RING, "INT32").addOutput(deepseek4::NEXTN_ROW_TOKENS, "INT32")
+            .addOutput(deepseek4::NEXTN_ROW_POSITIONS, "INT32").addOutput(deepseek4::NEXTN_JOINT, "FP32").addOutput(deepseek4::NEXTN_CONTEXT_TRUNK, "FP32")
+            .addOutput(deepseek4::NEXTN_CONTEXT_MIX, "FP32").addOutput(deepseek4::NEXTN_CONTEXT_NORM, "FP32"),
         .identity = {static_cast<std::uint64_t>(capacity), footprint.sites(),
             reinterpret_cast<std::uintptr_t>(count), reinterpret_cast<std::uintptr_t>(tokens),
             reinterpret_cast<std::uintptr_t>(positions), reinterpret_cast<std::uintptr_t>(seat),
@@ -709,13 +710,13 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingDecodeStage(
     const auto native = owner->target_->nativeContextPreparation();
     require(native != nullptr, "target has no CUDA memory owner");
     const Arena roots(*owner, arena, native->memory());
-    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(B::DSPARK_RING);
+    const auto trunk = roots.f(B::HIDDEN_STATE), ring = roots.i(deepseek4::DSPARK_RING);
     const auto layout = m.contextLayout();
     require(trunk->size_bytes() >= static_cast<std::size_t>(maxRows) * hcWidth * sizeof(float) &&
         ring->size_bytes() == layout.ringBytes(), "serving decode source does not cover its admitted rows");
-    const auto words = roots.i(B::NEXTN_ROW_TOKENS), rowPositions = roots.i(B::NEXTN_ROW_POSITIONS);
-    const auto joint = roots.f(B::NEXTN_JOINT), input = roots.f(B::NEXTN_CONTEXT_TRUNK), mix = roots.f(B::NEXTN_CONTEXT_MIX),
-        norm = roots.f(B::NEXTN_CONTEXT_NORM);
+    const auto words = roots.i(deepseek4::NEXTN_ROW_TOKENS), rowPositions = roots.i(deepseek4::NEXTN_ROW_POSITIONS);
+    const auto joint = roots.f(deepseek4::NEXTN_JOINT), input = roots.f(deepseek4::NEXTN_CONTEXT_TRUNK), mix = roots.f(deepseek4::NEXTN_CONTEXT_MIX),
+        norm = roots.f(deepseek4::NEXTN_CONTEXT_NORM);
     const auto embedding = targetEmbedding(*owner, target);
     const auto raw = [&](S role) -> TensorBase & { return *owner->stage(0, role).tensor; };
     auto &mixer = raw(S::HCAttnFn), &scale = raw(S::HCAttnScale), &base = raw(S::HCAttnBase), &gain = raw(S::AttentionNorm),
@@ -781,9 +782,9 @@ std::unique_ptr<IComputeStage> NextNCUDAGraph::makeServingDecodeStage(
     Sealed sealed{.inputs = {trunk, ring}, .outputs = {words, rowPositions, joint, input, mix, norm, ring},
         .weights = {&mixer, &scale, &base, &gain, &kvGain, owner->global(G::EmbeddingNorm).tensor, owner->global(G::HiddenNorm).tensor},
         .contract = StageBufferContract::build()
-            .addInput(B::HIDDEN_STATE, "FP32").addInOut(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_ROW_TOKENS, "INT32")
-            .addOutput(B::NEXTN_ROW_POSITIONS, "INT32").addOutput(B::NEXTN_JOINT, "FP32").addOutput(B::NEXTN_CONTEXT_TRUNK, "FP32")
-            .addOutput(B::NEXTN_CONTEXT_MIX, "FP32").addOutput(B::NEXTN_CONTEXT_NORM, "FP32"),
+            .addInput(B::HIDDEN_STATE, "FP32").addInOut(deepseek4::DSPARK_RING, "INT32").addOutput(deepseek4::NEXTN_ROW_TOKENS, "INT32")
+            .addOutput(deepseek4::NEXTN_ROW_POSITIONS, "INT32").addOutput(deepseek4::NEXTN_JOINT, "FP32").addOutput(deepseek4::NEXTN_CONTEXT_TRUNK, "FP32")
+            .addOutput(deepseek4::NEXTN_CONTEXT_MIX, "FP32").addOutput(deepseek4::NEXTN_CONTEXT_NORM, "FP32"),
         .identity = {static_cast<std::uint64_t>(maxRows), static_cast<std::uint64_t>(width), footprint.sites(),
             reinterpret_cast<std::uintptr_t>(window), reinterpret_cast<std::uintptr_t>(windowTokens),
             static_cast<std::uint64_t>(seatCount), reinterpret_cast<std::uintptr_t>(rings),
@@ -922,11 +923,11 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
     const auto &head = borrowedTargetTable(m, target, G::TargetOutput, device);
     auto *const sampler = getBackendFor(device);
     require(sampler != nullptr, "device has no backend");
-    const auto ring = roots.i(B::DSPARK_RING), pending = roots.i(B::NEXTN_PENDING_RAW), anchor = roots.i(B::MTP_CONDITION_TOKEN);
-    const auto words = roots.i(B::NEXTN_ROW_TOKENS), position = roots.i(B::DSPARK_POSITIONS), chosen = roots.i(B::DSPARK_PROPOSALS);
-    const auto joint = roots.f(B::NEXTN_JOINT), trunk = roots.f(B::DSPARK_TRUNK), logits = roots.f(B::DSPARK_LOGITS);
-    const auto topIds = roots.i(B::DSPARK_TOPK_IDS), support = roots.i(B::DSPARK_SUPPORT);
-    const auto topValues = roots.f(B::DSPARK_TOPK_VALS), mass = roots.f(B::DSPARK_PROBABILITY), confidence = roots.f(B::DSPARK_CONFIDENCE);
+    const auto ring = roots.i(deepseek4::DSPARK_RING), pending = roots.i(deepseek4::NEXTN_PENDING_RAW), anchor = roots.i(B::MTP_CONDITION_TOKEN);
+    const auto words = roots.i(deepseek4::NEXTN_ROW_TOKENS), position = roots.i(deepseek4::DSPARK_POSITIONS), chosen = roots.i(deepseek4::DSPARK_PROPOSALS);
+    const auto joint = roots.f(deepseek4::NEXTN_JOINT), trunk = roots.f(deepseek4::DSPARK_TRUNK), logits = roots.f(deepseek4::DSPARK_LOGITS);
+    const auto topIds = roots.i(deepseek4::DSPARK_TOPK_IDS), support = roots.i(deepseek4::DSPARK_SUPPORT);
+    const auto topValues = roots.f(deepseek4::DSPARK_TOPK_VALS), mass = roots.f(deepseek4::DSPARK_PROBABILITY), confidence = roots.f(deepseek4::DSPARK_CONFIDENCE);
     const auto f = [&](B id) { return FloatBinding(*arena.getSharedTensor(id), id); };
     const auto gain = [&](TensorBase *t) { return ImmutableWeightBinding(*t); };
     const auto global = [&](G role) { return owner->global(role).tensor; };
@@ -967,7 +968,7 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
     {
         append("nextn.ring", std::make_unique<RecordedStage>(owner, "nextn_cuda_serving_private_ring",
             Sealed{.inputs = {}, .outputs = {ring, pending}, .weights = {},
-                .contract = StageBufferContract::build().addOutput(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_PENDING_RAW, "INT32"),
+                .contract = StageBufferContract::build().addOutput(deepseek4::DSPARK_RING, "INT32").addOutput(deepseek4::NEXTN_PENDING_RAW, "INT32"),
                 .identity = {reinterpret_cast<std::uintptr_t>(serving->rings), reinterpret_cast<std::uintptr_t>(serving->seat), serving->seatCount}},
             [rings = serving->rings, seat = serving->seat, ringBytes = m.contextLayout().ringBytes(),
              ringOut = ring->gpu_data_ptr(), pendingOut = pending->gpu_data_ptr(), stageBytes = pending->size_bytes()](void *stream) {
@@ -978,14 +979,14 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
     {
         append("nextn.ring", std::make_unique<RecordedStage>(owner, "nextn_cuda_private_ring",
             Sealed{.inputs = {ring}, .outputs = {pending}, .weights = {},
-                .contract = StageBufferContract::build().addInput(B::DSPARK_RING, "INT32").addOutput(B::NEXTN_PENDING_RAW, "INT32"), .identity = {}},
+                .contract = StageBufferContract::build().addInput(deepseek4::DSPARK_RING, "INT32").addOutput(deepseek4::NEXTN_PENDING_RAW, "INT32"), .identity = {}},
             [from = ring->gpu_data_ptr(), to = pending->gpu_data_ptr(), bytes = pending->size_bytes()](void *stream) {
                 recordCUDANextNRingCopy(from, to, bytes, stream);
             }));
     }
     const auto format = m.kvFormat();
-    const auto positions = [&] { return IntInput(IntBinding(*position, B::DSPARK_POSITIONS)); };
-    const auto pendingRing = [&] { return IntBinding(*pending, B::NEXTN_PENDING_RAW); };
+    const auto positions = [&] { return IntInput(IntBinding(*position, deepseek4::DSPARK_POSITIONS)); };
+    const auto pendingRing = [&] { return IntBinding(*pending, deepseek4::NEXTN_PENDING_RAW); };
     const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
     require(!halves || split.communicator, "a split drafter needs the communicator of its participants");
     static_assert(kSplitHeadBlocks == CUDANextNSplitProposalProgram::kMaxBlocks);
@@ -1007,19 +1008,19 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
     {
         const auto prefix = "nextn.step" + std::to_string(step);
         Sealed input{.inputs = {anchor, ring}, .outputs = {words, position, stepEntry ? trunk : joint}, .weights = joinGains,
-            .contract = StageBufferContract::build().addInput(B::MTP_CONDITION_TOKEN, "INT32").addInput(B::DSPARK_RING, "INT32")
-                .addOutput(B::NEXTN_ROW_TOKENS, "INT32").addOutput(B::DSPARK_POSITIONS, "INT32"),
+            .contract = StageBufferContract::build().addInput(B::MTP_CONDITION_TOKEN, "INT32").addInput(deepseek4::DSPARK_RING, "INT32")
+                .addOutput(deepseek4::NEXTN_ROW_TOKENS, "INT32").addOutput(deepseek4::DSPARK_POSITIONS, "INT32"),
             .identity = source};
-        if (!stepEntry) input.contract.addOutput(B::NEXTN_JOINT, "FP32");
-        else if (step) input.contract.addInOut(B::DSPARK_TRUNK, "FP32");
-        else input.contract.addOutput(B::DSPARK_TRUNK, "FP32");
+        if (!stepEntry) input.contract.addOutput(deepseek4::NEXTN_JOINT, "FP32");
+        else if (step) input.contract.addInOut(deepseek4::DSPARK_TRUNK, "FP32");
+        else input.contract.addOutput(deepseek4::DSPARK_TRUNK, "FP32");
         input.identity.push_back(static_cast<std::uint64_t>(step));
         if (!embedding.packed) input.weights.push_back(embedding.tensor);
         if (step)
         {
             input.inputs.insert(input.inputs.end(), {chosen, trunk});
-            input.contract.addInput(B::DSPARK_PROPOSALS, "INT32");
-            if (!stepEntry) input.contract.addInput(B::DSPARK_TRUNK, "FP32");
+            input.contract.addInput(deepseek4::DSPARK_PROPOSALS, "INT32");
+            if (!stepEntry) input.contract.addInput(deepseek4::DSPARK_TRUNK, "FP32");
         }
         const CUDANextNStepSource row{.frontier = frontierPtr, .anchor = anchorPtr,
             .proposals = proposalsPtr, .step = step, .contextLimit = m.contextLimit(), .vocab = g.vocab};
@@ -1037,7 +1038,7 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
                     recordCUDANextNStepRow(row, rows, join.hc, stream);
                     recordCUDANextNJoin(join, stream);
                 }));
-            project(prefix + ".joint_projection", jointBinding, owner->store(), B::NEXTN_JOINT, B::DSPARK_TRUNK, g.hc);
+            project(prefix + ".joint_projection", jointBinding, owner->store(), deepseek4::NEXTN_JOINT, deepseek4::DSPARK_TRUNK, g.hc);
         }
         if (halves)
         {
@@ -1050,20 +1051,20 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
             append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, 0));
             primitive(prefix + ".attention", Ops::SparseAttention{.heads = g.heads, .format = format, .window = m.window(), .ratio = 0,
                 .topK = 0, .poolRows = 0, .access = CompressedAccess::None, .scale = 1.f / std::sqrt(static_cast<float>(format.headDim)),
-                .rope = m.rope(), .positions = positions(), .query = f(B::DSPARK_QUERY), .chunkKV = f(B::DSPARK_KV), .rawRing = pendingRing(),
+                .rope = m.rope(), .positions = positions(), .query = f(deepseek4::DSPARK_QUERY), .chunkKV = f(deepseek4::DSPARK_KV), .rawRing = pendingRing(),
                 .pool = std::nullopt, .selected = std::nullopt, .sinks = gain(owner->stage(0, S::AttentionSinks).tensor),
-                .output = f(B::DSPARK_ATTN), .splitDecodePartial = std::nullopt, .tokens = std::nullopt});
+                .output = f(deepseek4::DSPARK_ATTN), .splitDecodePartial = std::nullopt, .tokens = std::nullopt});
             // After its own attention the row becomes context of the next step only.
             if (step + 1 < proposals)
                 primitive(prefix + ".key", Ops::RawStore{.format = format, .window = m.window(), .positions = positions(),
-                    .kv = f(B::DSPARK_KV), .ring = pendingRing()});
+                    .kv = f(deepseek4::DSPARK_KV), .ring = pendingRing()});
             append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, 0));
             primitive(prefix + ".head_mix", Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(*global(G::HCHeadFn)),
-                f(B::DSPARK_TRUNK), f(B::DSPARK_HEAD_MIX)});
+                f(deepseek4::DSPARK_TRUNK), f(deepseek4::DSPARK_HEAD_MIX)});
             primitive(prefix + ".head_norm", Ops::HCRead{.hc = g.hc, .hidden = m.hidden(), .head = true, .normEps = m.normEps(),
-                .hcEps = g.hcEps, .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = f(B::DSPARK_TRUNK),
-                .mixes = f(B::DSPARK_HEAD_MIX), .scale = gain(global(G::HCHeadScale)), .base = gain(global(G::HCHeadBase)),
-                .gain = gain(global(G::OutputNorm)), .mixed = f(B::DSPARK_HEAD_RAW), .output = f(B::DSPARK_NORMALIZED),
+                .hcEps = g.hcEps, .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = f(deepseek4::DSPARK_TRUNK),
+                .mixes = f(deepseek4::DSPARK_HEAD_MIX), .scale = gain(global(G::HCHeadScale)), .base = gain(global(G::HCHeadBase)),
+                .gain = gain(global(G::OutputNorm)), .mixed = f(deepseek4::DSPARK_HEAD_RAW), .output = f(deepseek4::DSPARK_NORMALIZED),
                 .post = std::nullopt, .comb = std::nullopt});
         }
         auto *const ids = cells<std::int32_t>(*topIds);
@@ -1073,24 +1074,24 @@ ComputeGraph NextNCUDAGraph::buildProposalsImpl(std::shared_ptr<const DeepSeekV4
             .proposals = proposalsPtr, .probability = cells<float>(*mass), .confidence = cells<float>(*confidence)};
         if (splitHead)
         {
-            const auto normalized = roots.f(B::DSPARK_NORMALIZED);
+            const auto normalized = roots.f(deepseek4::DSPARK_NORMALIZED);
             append(prefix + ".publish", std::make_unique<SplitProposalStage>(owner,
                 Sealed{.inputs = {normalized}, .outputs = {logits, topIds, topValues, support, chosen, mass, confidence}, .weights = {}, // The prepared matrix owns the device bytes; the raw head has none.
-                    .contract = StageBufferContract::build().addInput(B::DSPARK_NORMALIZED, "FP32").addOutput(B::DSPARK_LOGITS, "FP32")
-                        .addOutput(B::DSPARK_TOPK_IDS, "INT32").addOutput(B::DSPARK_TOPK_VALS, "FP32").addInOut(B::DSPARK_SUPPORT, "INT32")
-                        .addInOut(B::DSPARK_PROPOSALS, "INT32").addInOut(B::DSPARK_PROBABILITY, "FP32").addInOut(B::DSPARK_CONFIDENCE, "FP32"),
+                    .contract = StageBufferContract::build().addInput(deepseek4::DSPARK_NORMALIZED, "FP32").addOutput(deepseek4::DSPARK_LOGITS, "FP32")
+                        .addOutput(deepseek4::DSPARK_TOPK_IDS, "INT32").addOutput(deepseek4::DSPARK_TOPK_VALS, "FP32").addInOut(deepseek4::DSPARK_SUPPORT, "INT32")
+                        .addInOut(deepseek4::DSPARK_PROPOSALS, "INT32").addInOut(deepseek4::DSPARK_PROBABILITY, "FP32").addInOut(deepseek4::DSPARK_CONFIDENCE, "FP32"),
                     .identity = {static_cast<std::uint64_t>(step), reinterpret_cast<std::uintptr_t>(headWeights.data)}}, *headKernel,
                 headWeights.data, CUDANextNSplitProposalBinding{.proposal = proposal, .hidden = cells<const float>(*normalized), .head = {}, .logits = cells<float>(*logits), .winner = ids,
                     .winnerLogit = values, .blockValues = values + 2 + proposal.partialCount(), .blockIds = ids + 2, .peer = {}},
                 InlineSum::between(*split.communicator, split.participant)));
             continue;
         }
-        project(prefix + ".target_lm", head, owner->targetStore(), B::DSPARK_NORMALIZED, B::DSPARK_LOGITS, 1);
+        project(prefix + ".target_lm", head, owner->targetStore(), deepseek4::DSPARK_NORMALIZED, deepseek4::DSPARK_LOGITS, 1);
         append(prefix + ".publish", std::make_unique<RecordedStage>(owner, "nextn_cuda_proposal",
             Sealed{.inputs = {logits}, .outputs = {topIds, topValues, support, chosen, mass, confidence}, .weights = {},
-                .contract = StageBufferContract::build().addInput(B::DSPARK_LOGITS, "FP32").addOutput(B::DSPARK_TOPK_IDS, "INT32")
-                    .addOutput(B::DSPARK_TOPK_VALS, "FP32").addInOut(B::DSPARK_SUPPORT, "INT32").addInOut(B::DSPARK_PROPOSALS, "INT32")
-                    .addInOut(B::DSPARK_PROBABILITY, "FP32").addInOut(B::DSPARK_CONFIDENCE, "FP32"),
+                .contract = StageBufferContract::build().addInput(deepseek4::DSPARK_LOGITS, "FP32").addOutput(deepseek4::DSPARK_TOPK_IDS, "INT32")
+                    .addOutput(deepseek4::DSPARK_TOPK_VALS, "FP32").addInOut(deepseek4::DSPARK_SUPPORT, "INT32").addInOut(deepseek4::DSPARK_PROPOSALS, "INT32")
+                    .addInOut(deepseek4::DSPARK_PROBABILITY, "FP32").addInOut(deepseek4::DSPARK_CONFIDENCE, "FP32"),
                 .identity = {static_cast<std::uint64_t>(step)}},
             [proposal, ids, values, sampler, ordinal = device.ordinal](void *stream) {
                 if (!sampler->enqueueArgmaxF32BatchedRowsDevice(proposal.logits, 1, proposal.vocab, ordinal, stream, values, ids,

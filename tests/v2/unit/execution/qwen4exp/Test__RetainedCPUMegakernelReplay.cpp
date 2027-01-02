@@ -98,6 +98,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test
 {
@@ -3251,14 +3252,14 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
             .cache = *ln.cache, .device = DeviceId::cpu(), .requestCapacity = 1, .eosToken = 42};
         aux_p.sparseLayers.push_back({
             0, 0, 0, kTokenCap,
-            Float(ln.qsa_pools, BufferId::QFN_QSA_POOLED_KEYS),
-            Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
+            Float(ln.qsa_pools, qwen4exp::QFN_QSA_POOLED_KEYS),
+            Float(ln.qsa_partial, qwen4exp::QFN_QSA_PARTIAL_KEYS),
             Qwen4ExpAuxiliaryState::SparseVerifierStorage{
                 kM,
-                Float(ln.qsa_ret_k, BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),
-                Int(ln.copied, BufferId::QFN_QSA_CANDIDATE_COPY_BYTES),
-                {Int(ln.prior, BufferId::QFN_QSA_TRANSACTION_PRIOR)},
-                Int(ln.traffic, BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC)}});
+                Float(ln.qsa_ret_k, qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS),
+                Int(ln.copied, qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES),
+                {Int(ln.prior, qwen4exp::QFN_QSA_TRANSACTION_PRIOR)},
+                Int(ln.traffic, qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC)}});
         auto aux_uptr = std::make_unique<Qwen4ExpAuxiliaryState>(std::move(aux_p));
         ln.aux = aux_uptr.get();
         ln.cache->attachAuxiliaryState(std::move(aux_uptr), nullptr);
@@ -3283,10 +3284,10 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
                 .inject = Qwen4ExpPreparedProjection(b_inj, store, DeviceId::cpu())},
             Qwen4ExpHyperconnectionReadBuffers{
                 .trunk = Float(ln.trunk, BufferId::HIDDEN_STATE),
-                .normalized = Float(ln.norm, BufferId::QFN_HC_NORMALIZED),
-                .down = Float(ln.down, BufferId::QFN_HC_DOWN),
-                .activatedDown = Float(ln.down, BufferId::QFN_HC_DOWN),
-                .readLogits = Float(ln.read_logits, BufferId::QFN_HC_READ_LOGITS),
+                .normalized = Float(ln.norm, qwen4exp::QFN_HC_NORMALIZED),
+                .down = Float(ln.down, qwen4exp::QFN_HC_DOWN),
+                .activatedDown = Float(ln.down, qwen4exp::QFN_HC_DOWN),
+                .readLogits = Float(ln.read_logits, qwen4exp::QFN_HC_READ_LOGITS),
                 .mixed = Float(ln.mixed, BufferId::NORMALIZED)},
             {});
         const std::string mixed_node = hc_read.terminal();
@@ -3360,7 +3361,7 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
                 .mpi_ctx = &ln.mpi,
                 .rowCapacity = kM,
                 .tokenCapacity = kTokenCap,
-                .replay = Int(ln.replay, BufferId::QFN_QSA_REPLAY),
+                .replay = Int(ln.replay, qwen4exp::QFN_QSA_REPLAY),
                 .operation = QSAStage::PrepareReplay{
                     *ln.cache, 0, 0, std::nullopt,
                     QSAStage::PrepareReplay::ContiguousPositions{prefix_tokens}, std::nullopt}}),
@@ -3369,7 +3370,7 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
 
         auto prior_cap = ln.aux->appendSparseVerifierPrior(
             ln.graph, pfx, 0, 0, kM,
-            Int(ln.replay, BufferId::QFN_QSA_REPLAY), {pfx + "qsa_prepare_replay"});
+            Int(ln.replay, qwen4exp::QFN_QSA_REPLAY), {pfx + "qsa_prepare_replay"});
 
         KVCacheAppendStage::Params kva_p;
         kva_p.device_id = DeviceId::cpu();
@@ -3426,14 +3427,14 @@ TEST(RetainedCPUMegakernelReplay, CPUGroupedVerifierQSAQueryRowWorkAfterSnapshot
             Weight(qsa_q_gain), Weight(qsa_k_gain), std::nullopt, std::nullopt};
         Qwen4ExpSparseAttentionBuffers qsa_b{
             .replay = pool.verifier->prior.storage,
-            .query = Float(ln.qsa_q, BufferId::QFN_QSA_QUERY),
-            .rawKey = Float(ln.qsa_raw_k, BufferId::QFN_QSA_RAW_KEY),
-            .priorPartial = Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
-            .pooledKeys = Float(ln.qsa_pools, BufferId::QFN_QSA_POOLED_KEYS),
-            .preparedQuery = Float(ln.qsa_prep_q, BufferId::QFN_QSA_PREPARED_QUERY),
-            .scores = Float(ln.qsa_scores, BufferId::QFN_QSA_SCORES),
-            .selected = Int(ln.selected, BufferId::QFN_QSA_SELECTED),
-            .selectedCount = Int(ln.selected_count, BufferId::QFN_QSA_SELECTED_COUNT),
+            .query = Float(ln.qsa_q, qwen4exp::QFN_QSA_QUERY),
+            .rawKey = Float(ln.qsa_raw_k, qwen4exp::QFN_QSA_RAW_KEY),
+            .priorPartial = Float(ln.qsa_partial, qwen4exp::QFN_QSA_PARTIAL_KEYS),
+            .pooledKeys = Float(ln.qsa_pools, qwen4exp::QFN_QSA_POOLED_KEYS),
+            .preparedQuery = Float(ln.qsa_prep_q, qwen4exp::QFN_QSA_PREPARED_QUERY),
+            .scores = Float(ln.qsa_scores, qwen4exp::QFN_QSA_SCORES),
+            .selected = Int(ln.selected, qwen4exp::QFN_QSA_SELECTED),
+            .selectedCount = Int(ln.selected_count, qwen4exp::QFN_QSA_SELECTED_COUNT),
             .rowParameters = std::nullopt,
             .gpuPartials = std::nullopt,
             .observations = std::nullopt,
@@ -3693,7 +3694,7 @@ TEST(RetainedCPUMegakernelReplay, PureCPUFullPolicyRetainedTeamSingleForkWaveRep
         ln.graph.addDependency("w_rope", "w_q_split");
 
         using QSAStage = QwenSparseAttentionStage;
-        const Int replay_b(ln.replay, BufferId::QFN_QSA_REPLAY);
+        const Int replay_b(ln.replay, qwen4exp::QFN_QSA_REPLAY);
         ln.graph.addNode("w_qsa_prepare",
             std::make_unique<QSAStage>(QSAStage::Params{
                 .device_id = DeviceId::cpu(),
@@ -3715,9 +3716,9 @@ TEST(RetainedCPUMegakernelReplay, PureCPUFullPolicyRetainedTeamSingleForkWaveRep
                 .tokenCapacity = kTokenCap,
                 .replay = replay_b,
                 .operation = QSAStage::SnapshotPrior{
-                    Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
-                    {Int(ln.prior, BufferId::QFN_QSA_TRANSACTION_PRIOR)},
-                    Int(ln.traffic, BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC),
+                    Float(ln.qsa_partial, qwen4exp::QFN_QSA_PARTIAL_KEYS),
+                    {Int(ln.prior, qwen4exp::QFN_QSA_TRANSACTION_PRIOR)},
+                    Int(ln.traffic, qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC),
                     std::nullopt}}),
             DeviceId::cpu());
         ln.graph.addDependency("w_qsa_snapshot_prior", "w_qsa_prepare");
@@ -3746,10 +3747,10 @@ TEST(RetainedCPUMegakernelReplay, PureCPUFullPolicyRetainedTeamSingleForkWaveRep
                 .tokenCapacity = kTokenCap,
                 .replay = replay_b,
                 .operation = QSAStage::CommitPartial{
-                    Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS),
-                    Float(ln.qsa_raw_k, BufferId::QFN_QSA_RAW_KEY),
+                    Float(ln.qsa_partial, qwen4exp::QFN_QSA_PARTIAL_KEYS),
+                    Float(ln.qsa_raw_k, qwen4exp::QFN_QSA_RAW_KEY),
                     live_rows_b,
-                    Float(ln.qsa_partial, BufferId::QFN_QSA_PARTIAL_KEYS)}}),
+                    Float(ln.qsa_partial, qwen4exp::QFN_QSA_PARTIAL_KEYS)}}),
             DeviceId::cpu());
         ln.graph.addDependency("w_qsa_commit_partial", "w_kv_append");
 

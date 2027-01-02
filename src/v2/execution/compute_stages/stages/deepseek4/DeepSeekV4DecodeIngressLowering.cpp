@@ -11,6 +11,7 @@
 #include "../GEMMArenaReshapeStage.h"
 #include "DeepSeekV4PriorFFN.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek4/DeepSeekV4HeadMixArithmetic.h"
 
@@ -282,7 +283,7 @@ namespace
                     const auto *counted = prefill();
                     require((verifier() ? !t->rows && t->window >= extent().rows
                                         : counted && t->rows && *t->rows == counted->rows.captureIdentity()) &&
-                        t->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && t->root.tensor && !t->root.byteOffset &&
+                        t->root.buffer == deepseek4::DSPARK_CONTEXT_CAPTURE && t->root.tensor && !t->root.byteOffset &&
                         t->window > 0 && t->ordinal >= 0 && t->ordinal < t->layers &&
                         t->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(t->window),
                             static_cast<std::size_t>(t->layers) * h.hidden},

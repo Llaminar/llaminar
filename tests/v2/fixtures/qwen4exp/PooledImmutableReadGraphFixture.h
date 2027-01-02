@@ -40,6 +40,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 namespace q=qwen4exp;namespace n=q::pooled_native;
 OwnerChainBackend* chainCuda=nullptr;OwnerChainBackend* chainRocm=nullptr;
@@ -152,8 +153,8 @@ struct VictimCoordinatorCase {
     explicit VictimCoordinatorCase(uint32_t capacity):owner(capacity,false,true){
         ids=CPUTensorStorageDeclaration(1,8,BufferTensorType::INT32,PhysicalMemoryOwner::ImmutableLookupStaging,DeviceId::cpu()).materialize(owner.memory);
         admission=CPUTensorStorageDeclaration(1,2,BufferTensorType::INT32,PhysicalMemoryOwner::ImmutableLookupStaging,DeviceId::cpu()).materialize(owner.memory);
-        bindPooledNativeRoots(arena,*owner.coordinator);if(!arena.registerExternalBuffer(BufferId::QFN_NGRAM_ROW_IDS,ids) || !arena.registerExternalBuffer(BufferId::QFN_POOLED_SOURCE_NATIVE,admission))throw std::logic_error("Initial query fixture could not retain its original decoded declarations");
-        q::PooledNativeOperandSpans begin{};begin[static_cast<size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,32};begin[static_cast<size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{admission,BufferId::QFN_POOLED_SOURCE_NATIVE,0,8};
+        bindPooledNativeRoots(arena,*owner.coordinator);if(!arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_ROW_IDS,ids) || !arena.registerExternalBuffer(qwen4exp::QFN_POOLED_SOURCE_NATIVE,admission))throw std::logic_error("Initial query fixture could not retain its original decoded declarations");
+        q::PooledNativeOperandSpans begin{};begin[static_cast<size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,32};begin[static_cast<size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{admission,qwen4exp::QFN_POOLED_SOURCE_NATIVE,0,8};
         graph.addNode("begin",std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{n::CoordinatorAction::Begin,owner.coordinator,q::PooledImmutableCoordinatorOperands(n::CoordinatorAction::Begin,owner.coordinatorPlan,n::OriginalRows{DeviceRowRange::fullyActive(4),n::OriginalIdWidth::UInt64},begin)}),DeviceId::cuda(0));
         graph.addNode("commands",std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{n::CoordinatorAction::PinCommands,owner.coordinator,q::PooledImmutableCoordinatorOperands(n::CoordinatorAction::PinCommands,owner.coordinatorPlan,{}, {})}),DeviceId::cuda(0));graph.addDependency("commands","begin");
         const auto sent=appendPooledPinSender(graph,arena,owner.forward,"begin","commands","pin_send");const std::array edges{owner.returned};const std::array sentNames{sent.last};pin=appendPooledPinCoordinatorReturn(graph,arena,edges,code,sentNames,"commands","pin_return");const std::array freeEdges{owner.free};free=appendPooledFreeCoordinatorWave(graph,arena,freeEdges,code,pin.last,"free");
@@ -225,8 +226,8 @@ struct VictimMultiCoordinatorCase {
 
         ids=idDeclaration.materialize(memory);admission=admissionDeclaration.materialize(memory);bindPooledNativeRoots(arena,*coordinator);
         if(localBinding)bindPooledNativeRoots(arena,*localBinding->ownerStorage());
-        if(!arena.registerExternalBuffer(BufferId::QFN_NGRAM_ROW_IDS,ids) || !arena.registerExternalBuffer(BufferId::QFN_POOLED_SOURCE_NATIVE,admission))throw std::logic_error("Multi-owner initial query declarations were replaced");
-        q::PooledNativeOperandSpans begin{};begin[static_cast<size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,32};begin[static_cast<size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{admission,BufferId::QFN_POOLED_SOURCE_NATIVE,0,8};
+        if(!arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_ROW_IDS,ids) || !arena.registerExternalBuffer(qwen4exp::QFN_POOLED_SOURCE_NATIVE,admission))throw std::logic_error("Multi-owner initial query declarations were replaced");
+        q::PooledNativeOperandSpans begin{};begin[static_cast<size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,32};begin[static_cast<size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{admission,qwen4exp::QFN_POOLED_SOURCE_NATIVE,0,8};
         graph.addNode("begin",std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{n::CoordinatorAction::Begin,coordinator,q::PooledImmutableCoordinatorOperands(n::CoordinatorAction::Begin,coordinatorPlan,n::OriginalRows{DeviceRowRange::fullyActive(4),n::OriginalIdWidth::UInt64},begin)}),DeviceId::cuda(0));
         graph.addNode("commands",std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{n::CoordinatorAction::PinCommands,coordinator,q::PooledImmutableCoordinatorOperands(n::CoordinatorAction::PinCommands,coordinatorPlan,{}, {})}),DeviceId::cuda(0));graph.addDependency("commands","begin");
         std::vector<std::string> sent(forwards.size());for(size_t i=0;i<forwards.size();++i)if(forwards[i])sent[i]=appendPooledPinSender(graph,arena,forwards[i],"begin","commands","pin_send"+std::to_string(i)).last;
@@ -356,7 +357,7 @@ struct SourceGraphCase {
         for(size_t i=0;i<capacities.size();++i){declarations.push_back(q::PooledImmutableOwnerNativePlan::fromGeometry(physical,policy,i,table,generation));owners.push_back(llaminar2::test::PooledImmutableFactoryReplayAccess::owner(declarations.back(),memory,originalOwnerStreams[i]));if(i==local){if(capacities.size()>1)localBinding=q::PooledImmutableLocalOwnerBinding::bind(coordinator,owners.back(),memory);forwards.push_back({});returns.push_back({});frees.push_back({});victims.push_back({});continue;}forwards.push_back(q::PooledImmutableCapturedPinEdge::bind(coordinator,owners.back(),memory,originalSourceStream,originalOwnerStreams[i]));returns.push_back(q::PooledImmutableCapturedPinReturn::bind(forwards.back(),memory,originalOwnerStreams[i],originalSourceStream));frees.push_back(q::PooledImmutableCapturedFreeWave::bind(returns.back(),memory));victims.push_back(q::PooledImmutableCapturedVictimWave::bind(frees.back(),memory));}
         const auto packets=q::PooledImmutableSourceGeometry::fromPlans(declarations,coordinatorPlan,descriptor,1);boundary=llaminar2::test::PooledImmutableFactoryReplayAccess::boundary(service,packets,owners,coordinator,memory,originalSourceStream);for(size_t i=0;i<victims.size();++i){if(i==local){sources.push_back({});if(localBinding)sourceMembers.emplace_back(localBinding);}else{sources.push_back(q::PooledImmutableCapturedSourceWave::bind(victims[i],boundary,memory));sourceMembers.emplace_back(sources.back());}}
         if(originalSource)PooledImmutableFactoryReplayAccess::bindOriginalPreparedWorkers(*boundary->pooledStorage(),originalSource);
-        readOutput=readOutputDeclaration.materialize(memory);if(!arena.registerExternalBuffer(BufferId::QFN_PLE_EMBEDDING,readOutput))throw std::logic_error("Reader original output role replaced");
+        readOutput=readOutputDeclaration.materialize(memory);if(!arena.registerExternalBuffer(qwen4exp::QFN_PLE_EMBEDDING,readOutput))throw std::logic_error("Reader original output role replaced");
         ids=idDeclaration.materialize(memory);
         if(prepareNativeIds){readIdsLease=memory->claimNewAllocation(DeviceId{sourceType,0},PhysicalMemoryOwner::ImmutableLookupStaging,originalIds*sizeof(std::uint64_t));TransferEngine::prepareDeviceInput(ids.get(),DeviceId{sourceType,0},originalSourceStream);TransferEngine::requireDeviceInput(ids.get(),DeviceId{sourceType,0},originalSourceStream);}
         if(originalIds>4){
@@ -369,15 +370,15 @@ struct SourceGraphCase {
         }
         controlLease=memory->claimNewAllocation(DeviceId{sourceType,0},PhysicalMemoryOwner::ActivationArena,sampling_math::kDeviceGenerationControlCount*sizeof(int32_t));controller=controllerDeclaration.materialize(memory);static_cast<int32_t*>(controller->raw_mutable_data())[sampling_math::kDeviceGenerationControlOk]=1;TransferEngine::prepareDeviceInput(controller.get(),DeviceId{sourceType,0},originalSourceStream);TransferEngine::requireDeviceInput(controller.get(),DeviceId{sourceType,0},originalSourceStream);
         bindPooledNativeRoots(arena,*coordinator);if(localBinding)bindPooledNativeRoots(arena,*localBinding->ownerStorage());else if(capacities.size()==1 && local==0)bindPooledNativeRoots(arena,*owners.front());bindPooledSourceRoots(arena,*boundary);
-        if(!arena.registerExternalBuffer(BufferId::QFN_NGRAM_ROW_IDS,ids))throw std::logic_error("Source graph query root replacement");
+        if(!arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_ROW_IDS,ids))throw std::logic_error("Source graph query root replacement");
         if(!arena.registerExternalBuffer(BufferId::MTP_GENERATION_CONTROL,controller))throw std::logic_error("Source graph control root replacement");control.emplace(DeviceGenerationControlBinding::admit(arena,DeviceId{sourceType,0},0));boundary->bindPooledGenerationControl(*control);
-        q::PooledNativeOperandSpans begin{};begin[static_cast<size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,BufferId::QFN_NGRAM_ROW_IDS,0,originalIds*sizeof(std::uint64_t)};begin[static_cast<size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{boundary->pooledStorage()->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,packets.parameters().offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),8};
+        q::PooledNativeOperandSpans begin{};begin[static_cast<size_t>(q::PooledNativeOperand::Ids)]=q::PooledNativeTensorSpan{ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,originalIds*sizeof(std::uint64_t)};begin[static_cast<size_t>(q::PooledNativeOperand::Admission)]=q::PooledNativeTensorSpan{boundary->pooledStorage()->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,packets.parameters().offsets.protocol+offsetof(q::ImmutableLookupDeviceState,admissionGeneration),8};
         // A sole local owner uses the production local transaction. It has no
         // distributed frontier, self channel, mixed binding or remote participant.
         if(capacities.size()==1 && local==0){
             const auto localGraph=appendPooledImmutableLocalLookupGraph(graph,arena,boundary,coordCode,
                 n::OriginalRows{DeviceRowRange::fullyActive(originalIds),n::OriginalIdWidth::UInt64},begin,*control,
-                {readOutput,BufferId::QFN_PLE_EMBEDDING,0,originalIds*160*sizeof(float)},"local_lookup");
+                {readOutput,qwen4exp::QFN_PLE_EMBEDDING,0,originalIds*160*sizeof(float)},"local_lookup");
             complete={localGraph.first,localGraph.last};
             return;
         }

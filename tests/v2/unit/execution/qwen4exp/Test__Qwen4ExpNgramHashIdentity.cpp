@@ -10,6 +10,7 @@
 #include "tensors/Tensors.h"
 #include <gtest/gtest.h>
 #include <array>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 /** @brief Every token/history/count/workspace/hash declaration affects the actual stage identity. */
 TEST(Qwen4ExpNgramHashIdentity, ExactDeclarationsAndRepeatedReplay){
@@ -24,7 +25,7 @@ TEST(Qwen4ExpNgramHashIdentity, ExactDeclarationsAndRepeatedReplay){
         Qwen4ExpStageRows rows{change==7?3:4,Qwen4ExpIntInput(Qwen4ExpNativeIntInput{DeviceId::cpu(),change==8?&otherLive:&live,1})};
         return Qwen4ExpPrimitiveStage::Params{.rows=rows,.operation=Qwen4ExpPrimitiveStage::NgramHash{
             token,Qwen4ExpIntBinding(change==9?otherHistory:history,BufferId::PREFILL_CHUNK_TOKEN_IDS),
-            Qwen4ExpIntBinding(change==10?otherIds:ids,BufferId::QFN_NGRAM_ROW_IDS),p}};
+            Qwen4ExpIntBinding(change==10?otherIds:ids,qwen4exp::QFN_NGRAM_ROW_IDS),p}};
     };
     Qwen4ExpPrimitiveStage original(make(0));const auto identity=original.graphCaptureVariantSignature();ASSERT_NE(identity,0u);
     for(unsigned replay=0;replay<20;++replay){
@@ -45,7 +46,7 @@ TEST(Qwen4ExpNgramHashIdentity, PreparedWorkspaceReleaseIsFatal){
     for(unsigned i=0;i<16;++i){policy.moduli[i]=17;policy.offsets[i]=17*i;}
     Qwen4ExpPrimitiveStage stage({.rows={1,{}},.operation=Qwen4ExpPrimitiveStage::NgramHash{
         Qwen4ExpIntBinding(tokens,BufferId::REQUEST_TOKEN_IDS),Qwen4ExpIntBinding(history,BufferId::PREFILL_CHUNK_TOKEN_IDS),
-        Qwen4ExpIntBinding(ids,BufferId::QFN_NGRAM_ROW_IDS),policy}});
+        Qwen4ExpIntBinding(ids,qwen4exp::QFN_NGRAM_ROW_IDS),policy}});
     CPUDeviceContext context(DeviceId::cpu(),1);
     const auto identity=stage.graphCaptureVariantSignature();ASSERT_TRUE(stage.prepareGraphLaunch(&context,nullptr));
     EXPECT_EQ(stage.graphCaptureVariantSignature(),identity);

@@ -28,6 +28,7 @@
 #include <array>
 #include <limits>
 #include "../../../utils/PreparedWeightTestHarness.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 namespace
@@ -95,9 +96,9 @@ struct Fixture
     /** @brief Independent arena identities and immutable setup-owned CPU control record. */
     Qwen4ExpSparseAttentionBuffers buffers()
     {
-        return {Int(replay,BufferId::QFN_QSA_REPLAY),Float(query,BufferId::QFN_QSA_QUERY),Float(raw,BufferId::QFN_QSA_RAW_KEY),
-            Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS),Float(pools,BufferId::QFN_QSA_POOLED_KEYS),Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY),
-            Float(scores,BufferId::QFN_QSA_SCORES),Int(selected,BufferId::QFN_QSA_SELECTED),Int(count,BufferId::QFN_QSA_SELECTED_COUNT),
+        return {Int(replay,qwen4exp::QFN_QSA_REPLAY),Float(query,qwen4exp::QFN_QSA_QUERY),Float(raw,qwen4exp::QFN_QSA_RAW_KEY),
+            Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS),Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS),Float(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY),
+            Float(scores,qwen4exp::QFN_QSA_SCORES),Int(selected,qwen4exp::QFN_QSA_SELECTED),Int(count,qwen4exp::QFN_QSA_SELECTED_COUNT),
             {},{},{},"ready",""};
     }
     /** @brief Publish the normalized projection input through an ordinary real CPU stage. */
@@ -223,25 +224,25 @@ TEST(Qwen4ExpSparseAttentionBuilder, ThreeRequestsUseIndependentNativeBanksAndRe
     for(int r=0;r<requests;++r) {
         const auto first=std::size_t(r)*rows;
         const auto snapshotName="snapshot"+std::to_string(r);
-        const QwenSparseTransactionPriorBinding original{Int(transactionPrior,BufferId::QFN_QSA_TRANSACTION_PRIOR,
+        const QwenSparseTransactionPriorBinding original{Int(transactionPrior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR,
             std::size_t(r)*sizeof(qwen4exp::QwenSparseTransactionPrior))};
         graph.addNode(snapshotName,std::make_unique<QwenSparseAttentionStage>(QwenSparseAttentionStage::Params{
             .device_id=DeviceId::cpu(),.rowCapacity=rows,.tokenCapacity=Fixture::tokens,
-            .replay=Int(replay,BufferId::QFN_QSA_REPLAY,r*3*sizeof(int)),
+            .replay=Int(replay,qwen4exp::QFN_QSA_REPLAY,r*3*sizeof(int)),
             .operation=QwenSparseAttentionStage::SnapshotPrior{
-                Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),original,
-                Int(priorTraffic,BufferId::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,r*sizeof(qwen4exp::QwenSparsePriorTraffic))}}),DeviceId::cpu());
+                Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),original,
+                Int(priorTraffic,qwen4exp::QFN_QSA_TRANSACTION_PRIOR_TRAFFIC,r*sizeof(qwen4exp::QwenSparsePriorTraffic))}}),DeviceId::cpu());
         graph.addDependency(snapshotName,"ready");
         requestViews.push_back({r,{original.storage,
-            Float(query,BufferId::QFN_QSA_QUERY,first*512*sizeof(float)),Float(raw,BufferId::QFN_QSA_RAW_KEY,first*width*sizeof(float)),
-            Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),
-            Float(pools,BufferId::QFN_QSA_POOLED_KEYS,r*Fixture::blocks*width*sizeof(float)),
-            Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY,first*512*sizeof(float)),
-            Float(scores,BufferId::QFN_QSA_SCORES,first*Fixture::blocks*sizeof(float)),
-            Int(selected,BufferId::QFN_QSA_SELECTED,first*2051*sizeof(int)),Int(count,BufferId::QFN_QSA_SELECTED_COUNT,first*sizeof(int)),
+            Float(query,qwen4exp::QFN_QSA_QUERY,first*512*sizeof(float)),Float(raw,qwen4exp::QFN_QSA_RAW_KEY,first*width*sizeof(float)),
+            Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),
+            Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS,r*Fixture::blocks*width*sizeof(float)),
+            Float(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY,first*512*sizeof(float)),
+            Float(scores,qwen4exp::QFN_QSA_SCORES,first*Fixture::blocks*sizeof(float)),
+            Int(selected,qwen4exp::QFN_QSA_SELECTED,first*2051*sizeof(int)),Int(count,qwen4exp::QFN_QSA_SELECTED_COUNT,first*sizeof(int)),
             {},{},{},snapshotName,"",Qwen4ExpSparseAttentionRetention{
-                Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS,first*width*sizeof(float)),
-                Int(observed,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES,r*sizeof(std::uint64_t)),RequestRowOrigins::fixedStride(0,rows),original}}});
+                Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS,first*width*sizeof(float)),
+                Int(observed,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES,r*sizeof(std::uint64_t)),RequestRowOrigins::fixedStride(0,rows),original}}});
     }
     auto policy=f.policy();policy.publication=Qwen4ExpSparsePublication::DeferredVerifierAcceptance;
     policy.projectionArithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
@@ -264,12 +265,12 @@ TEST(Qwen4ExpSparseAttentionBuilder, ThreeRequestsUseIndependentNativeBanksAndRe
     for(int kind=0;kind<3;++kind) {
         auto bad=requestViews;
         for(int request=0;request<requests;++request) {
-            if(kind==0)bad[request].buffers.observations=Int(traffic,BufferId::QFN_QSA_OBSERVATIONS,
+            if(kind==0)bad[request].buffers.observations=Int(traffic,qwen4exp::QFN_QSA_OBSERVATIONS,
                 request*rows*24*sizeof(qwen4exp::QwenSparseAttentionObservation));
-            if(kind==1)bad[request].buffers.gpuPartials=Int(gpuPartial,BufferId::QFN_QSA_PARTIALS,
+            if(kind==1)bad[request].buffers.gpuPartials=Int(gpuPartial,qwen4exp::QFN_QSA_PARTIALS,
                 request*rows*24*qwen4exp::QwenSparsePartitions*sizeof(qwen4exp::QwenSparseAttentionPartial));
             if(kind==2) {
-                bad[request].buffers.rowParameters=Int(rowParameters,BufferId::QFN_QSA_REPLAY,
+                bad[request].buffers.rowParameters=Int(rowParameters,qwen4exp::QFN_QSA_REPLAY,
                     requests*3*sizeof(int)+request*rows*sizeof(attention::AttentionDeviceParams));
             }
         }
@@ -279,7 +280,7 @@ TEST(Qwen4ExpSparseAttentionBuilder, ThreeRequestsUseIndependentNativeBanksAndRe
         rejectsBeforeMutation(bad);
     }
     auto counterAlias=requestViews;
-    counterAlias[0].buffers.observations=Int(observed,BufferId::QFN_QSA_OBSERVATIONS);
+    counterAlias[0].buffers.observations=Int(observed,qwen4exp::QFN_QSA_OBSERVATIONS);
     // The tiny counter tensor cannot represent an attention observation bank,
     // and must never be silently reused as that larger operation's storage.
     EXPECT_THROW(Builder::appendRequests(graph,consumer,policy,f.weights(),requestRows,counterAlias),std::invalid_argument);

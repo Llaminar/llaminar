@@ -3,6 +3,7 @@
  * @brief Shared, overflow-checked arena declarations for NemoChonk megakernels.
  */
 #include "NemoChonkBufferLayout.h"
+#include "NemoChonkBufferId.h"
 #include "NemoChonkConfig.h"
 #include "../../kernels/nemochonk/NemoChonkMegakernelABI.h"
 
@@ -15,20 +16,20 @@ namespace llaminar2
     namespace
     {
         const std::vector<NemoChonkBufferDeclaration> kDeclarations{
-            {BufferId::NEMOCHONK_EMBEDDING_ROWS, {"nemochonk_embedding_rows", {"1", "1"}, "fp32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_STREAMS, {"nemochonk_streams", {"seq_len", "3", "d_model"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_SHORTCUT, {"nemochonk_shortcut", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_MIXER_OUT, {"nemochonk_mixer_out", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_MOE_FUSED_AR, {"nemochonk_moe_fused_ar", {"seq_len", "nemochonk_fused_ar_width"}, "fp32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_MTP_STREAMS, {"nemochonk_mtp_streams", {"1", "1"}, "fp32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH, {"nemochonk_megakernel_scratch", {"nemochonk_scratch_words"}, "int32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_GDP_CONV_STATE, {"nemochonk_gdp_conv_state", {"nemochonk_gdp_bank_layers", "3", "nemochonk_gdp_local_channels"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_GDP_RECURRENCE_STATE, {"nemochonk_gdp_recurrence_state", {"nemochonk_gdp_bank_layers", "nemochonk_gdp_local_heads", "128", "64"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_GDP_CONV_SNAPSHOT, {"nemochonk_gdp_conv_snapshot", {"nemochonk_gdp_layers", "nemochonk_gdp_snapshot_slots", "3", "nemochonk_gdp_local_channels"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_GDP_STATE_SNAPSHOT, {"nemochonk_gdp_state_snapshot", {"nemochonk_gdp_layers", "nemochonk_gdp_snapshot_slots", "nemochonk_gdp_local_heads", "128", "64"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_MQA_K_CACHE, {"nemochonk_mqa_k_cache", {"nemochonk_mqa_cache_layers", "nemochonk_max_seq_len", "256"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_MQA_V_CACHE, {"nemochonk_mqa_v_cache", {"nemochonk_mqa_cache_layers", "nemochonk_max_seq_len", "256"}, "fp32", BufferSemantic::InOut}},
-            {BufferId::NEMOCHONK_IDX_K_CACHE, {"nemochonk_idx_k_cache", {"nemochonk_mqa_cache_layers", "nemochonk_max_seq_len", "128"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_EMBEDDING_ROWS, {"nemochonk_embedding_rows", {"1", "1"}, "fp32", BufferSemantic::Scratch}},
+            {nemochonk::NEMOCHONK_STREAMS, {"nemochonk_streams", {"seq_len", "3", "d_model"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_SHORTCUT, {"nemochonk_shortcut", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
+            {nemochonk::NEMOCHONK_MIXER_OUT, {"nemochonk_mixer_out", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
+            {nemochonk::NEMOCHONK_MOE_FUSED_AR, {"nemochonk_moe_fused_ar", {"seq_len", "nemochonk_fused_ar_width"}, "fp32", BufferSemantic::Scratch}},
+            {nemochonk::NEMOCHONK_MTP_STREAMS, {"nemochonk_mtp_streams", {"1", "1"}, "fp32", BufferSemantic::Scratch}},
+            {nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH, {"nemochonk_megakernel_scratch", {"nemochonk_scratch_words"}, "int32", BufferSemantic::Scratch}},
+            {nemochonk::NEMOCHONK_GDP_CONV_STATE, {"nemochonk_gdp_conv_state", {"nemochonk_gdp_bank_layers", "3", "nemochonk_gdp_local_channels"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_GDP_RECURRENCE_STATE, {"nemochonk_gdp_recurrence_state", {"nemochonk_gdp_bank_layers", "nemochonk_gdp_local_heads", "128", "64"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_GDP_CONV_SNAPSHOT, {"nemochonk_gdp_conv_snapshot", {"nemochonk_gdp_layers", "nemochonk_gdp_snapshot_slots", "3", "nemochonk_gdp_local_channels"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_GDP_STATE_SNAPSHOT, {"nemochonk_gdp_state_snapshot", {"nemochonk_gdp_layers", "nemochonk_gdp_snapshot_slots", "nemochonk_gdp_local_heads", "128", "64"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_MQA_K_CACHE, {"nemochonk_mqa_k_cache", {"nemochonk_mqa_cache_layers", "nemochonk_max_seq_len", "256"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_MQA_V_CACHE, {"nemochonk_mqa_v_cache", {"nemochonk_mqa_cache_layers", "nemochonk_max_seq_len", "256"}, "fp32", BufferSemantic::InOut}},
+            {nemochonk::NEMOCHONK_IDX_K_CACHE, {"nemochonk_idx_k_cache", {"nemochonk_mqa_cache_layers", "nemochonk_max_seq_len", "128"}, "fp32", BufferSemantic::InOut}},
         };
 
         std::size_t maxScratchBytes(const NemoChonkMemoryGeometry &model, const NemoChonkBufferDimensions &dims)

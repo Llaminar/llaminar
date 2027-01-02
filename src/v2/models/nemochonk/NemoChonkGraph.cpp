@@ -120,16 +120,16 @@ namespace llaminar2
         return has_root(BufferId::HIDDEN_STATE) &&
                has_root(BufferId::LOGITS) &&
                has_root(BufferId::NORMALIZED) &&
-               has_root(BufferId::NEMOCHONK_STREAMS) &&
-               has_root(BufferId::NEMOCHONK_SHORTCUT) &&
-               has_root(BufferId::NEMOCHONK_MIXER_OUT) &&
-               has_root(BufferId::NEMOCHONK_MOE_FUSED_AR) &&
-               has_root(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
-               has_root(BufferId::NEMOCHONK_GDP_CONV_STATE) &&
-               has_root(BufferId::NEMOCHONK_GDP_RECURRENCE_STATE) &&
-               has_root(BufferId::NEMOCHONK_MQA_K_CACHE) &&
-               has_root(BufferId::NEMOCHONK_MQA_V_CACHE) &&
-               has_root(BufferId::NEMOCHONK_IDX_K_CACHE);
+               has_root(nemochonk::NEMOCHONK_STREAMS) &&
+               has_root(nemochonk::NEMOCHONK_SHORTCUT) &&
+               has_root(nemochonk::NEMOCHONK_MIXER_OUT) &&
+               has_root(nemochonk::NEMOCHONK_MOE_FUSED_AR) &&
+               has_root(nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
+               has_root(nemochonk::NEMOCHONK_GDP_CONV_STATE) &&
+               has_root(nemochonk::NEMOCHONK_GDP_RECURRENCE_STATE) &&
+               has_root(nemochonk::NEMOCHONK_MQA_K_CACHE) &&
+               has_root(nemochonk::NEMOCHONK_MQA_V_CACHE) &&
+               has_root(nemochonk::NEMOCHONK_IDX_K_CACHE);
     }
 
     bool NemoChonkGraph::validateMTPSidecarBuffers(
@@ -139,18 +139,18 @@ namespace llaminar2
         const bool has_common =
             has_root(BufferId::MTP_EMBEDDING) &&
             has_root(BufferId::MTP_PROJECTED) &&
-            has_root(BufferId::NEMOCHONK_MIXER_OUT) &&
-            has_root(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
-            has_root(BufferId::NEMOCHONK_MQA_K_CACHE) &&
-            has_root(BufferId::NEMOCHONK_MQA_V_CACHE) &&
-            has_root(BufferId::NEMOCHONK_IDX_K_CACHE);
+            has_root(nemochonk::NEMOCHONK_MIXER_OUT) &&
+            has_root(nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
+            has_root(nemochonk::NEMOCHONK_MQA_K_CACHE) &&
+            has_root(nemochonk::NEMOCHONK_MQA_V_CACHE) &&
+            has_root(nemochonk::NEMOCHONK_IDX_K_CACHE);
         if (!has_common)
             return false;
         if (kv_cache_only)
             return true;
         return has_root(BufferId::MTP_HIDDEN) &&
                has_root(BufferId::MTP_LOGITS) &&
-               has_root(BufferId::NEMOCHONK_MOE_FUSED_AR);
+               has_root(nemochonk::NEMOCHONK_MOE_FUSED_AR);
     }
 
     NemoChonkStageResidency &NemoChonkGraph::stageResidency(DeviceId device)
@@ -176,15 +176,15 @@ namespace llaminar2
             TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!t)
                 throw std::invalid_argument("NemoChonk auxiliary state missing admitted arena buffer: " +
-                                            std::string(bufferIdName(id)));
+                                            std::string(nemochonk::bufferIdName(id)));
             return t;
         };
 
-        TensorBase *gdp_conv = requireBuf(BufferId::NEMOCHONK_GDP_CONV_STATE);
-        TensorBase *gdp_rec = requireBuf(BufferId::NEMOCHONK_GDP_RECURRENCE_STATE);
-        TensorBase *mqa_k = requireBuf(BufferId::NEMOCHONK_MQA_K_CACHE);
-        TensorBase *mqa_v = requireBuf(BufferId::NEMOCHONK_MQA_V_CACHE);
-        TensorBase *idx_k = requireBuf(BufferId::NEMOCHONK_IDX_K_CACHE);
+        TensorBase *gdp_conv = requireBuf(nemochonk::NEMOCHONK_GDP_CONV_STATE);
+        TensorBase *gdp_rec = requireBuf(nemochonk::NEMOCHONK_GDP_RECURRENCE_STATE);
+        TensorBase *mqa_k = requireBuf(nemochonk::NEMOCHONK_MQA_K_CACHE);
+        TensorBase *mqa_v = requireBuf(nemochonk::NEMOCHONK_MQA_V_CACHE);
+        TensorBase *idx_k = requireBuf(nemochonk::NEMOCHONK_IDX_K_CACHE);
 
         const DeviceId device = core_.config().default_device;
         if (device.is_gpu())
@@ -301,7 +301,7 @@ namespace llaminar2
             TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!t)
                 throw std::runtime_error("NemoChonkGraph missing required arena buffer: " +
-                                         std::string(bufferIdName(id)));
+                                         std::string(nemochonk::bufferIdName(id)));
             return t;
         };
         auto optBuf = [&](BufferId id) -> TensorBase * {
@@ -309,18 +309,18 @@ namespace llaminar2
             return sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
         };
 
-        TensorBase *streams_buf = requireBuf(BufferId::NEMOCHONK_STREAMS);
-        TensorBase *shortcut_buf = requireBuf(BufferId::NEMOCHONK_SHORTCUT);
-        TensorBase *mixer_out_buf = requireBuf(BufferId::NEMOCHONK_MIXER_OUT);
-        TensorBase *ffn_ar_buf = requireBuf(BufferId::NEMOCHONK_MOE_FUSED_AR);
-        TensorBase *scratch_buf = requireBuf(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH);
-        TensorBase *gdp_conv_state = requireBuf(BufferId::NEMOCHONK_GDP_CONV_STATE);
-        TensorBase *gdp_ssm_state = requireBuf(BufferId::NEMOCHONK_GDP_RECURRENCE_STATE);
-        TensorBase *gdp_conv_snap = optBuf(BufferId::NEMOCHONK_GDP_CONV_SNAPSHOT);
-        TensorBase *gdp_ssm_snap = optBuf(BufferId::NEMOCHONK_GDP_STATE_SNAPSHOT);
-        TensorBase *mqa_k_cache = requireBuf(BufferId::NEMOCHONK_MQA_K_CACHE);
-        TensorBase *mqa_v_cache = requireBuf(BufferId::NEMOCHONK_MQA_V_CACHE);
-        TensorBase *idx_k_cache = requireBuf(BufferId::NEMOCHONK_IDX_K_CACHE);
+        TensorBase *streams_buf = requireBuf(nemochonk::NEMOCHONK_STREAMS);
+        TensorBase *shortcut_buf = requireBuf(nemochonk::NEMOCHONK_SHORTCUT);
+        TensorBase *mixer_out_buf = requireBuf(nemochonk::NEMOCHONK_MIXER_OUT);
+        TensorBase *ffn_ar_buf = requireBuf(nemochonk::NEMOCHONK_MOE_FUSED_AR);
+        TensorBase *scratch_buf = requireBuf(nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH);
+        TensorBase *gdp_conv_state = requireBuf(nemochonk::NEMOCHONK_GDP_CONV_STATE);
+        TensorBase *gdp_ssm_state = requireBuf(nemochonk::NEMOCHONK_GDP_RECURRENCE_STATE);
+        TensorBase *gdp_conv_snap = optBuf(nemochonk::NEMOCHONK_GDP_CONV_SNAPSHOT);
+        TensorBase *gdp_ssm_snap = optBuf(nemochonk::NEMOCHONK_GDP_STATE_SNAPSHOT);
+        TensorBase *mqa_k_cache = requireBuf(nemochonk::NEMOCHONK_MQA_K_CACHE);
+        TensorBase *mqa_v_cache = requireBuf(nemochonk::NEMOCHONK_MQA_V_CACHE);
+        TensorBase *idx_k_cache = requireBuf(nemochonk::NEMOCHONK_IDX_K_CACHE);
 
         // Build O(1) lookup table over frozen per-device weight bindings so every
         // NemoChonk-specific tensor (HC, GDP, MQA/DSA indexer, MoE latent/router)
@@ -638,7 +638,7 @@ namespace llaminar2
                     ar_rows.emplace(1, total_tokens, H, live_rows_dev);
                 auto ar_stage = core_.createTPAllreduceStage(
                     mixer_out_buf, static_cast<std::size_t>(total_tokens) * H,
-                    device, layer, /*is_attention=*/true, ar_node, BufferId::NEMOCHONK_MIXER_OUT,
+                    device, layer, /*is_attention=*/true, ar_node, nemochonk::NEMOCHONK_MIXER_OUT,
                     {}, std::nullopt, ar_rows, input.execution_phase);
                 if (ar_stage)
                 {
@@ -654,14 +654,14 @@ namespace llaminar2
                 pending_epilogue = {};
                 pending_epilogue.kind = nemochonk::PrevEpilogueKind::PlainWideResWrite;
                 pending_epilogue.prev_ar_buf = mixer_out_buf;
-                pending_epilogue.prev_ar_buf_id = BufferId::NEMOCHONK_MIXER_OUT;
+                pending_epilogue.prev_ar_buf_id = nemochonk::NEMOCHONK_MIXER_OUT;
                 pending_epilogue.hc_mix = findTensor(lp + "hc_attn_mix.weight", nc.hc_attn.mix);
                 pending_epilogue.hc_write = findTensor(lp + "hc_attn_write.weight", nc.hc_attn.write);
                 continue;
             }
 
             TensorBase *ffn_out_tensor = is_moe ? ffn_ar_buf : mixer_out_buf;
-            const BufferId ffn_out_id = is_moe ? BufferId::NEMOCHONK_MOE_FUSED_AR : BufferId::NEMOCHONK_MIXER_OUT;
+            const BufferId ffn_out_id = is_moe ? nemochonk::NEMOCHONK_MOE_FUSED_AR : nemochonk::NEMOCHONK_MIXER_OUT;
             const std::string ffn_node = "nemochonk_L" + std::to_string(layer) + (is_moe ? "_moe" : "_dense_ffn");
             NemoChonkFFNMoEMegakernelStage::Params fp;
             fp.layer_idx = layer;
@@ -859,17 +859,17 @@ namespace llaminar2
             TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!t)
                 throw std::runtime_error("NemoChonkGraph::buildMTPGraph missing arena buffer: " +
-                                         std::string(bufferIdName(id)));
+                                         std::string(nemochonk::bufferIdName(id)));
             return t;
         };
 
-        TensorBase *shortcut_buf = requireBuf(BufferId::NEMOCHONK_SHORTCUT);
-        TensorBase *mixer_out_buf = requireBuf(BufferId::NEMOCHONK_MIXER_OUT);
-        TensorBase *ffn_ar_buf = requireBuf(BufferId::NEMOCHONK_MOE_FUSED_AR);
-        TensorBase *scratch_buf = requireBuf(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH);
-        TensorBase *mqa_k_cache = requireBuf(BufferId::NEMOCHONK_MQA_K_CACHE);
-        TensorBase *mqa_v_cache = requireBuf(BufferId::NEMOCHONK_MQA_V_CACHE);
-        TensorBase *idx_k_cache = requireBuf(BufferId::NEMOCHONK_IDX_K_CACHE);
+        TensorBase *shortcut_buf = requireBuf(nemochonk::NEMOCHONK_SHORTCUT);
+        TensorBase *mixer_out_buf = requireBuf(nemochonk::NEMOCHONK_MIXER_OUT);
+        TensorBase *ffn_ar_buf = requireBuf(nemochonk::NEMOCHONK_MOE_FUSED_AR);
+        TensorBase *scratch_buf = requireBuf(nemochonk::NEMOCHONK_MEGAKERNEL_SCRATCH);
+        TensorBase *mqa_k_cache = requireBuf(nemochonk::NEMOCHONK_MQA_K_CACHE);
+        TensorBase *mqa_v_cache = requireBuf(nemochonk::NEMOCHONK_MQA_V_CACHE);
+        TensorBase *idx_k_cache = requireBuf(nemochonk::NEMOCHONK_IDX_K_CACHE);
 
         // Compute the blk.40 MQA KV slot ordinal (immediately after all trunk MQA layers).
         int mqa_mtp_ordinal = 0;
@@ -1141,7 +1141,7 @@ namespace llaminar2
             const std::string ar_node = prefix + "mixer_ar";
             auto ar_stage = core_.createTPAllreduceStage(
                 mixer_out_buf, static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(H),
-                device, source_layer, /*is_attention=*/true, ar_node, BufferId::NEMOCHONK_MIXER_OUT,
+                device, source_layer, /*is_attention=*/true, ar_node, nemochonk::NEMOCHONK_MIXER_OUT,
                 {}, std::nullopt, std::nullopt, ForwardExecutionPhase::Decode);
             if (ar_stage)
             {
@@ -1163,7 +1163,7 @@ namespace llaminar2
             fp.attn_out = mixer_out_buf;
             fp.shortcut_in = has_pre_exp_norm ? shortcut_buf : nullptr;
             fp.output_buf = ffn_ar_buf;
-            fp.output_buf_id = BufferId::NEMOCHONK_MOE_FUSED_AR;
+            fp.output_buf_id = nemochonk::NEMOCHONK_MOE_FUSED_AR;
             fp.scratch = scratch_buf;
             fp.ffn_norm_w = findTensor(lp + "ffn_norm.weight", weights.fa_block.ffn_norm);
             fp.is_mtp_plain_residual = true;
@@ -1229,7 +1229,7 @@ namespace llaminar2
             const std::size_t ar_elems = static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(H + D_latent);
             auto ar_stage = core_.createTPAllreduceStage(
                 ffn_ar_buf, ar_elems, device, source_layer, /*is_attention=*/false,
-                ar_node, BufferId::NEMOCHONK_MOE_FUSED_AR,
+                ar_node, nemochonk::NEMOCHONK_MOE_FUSED_AR,
                 {}, std::nullopt, std::nullopt, ForwardExecutionPhase::Decode);
             if (ar_stage)
             {
@@ -1249,7 +1249,7 @@ namespace llaminar2
             hp.mode = nemochonk::HeadMTPMegakernelInvocation::Mode::MTPFinalReadout;
             hp.prev_epilogue.kind = nemochonk::PrevEpilogueKind::MTPPlainResidualMoELatentUp;
             hp.prev_epilogue.prev_ar_buf = ffn_ar_buf;
-            hp.prev_epilogue.prev_ar_buf_id = BufferId::NEMOCHONK_MOE_FUSED_AR;
+            hp.prev_epilogue.prev_ar_buf_id = nemochonk::NEMOCHONK_MOE_FUSED_AR;
             hp.prev_epilogue.routed_norm_w = findTensor(lp + "ffn_routed_norm.weight", nullptr);
             hp.prev_epilogue.latent_up = makeMat(nullptr, lp + "ffn_latent_up.weight", H, D_latent);
             hp.prev_epilogue.rms_eps = cfg.rmsNormEps();

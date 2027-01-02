@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test
 {
@@ -250,9 +251,9 @@ void proveAdmission(DeviceId device,bool proveArchive=false)
         const auto schema=graph.getSchema();
         const auto requirements=BufferAllocator::resolveLayerBuffers(schema,graph.getResolverConfig(1));
         BufferArena arena(::llaminar2::test::cpuArenaFixtureConfig(&factory));
-        constexpr std::array owners{BufferId::QFN_PLE_TOKEN_HISTORY,BufferId::QFN_PLE_CONV_HISTORY,
-            BufferId::QFN_QSA_POOLED_KEYS,BufferId::QFN_QSA_PARTIAL_KEYS};
-        constexpr std::array protocols{BufferId::QFN_NGRAM_LOOKUP_STATE,BufferId::QFN_QSA_REPLAY};
+        constexpr std::array owners{qwen4exp::QFN_PLE_TOKEN_HISTORY,qwen4exp::QFN_PLE_CONV_HISTORY,
+            qwen4exp::QFN_QSA_POOLED_KEYS,qwen4exp::QFN_QSA_PARTIAL_KEYS};
+        constexpr std::array protocols{qwen4exp::QFN_NGRAM_LOOKUP_STATE,qwen4exp::QFN_QSA_REPLAY};
         for(const auto role:{owners[0],owners[1],owners[2],owners[3],protocols[0],protocols[1]}) {
             const auto declarations=qwen4ExpBufferDeclarations();
             const auto declaration=std::find_if(declarations.begin(),declarations.end(),

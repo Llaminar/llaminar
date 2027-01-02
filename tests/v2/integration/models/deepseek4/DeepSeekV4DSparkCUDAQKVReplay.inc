@@ -101,13 +101,13 @@ void replayCUDADraftQKVWave(BufferArena &arena,
             post.push_back(std::move(capture));
         }
     constexpr std::array postObservations{
-        std::pair{B::DSPARK_OUT_RANK, "_attn_low_rank"}, std::pair{B::DSPARK_OUT, "_attn_out"},
-        std::pair{B::DSPARK_NORMALIZED, "_ffn_norm"}, std::pair{B::DSPARK_ROUTE_IDS, "_router_ids"},
-        std::pair{B::DSPARK_ROUTE_WEIGHTS, "_router_weights"}, std::pair{B::DSPARK_ROUTED, "_moe_routed"},
-        std::pair{B::DSPARK_SHARED, "_moe_shared"}, std::pair{B::DSPARK_TRUNK, "_layer_out"}};
+        std::pair{deepseek4::DSPARK_OUT_RANK, "_attn_low_rank"}, std::pair{deepseek4::DSPARK_OUT, "_attn_out"},
+        std::pair{deepseek4::DSPARK_NORMALIZED, "_ffn_norm"}, std::pair{deepseek4::DSPARK_ROUTE_IDS, "_router_ids"},
+        std::pair{deepseek4::DSPARK_ROUTE_WEIGHTS, "_router_weights"}, std::pair{deepseek4::DSPARK_ROUTED, "_moe_routed"},
+        std::pair{deepseek4::DSPARK_SHARED, "_moe_shared"}, std::pair{deepseek4::DSPARK_TRUNK, "_layer_out"}};
     std::vector<std::array<std::vector<float>, postObservations.size()>> firstPost(m.stages());
     const std::array<std::pair<B, const char *>, 3> observations{{
-        {B::DSPARK_NORMALIZED, "_attn_norm"}, {B::DSPARK_QUERY, "_query"}, {B::DSPARK_KV, "_block_kv"}}};
+        {deepseek4::DSPARK_NORMALIZED, "_attn_norm"}, {deepseek4::DSPARK_QUERY, "_query"}, {deepseek4::DSPARK_KV, "_block_kv"}}};
     std::vector<std::array<std::vector<float>, 3>> first(m.stages());
     for (const auto scenario : {1u, 2u, 1u})
     {
@@ -117,14 +117,14 @@ void replayCUDADraftQKVWave(BufferArena &arena,
         const auto &o = variants.at(0).at("observed");
         const auto pos = o.at("block_positions").at("values").get<std::vector<std::int32_t>>();
         ASSERT_EQ(pos.size(), static_cast<std::size_t>(m.blockSize()));
-        ASSERT_TRUE(upload(B::DSPARK_POSITIONS, pos));
+        ASSERT_TRUE(upload(deepseek4::DSPARK_POSITIONS, pos));
         for (std::size_t l = 0; l < m.stages(); ++l)
         {
             SCOPED_TRACE(::testing::Message() << "scenario " << scenario << " layer " << l);
             const auto prior = l ? "draft" + std::to_string(l - 1u) + "_layer_out" : "embedding_trunk";
             const auto trunk = o.at(prior).at("values").get<std::vector<float>>();
             ASSERT_EQ(trunk.size(), static_cast<std::size_t>(m.blockSize()) * m.block().hcWidth);
-            ASSERT_TRUE(upload(B::DSPARK_TRUNK, trunk));
+            ASSERT_TRUE(upload(deepseek4::DSPARK_TRUNK, trunk));
             ASSERT_TRUE(native[l]->launch());
             for (std::size_t n = 0; n < observations.size(); ++n)
             {
@@ -159,8 +159,8 @@ void replayCUDADraftQKVWave(BufferArena &arena,
             if (!includePost) continue;
             const auto key = "draft" + std::to_string(l);
             const auto attended = o.at(key + "_attn_core").at("values").get<std::vector<float>>();
-            ASSERT_EQ(arena.getTensor(B::DSPARK_ATTN)->size_bytes(), attended.size() * sizeof(float));
-            ASSERT_TRUE(upload(B::DSPARK_ATTN, attended));
+            ASSERT_EQ(arena.getTensor(deepseek4::DSPARK_ATTN)->size_bytes(), attended.size() * sizeof(float));
+            ASSERT_TRUE(upload(deepseek4::DSPARK_ATTN, attended));
             ASSERT_TRUE(post[l]->launch());
             for (std::size_t n = 0; n < postObservations.size(); ++n)
             {
@@ -172,7 +172,7 @@ void replayCUDADraftQKVWave(BufferArena &arena,
                 ASSERT_TRUE(backend->synchronizeStream(stream, device.ordinal));
                 for (std::size_t i = 0; i < output.size(); ++i)
                     EXPECT_LE(std::abs(output[i] - expected[i]), 3e-4f + 8e-4f*std::abs(expected[i])) << suffix << '[' << i << ']';
-                if (id == B::DSPARK_ROUTE_IDS) EXPECT_EQ(output, expected);
+                if (id == deepseek4::DSPARK_ROUTE_IDS) EXPECT_EQ(output, expected);
                 if (scenario == 1)
                 {
                     auto &previous = firstPost[l][n];

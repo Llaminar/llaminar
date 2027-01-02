@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include <deque>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 namespace
@@ -121,9 +122,9 @@ struct TerminalFixture
         ModelBuffers buffers;
         buffers.current_hidden=&trunk; buffers.logits=&logits;
         buffers.layer_buffers.normalized=&normalized;
-        buffers.layer_buffers.extensions[BufferId::QFN_HC_NORMALIZED]=&branchNormalized;
-        buffers.layer_buffers.extensions[BufferId::QFN_HC_DOWN]=&downRows;
-        buffers.layer_buffers.extensions[BufferId::QFN_HC_READ_LOGITS]=&readLogits;
+        buffers.layer_buffers.extensions[qwen4exp::QFN_HC_NORMALIZED]=&branchNormalized;
+        buffers.layer_buffers.extensions[qwen4exp::QFN_HC_DOWN]=&downRows;
+        buffers.layer_buffers.extensions[qwen4exp::QFN_HC_READ_LOGITS]=&readLogits;
         graph.setBuffers(buffers);
     }
     /** @return Actual common graph entrypoint, including policy resolution and prepared stage construction. */

@@ -8,6 +8,7 @@
  * arithmetic, communication or model-state mirror lives in this adapter.
  */
 #pragma once
+#include "Qwen4ExpBufferId.h"
 #include "../qwen35moe/Qwen35MoEGraph.h"
 #include "../../execution/qwen4exp/ImmutableLookupExecutionBoundary.h"
 #include "../../execution/qwen4exp/Qwen4ExpAuxiliaryState.h"
@@ -99,6 +100,8 @@ protected:
     std::string addModelAttentionPreparation(ComputeGraph &graph,const AttentionConsumerBinding &binding) override;
     /** @copydoc QwenGraphBase::addModelAttentionConsumer */
     std::optional<std::string> addModelAttentionConsumer(ComputeGraph &graph,const AttentionConsumerBinding &binding) override;
+    uint32_t modelPrivateBufferCount() const noexcept override { return qwen4exp::kModelBufferCount; }
+    std::span<const char *const> modelPrivateBufferNames() const noexcept override { return qwen4exp::kModelBufferNames; }
 private:
   struct EarlyPrefix;
   struct PooledPrefix;

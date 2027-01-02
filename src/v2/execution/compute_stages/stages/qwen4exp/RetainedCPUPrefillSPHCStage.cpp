@@ -21,6 +21,7 @@
 #include "kernels/cpu/qwen4exp/CPUQwen4ExpSIMD.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
 #include "loaders/PreparedWeightStore.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorKernels.h"
@@ -86,7 +87,7 @@ namespace llaminar2
         bool stageTouchesHCBuffers(const IComputeStage *stage)
         {
             return stageTouchesBuffer(stage, BufferId::HIDDEN_STATE) ||
-                   stageTouchesBuffer(stage, BufferId::QFN_HC_WRITE_LOGITS);
+                   stageTouchesBuffer(stage, qwen4exp::QFN_HC_WRITE_LOGITS);
         }
 
         struct CPUPrefillHCSiteDesc

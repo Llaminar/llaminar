@@ -72,6 +72,7 @@
 #include <sys/resource.h>
 #include <fstream>
 #include "loaders/AdaptiveImmutableLookupGeometry.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test {
 namespace {

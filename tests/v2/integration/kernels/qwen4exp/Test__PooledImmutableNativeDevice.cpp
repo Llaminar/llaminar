@@ -33,6 +33,7 @@
 #include <optional>
 #include <cmath>
 #include <nlohmann/json.hpp>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 namespace {
 namespace q=qwen4exp;namespace n=q::pooled_native;namespace p=q::adaptive_lookup::pooled;
@@ -88,23 +89,23 @@ public:
     bool supportsBackend(ComputeBackendType backend)const override{return (device().is_cuda() && backend==ComputeBackendType::GPU_CUDA) || (device().is_rocm() && backend==ComputeBackendType::GPU_ROCM);}
     /** @return Exact actual source/directed-input dependencies and separately admitted output roles. */
     StageBufferContract bufferContract()const override{
-        auto contract=StageBufferContract::build().addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_FRAME,"INT8");
+        auto contract=StageBufferContract::build().addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_FRAME,"INT8");
         if(action_==f::Action::DeliverPins || action_==f::Action::DeliverFree || action_==f::Action::DeliverVictims || action_==f::Action::SourceHeader)
-            contract.addInput(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
+            contract.addInput(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
         if(action_==f::Action::DeliverPins || action_==f::Action::DeliverFree || action_==f::Action::DeliverVictims || action_==f::Action::DeliverSource)
-            contract.addPreallocatedOutput(BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,"INT8");
-        if(action_==f::Action::SourceHeader || action_==f::Action::DeliverSource)contract.addPreallocatedInOut(BufferId::QFN_NGRAM_LOOKUP_STATE,"INT8");
+            contract.addPreallocatedOutput(qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,"INT8");
+        if(action_==f::Action::SourceHeader || action_==f::Action::DeliverSource)contract.addPreallocatedInOut(qwen4exp::QFN_NGRAM_LOOKUP_STATE,"INT8");
         if(action_==f::Action::CorruptFrequencyEpoch){
-            contract.addInput(BufferId::QFN_POOLED_OWNER_NATIVE,"INT8");
-            contract.addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_POLICY,"INT8");
-            contract.addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
+            contract.addInput(qwen4exp::QFN_POOLED_OWNER_NATIVE,"INT8");
+            contract.addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_POLICY,"INT8");
+            contract.addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
         }
         if(action_==f::Action::DeliverFailedFree){
-            contract.addInput(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
-            contract.addPreallocatedOutput(BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,"INT8");
+            contract.addInput(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
+            contract.addPreallocatedOutput(qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,"INT8");
         }
-        if(action_==f::Action::DeliverSource){contract.addInput(BufferId::QFN_POOLED_OWNER_FRAME,"INT8");contract.addWeight(source_.get());}
-        if(action_==f::Action::ReadRows)contract.addInput(BufferId::QFN_POOLED_OWNER_CACHE,"INT8").addPreallocatedOutput(BufferId::QFN_NGRAM_NATIVE_ROWS,"INT8");
+        if(action_==f::Action::DeliverSource){contract.addInput(qwen4exp::QFN_POOLED_OWNER_FRAME,"INT8");contract.addWeight(source_.get());}
+        if(action_==f::Action::ReadRows)contract.addInput(qwen4exp::QFN_POOLED_OWNER_CACHE,"INT8").addPreallocatedOutput(qwen4exp::QFN_NGRAM_NATIVE_ROWS,"INT8");
         return contract;
     }
     /** @return No live device state is dumped through this fixture stage. */
@@ -249,11 +250,11 @@ public:
         requireNative(bool(code),"Requested pooled native backend has no compiled production bundle");
         code->initialize(*owner,stream);code->initialize(*coordinator,stream);
         bindPooledNativeRoots(arena,*owner);bindPooledNativeRoots(arena,*coordinator);
-        requireNative(arena.registerExternalBuffer(BufferId::QFN_NGRAM_ROW_IDS,ids) &&
+        requireNative(arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_ROW_IDS,ids) &&
             arena.registerExternalBuffer(BufferId::PREFILL_CHUNK_GEOMETRY,count) &&
-            arena.registerExternalBuffer(BufferId::QFN_NGRAM_LOOKUP_STATE,trace),"Native diagnostic original input registration failed");
+            arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_LOOKUP_STATE,trace),"Native diagnostic original input registration failed");
         if(mode==RecordedTrace::SuccessfulSource){
-            requireNative(arena.registerExternalBuffer(BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,io) && arena.registerExternalBuffer(BufferId::QFN_NGRAM_NATIVE_ROWS,output),"Native source diagnostic persistent role registration failed");
+            requireNative(arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,io) && arena.registerExternalBuffer(qwen4exp::QFN_NGRAM_NATIVE_ROWS,output),"Native source diagnostic persistent role registration failed");
             const auto args=fixtureArgs();
 #ifdef HAVE_CUDA
             if(device.is_cuda())f::launchCUDA(f::Action::PoisonCache,args,stream);
@@ -285,23 +286,23 @@ public:
     /** @brief Add one actual checked owner stage; C0 never declares payload or record dummy roots. */
     void add(n::OwnerAction action,std::optional<std::size_t> header_bytes=std::nullopt){
         q::PooledNativeOperandSpans spans{};const auto cr=coordinator->roots();const auto oroot=owner->roots();
-        input(spans,q::PooledNativeOperand::Invocation,cr.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator->plan().parameters().native.invocation,sizeof(n::Invocation));
+        input(spans,q::PooledNativeOperand::Invocation,cr.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator->plan().parameters().native.invocation,sizeof(n::Invocation));
         if(header_bytes){
-            input(spans,q::PooledNativeOperand::Frontier,oroot.native,BufferId::QFN_POOLED_OWNER_NATIVE,owner->plan().parameters().native.header,*header_bytes);}
+            input(spans,q::PooledNativeOperand::Frontier,oroot.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,owner->plan().parameters().native.header,*header_bytes);}
         if(mode==RecordedTrace::SuccessfulSource){const auto& plan=owner->plan().parameters();
             const auto replies=plan.native.reply_capacity;
-            if(action==n::OwnerAction::Pin){input(spans,q::PooledNativeOperand::Records,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.records,std::size_t{replies}*sizeof(p::OwnerCommand));
-                input(spans,q::PooledNativeOperand::RecordBytes,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.record_bytes,8);}
+            if(action==n::OwnerAction::Pin){input(spans,q::PooledNativeOperand::Records,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.records,std::size_t{replies}*sizeof(p::OwnerCommand));
+                input(spans,q::PooledNativeOperand::RecordBytes,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.record_bytes,8);}
             if(action==n::OwnerAction::AcceptFree || action==n::OwnerAction::AcceptVictim){
-                input(spans,q::PooledNativeOperand::Records,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.records,std::size_t{replies}*sizeof(p::AllocationDecision));
-                input(spans,q::PooledNativeOperand::Frontier,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.header,action==n::OwnerAction::AcceptFree?sizeof(n::FreePlanHeader):sizeof(n::VictimPlanHeader));}
+                input(spans,q::PooledNativeOperand::Records,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.records,std::size_t{replies}*sizeof(p::AllocationDecision));
+                input(spans,q::PooledNativeOperand::Frontier,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.header,action==n::OwnerAction::AcceptFree?sizeof(n::FreePlanHeader):sizeof(n::VictimPlanHeader));}
             if(action==n::OwnerAction::SealSource || action==n::OwnerAction::ApplySourceDelivery)
-                input(spans,q::PooledNativeOperand::Frontier,trace,BufferId::QFN_NGRAM_LOOKUP_STATE,64,sizeof(n::SourceFrontier));
+                input(spans,q::PooledNativeOperand::Frontier,trace,qwen4exp::QFN_NGRAM_LOOKUP_STATE,64,sizeof(n::SourceFrontier));
             if(action==n::OwnerAction::ApplySourceDelivery){
-                input(spans,q::PooledNativeOperand::Records,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.records,std::size_t{replies}*sizeof(n::Fill));
-                input(spans,q::PooledNativeOperand::RecordBytes,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.record_bytes,8);
-                input(spans,q::PooledNativeOperand::Payload,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.payload,std::size_t{replies}*plan.row_bytes);
-                input(spans,q::PooledNativeOperand::PayloadBytes,io,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.payload_bytes,8);}
+                input(spans,q::PooledNativeOperand::Records,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.records,std::size_t{replies}*sizeof(n::Fill));
+                input(spans,q::PooledNativeOperand::RecordBytes,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.record_bytes,8);
+                input(spans,q::PooledNativeOperand::Payload,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.payload,std::size_t{replies}*plan.row_bytes);
+                input(spans,q::PooledNativeOperand::PayloadBytes,io,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,ioOffsets.payload_bytes,8);}
         }
         auto operands=q::PooledImmutableOwnerOperands(action,owner->plan(),std::move(spans));
         stages.push_back(std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Owner{action,owner,std::move(operands)}));
@@ -310,25 +311,25 @@ public:
     void add(n::CoordinatorAction action){
         q::PooledNativeOperandSpans spans{};std::optional<n::OriginalRows> rows;
         if(action==n::CoordinatorAction::Begin){rows=n::OriginalRows{DeviceRowRange::deviceCounted(maximum,static_cast<const std::int32_t*>(count->gpu_data_ptr())),originalWidth};
-            input(spans,q::PooledNativeOperand::Ids,ids,BufferId::QFN_NGRAM_ROW_IDS,0,maximum*(originalWidth==n::OriginalIdWidth::UInt32?4u:8u));
-            input(spans,q::PooledNativeOperand::Admission,trace,BufferId::QFN_NGRAM_LOOKUP_STATE,0,8);
+            input(spans,q::PooledNativeOperand::Ids,ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,maximum*(originalWidth==n::OriginalIdWidth::UInt32?4u:8u));
+            input(spans,q::PooledNativeOperand::Admission,trace,qwen4exp::QFN_NGRAM_LOOKUP_STATE,0,8);
             input(spans,q::PooledNativeOperand::OriginalCount,count,BufferId::PREFILL_CHUNK_GEOMETRY,0,4);}
         if(action==n::CoordinatorAction::SealPins || action==n::CoordinatorAction::Finish || action==n::CoordinatorAction::PlanFree || action==n::CoordinatorAction::CompleteFree || action==n::CoordinatorAction::CompleteVictims || action==n::CoordinatorAction::Publish)
-            input(spans,q::PooledNativeOperand::Frontier,owner->roots().native,BufferId::QFN_POOLED_OWNER_NATIVE,owner->plan().parameters().native.header,
+            input(spans,q::PooledNativeOperand::Frontier,owner->roots().native,qwen4exp::QFN_POOLED_OWNER_NATIVE,owner->plan().parameters().native.header,
                 action==n::CoordinatorAction::SealPins?sizeof(p::PinHeader):action==n::CoordinatorAction::Finish?sizeof(p::RetiredHeader):
                 action==n::CoordinatorAction::PlanFree?sizeof(n::Availability):action==n::CoordinatorAction::CompleteFree?sizeof(p::FreeAllocationReceipt):
                 action==n::CoordinatorAction::CompleteVictims?sizeof(p::VictimAllocationReceipt):sizeof(p::ReadyHeader));
-        if(action==n::CoordinatorAction::Cancel){input(spans,q::PooledNativeOperand::Source,trace,BufferId::QFN_NGRAM_LOOKUP_STATE,64,sizeof(n::SourceFrontier));
+        if(action==n::CoordinatorAction::Cancel){input(spans,q::PooledNativeOperand::Source,trace,qwen4exp::QFN_NGRAM_LOOKUP_STATE,64,sizeof(n::SourceFrontier));
             const auto replies=coordinator->plan().parameters().native.reply_capacity;
             if(replies){const auto& plan=owner->plan().parameters();
-                input(spans,q::PooledNativeOperand::Records,owner->roots().frame,BufferId::QFN_POOLED_OWNER_FRAME,plan.frame.release_receipts,std::size_t{replies}*sizeof(p::ReleaseReceipt));
-                input(spans,q::PooledNativeOperand::RecordBytes,owner->roots().native,BufferId::QFN_POOLED_OWNER_NATIVE,plan.native.progress+offsetof(n::OwnerProgress,release_bytes),8);}}
+                input(spans,q::PooledNativeOperand::Records,owner->roots().frame,qwen4exp::QFN_POOLED_OWNER_FRAME,plan.frame.release_receipts,std::size_t{replies}*sizeof(p::ReleaseReceipt));
+                input(spans,q::PooledNativeOperand::RecordBytes,owner->roots().native,qwen4exp::QFN_POOLED_OWNER_NATIVE,plan.native.progress+offsetof(n::OwnerProgress,release_bytes),8);}}
         if(action==n::CoordinatorAction::SealSource || action==n::CoordinatorAction::Publish)
-            input(spans,q::PooledNativeOperand::Source,trace,BufferId::QFN_NGRAM_LOOKUP_STATE,64,sizeof(n::SourceFrontier));
+            input(spans,q::PooledNativeOperand::Source,trace,qwen4exp::QFN_NGRAM_LOOKUP_STATE,64,sizeof(n::SourceFrontier));
         if(action==n::CoordinatorAction::AcquirePins || action==n::CoordinatorAction::AcquireFree || action==n::CoordinatorAction::AcquireVictims){const auto& plan=owner->plan().parameters();
-            input(spans,q::PooledNativeOperand::Records,owner->roots().native,BufferId::QFN_POOLED_OWNER_NATIVE,plan.native.replies,
+            input(spans,q::PooledNativeOperand::Records,owner->roots().native,qwen4exp::QFN_POOLED_OWNER_NATIVE,plan.native.replies,
                 std::size_t{coordinator->plan().parameters().native.reply_capacity}*sizeof(p::Grant));
-            input(spans,q::PooledNativeOperand::RecordBytes,owner->roots().native,BufferId::QFN_POOLED_OWNER_NATIVE,plan.native.progress+offsetof(n::OwnerProgress,reply_bytes),8);}
+            input(spans,q::PooledNativeOperand::RecordBytes,owner->roots().native,qwen4exp::QFN_POOLED_OWNER_NATIVE,plan.native.progress+offsetof(n::OwnerProgress,reply_bytes),8);}
         auto operands=q::PooledImmutableCoordinatorOperands(action,coordinator->plan(),rows,std::move(spans));
         stages.push_back(std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,coordinator,std::move(operands)}));
     }

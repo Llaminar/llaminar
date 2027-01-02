@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 using namespace testing;
@@ -2325,12 +2326,12 @@ TEST(Test__MTPSpecStateContract, CPUBatchPublishesValidatedNativePrefixesAndPres
 TEST(Test__MTPSpecStateContract, AcceptedArenaOutputsMergeWithoutCandidateOrAllocationAuthority)
 {
     DeclaredPublicationStage qsa({
-        {BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", false}});
+        {qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", false}});
     DeclaredPublicationStage ple({
-        {BufferId::QFN_PLE_TOKEN_HISTORY, BufferAccess::WRITE, "INT32", false},
-        {BufferId::QFN_PLE_CONV_HISTORY, BufferAccess::WRITE, "FP32", false}});
+        {qwen4exp::QFN_PLE_TOKEN_HISTORY, BufferAccess::WRITE, "INT32", false},
+        {qwen4exp::QFN_PLE_CONV_HISTORY, BufferAccess::WRITE, "FP32", false}});
     DeclaredPublicationStage duplicate({
-        {BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", false}});
+        {qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", false}});
     FakeVerifierStateStage raw_state(true);
     EXPECT_TRUE(raw_state.verifierStatePublicationOutputs().empty());
     using Publication = MTPSpeculativeStatePublicationStage;
@@ -2346,9 +2347,9 @@ TEST(Test__MTPSpecStateContract, AcceptedArenaOutputsMergeWithoutCandidateOrAllo
         Publication stage(params); // Contract-only: no validate/execute or GPU capability claim.
         const auto contract = stage.bufferContract();
         const std::array expected{
-            std::pair{BufferId::QFN_QSA_PARTIAL_KEYS, "FP32"},
-            std::pair{BufferId::QFN_PLE_TOKEN_HISTORY, "INT32"},
-            std::pair{BufferId::QFN_PLE_CONV_HISTORY, "FP32"}};
+            std::pair{qwen4exp::QFN_QSA_PARTIAL_KEYS, "FP32"},
+            std::pair{qwen4exp::QFN_PLE_TOKEN_HISTORY, "INT32"},
+            std::pair{qwen4exp::QFN_PLE_CONV_HISTORY, "FP32"}};
         for (const auto &[id, dtype] : expected)
         {
             ASSERT_EQ(std::count_if(contract.outputs.begin(), contract.outputs.end(),
@@ -2361,8 +2362,8 @@ TEST(Test__MTPSpecStateContract, AcceptedArenaOutputsMergeWithoutCandidateOrAllo
         }
         for (const auto &binding : contract.outputs)
         {
-            EXPECT_NE(binding.id, BufferId::QFN_QSA_CANDIDATE_RAW_KEYS);
-            EXPECT_NE(binding.id, BufferId::QFN_PLE_RETAINED_TOKENS);
+            EXPECT_NE(binding.id, qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS);
+            EXPECT_NE(binding.id, qwen4exp::QFN_PLE_RETAINED_TOKENS);
         }
         EXPECT_TRUE(contract.workspaces.empty());
         if (authority == Publication::Authority::PipelineFollower)
@@ -2379,13 +2380,13 @@ TEST(Test__MTPSpecStateContract, AcceptedArenaOutputsRejectConflictingOrAllocati
 {
     using Publication = MTPSpeculativeStatePublicationStage;
     DeclaredPublicationStage valid({
-        {BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", false}});
+        {qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", false}});
     for (const BufferBinding invalid : {
-        BufferBinding{BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "INT32", false},
-        BufferBinding{BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::READ, "FP32", false},
-        BufferBinding{BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::READWRITE, "FP32", false},
-        BufferBinding{BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", true},
-        BufferBinding{BufferId::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, nullptr, false}})
+        BufferBinding{qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "INT32", false},
+        BufferBinding{qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::READ, "FP32", false},
+        BufferBinding{qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::READWRITE, "FP32", false},
+        BufferBinding{qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, "FP32", true},
+        BufferBinding{qwen4exp::QFN_QSA_PARTIAL_KEYS, BufferAccess::WRITE, nullptr, false}})
     {
         DeclaredPublicationStage malformed({invalid});
         Publication::Params params;

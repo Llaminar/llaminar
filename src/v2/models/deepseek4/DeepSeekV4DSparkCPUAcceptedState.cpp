@@ -3,6 +3,7 @@
  * @brief Publish the accepted target prefix and corresponding prepared draft state before advancing a CPU frontier.
  */
 #include "DeepSeekV4DSparkCPUAcceptedState.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "DeepSeekV4NextNCPUGraph.h"
@@ -32,9 +33,9 @@ std::vector<GraphArenaStorageEntry> makeCPUPairedContextWorkspace(
     auto scratch = makeDSparkCommittedContextWorkspace(manifest, device);
     const auto ringBytes = manifest.contextLayout().ringBytes();
     require(ringBytes > 0 && ringBytes % sizeof(std::int32_t) == 0, "original packed draft ring is not word-aligned");
-    constexpr auto ring = BufferId::DSPARK_RING;
+    constexpr auto ring = deepseek4::DSPARK_RING;
     return {std::move(scratch[0]), std::move(scratch[1]), std::move(scratch[2]),
-        GraphArenaStorageEntry{ring, {.name = bufferIdName(ring), .role = BufferRole::INOUT,
+        GraphArenaStorageEntry{ring, {.name = deepseek4::bufferIdName(ring), .role = BufferRole::INOUT,
             .shape = {1, ringBytes / sizeof(std::int32_t)}, .tensor_type = BufferTensorType::INT32, .device = device}}};
 }
 
@@ -83,11 +84,11 @@ DSparkCPUAcceptedState::DSparkCPUAcceptedState(const DSparkCPUExactTargetFamily 
         return;
     }
     const DSparkContextAppendArena contextOperands{
-        {operand(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
-        {operand(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},
-        {operand(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
+        {operand(deepseek4::DSPARK_CONTEXT_CAPTURE), deepseek4::DSPARK_CONTEXT_CAPTURE},
+        {operand(deepseek4::DSPARK_CONTEXT_PROJECTED), deepseek4::DSPARK_CONTEXT_PROJECTED},
+        {operand(deepseek4::DSPARK_CONTEXT_LATENT), deepseek4::DSPARK_CONTEXT_LATENT},
         {positions, B::MTP_VERIFIER_POSITION_IDS},
-        {operand(B::DSPARK_RING), B::DSPARK_RING}};
+        {operand(deepseek4::DSPARK_RING), deepseek4::DSPARK_RING}};
     for (int rows = 1; rows <= widths; ++rows)
     {
         auto &leaf = contextByRows_[static_cast<std::size_t>(rows - 1)];

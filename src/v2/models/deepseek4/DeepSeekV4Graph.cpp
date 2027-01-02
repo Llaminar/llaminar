@@ -269,12 +269,12 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
             device_state_publication_stream, sequence_lengths_device, absolute_position_ids_device);
     };
     hooks.embedding_destination = [this](TensorBase * /*ordinary_trunk*/) {
-        auto *tensor = core_.buffers().layer_buffers.get(BufferId::QFN_EMBEDDING_ROWS);
+        auto *tensor = core_.buffers().layer_buffers.get(BufferId::EMBEDDING_ROWS);
         if (!tensor)
-            throw std::invalid_argument("DeepSeek-V4 vocabulary lookup requires QFN_EMBEDDING_ROWS");
+            throw std::invalid_argument("DeepSeek-V4 vocabulary lookup requires EMBEDDING_ROWS");
         return tensor;
     };
-    hooks.embedding_buffer_id = []() { return BufferId::QFN_EMBEDDING_ROWS; };
+    hooks.embedding_buffer_id = []() { return BufferId::EMBEDDING_ROWS; };
     hooks.add_embedding_trunk_expansion = [this](
         ComputeGraph &graph, TensorBase *embedding, TensorBase *trunk,
         const std::string &dependency, int rows, DeviceId device) {
@@ -556,13 +556,13 @@ GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
     applyDeepSeekV4RequestContext(resolver, model, rows, core_.config().max_seq_len);
     // The persistent attention banks are written by participant-local device
     // stages. CPU participants still own ordinary host storage for them.
-    for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-                          BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
-                          BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
+    for (const auto id : {deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL,
+                          deepseek4::DSV4_COMP_RING_KV, deepseek4::DSV4_COMP_RING_SCORE,
+                          deepseek4::DSV4_IDX_RING_KV, deepseek4::DSV4_IDX_RING_SCORE})
         resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
     // Image request producers publish directly to the participant bank/map
     // from explicit staging or the rooted device encoder, not host mirrors.
-    for (const auto id : {BufferId::DSV4_IMAGE_BANK, BufferId::DSV4_IMAGE_ROW_MAP})
+    for (const auto id : {deepseek4::DSV4_IMAGE_BANK, deepseek4::DSV4_IMAGE_ROW_MAP})
         resolver.gpu_root_storage.emplace(id, BufferDescriptor::StoragePolicy::DeviceOnly);
     // All model-declared scratch is produced by the graph, including embedding output rows.
     for (const auto &entry : deepSeekV4BufferDeclarations())
@@ -614,7 +614,7 @@ void DeepSeekV4Graph::sealCPUTargetCapture(CaptureManifest manifest)
         core_.modelContext()->concreteLoader().predictorMaterialization() != SharedPredictorMaterialization::Active ||
         manifest->hidden() != core_.config().deepseek_v4->hidden() || manifest->targetLayers().back() >= core_.config().deepseek_v4->layers())
         throw std::invalid_argument("DeepSeek-V4 CPU HC tape requires its original admitted active pair before forward construction");
-    constexpr auto role = BufferId::DSPARK_CONTEXT_CAPTURE;
+    constexpr auto role = deepseek4::DSPARK_CONTEXT_CAPTURE;
     auto *root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(role));
     if (!root || root->transferStorageOwner() != root || root->home_device() != core_.config().default_device ||
         root->native_type() != TensorType::FP32 || root->shape() !=
@@ -652,8 +652,8 @@ GraphArenaStorageEntry DeepSeekV4Graph::declareCUDAPrefillHCTape(
     if (!device.is_valid() || !device.is_cuda() || !width || !window ||
         window > std::numeric_limits<std::size_t>::max() / sizeof(float) / width)
         throw std::invalid_argument("DeepSeek-V4 native prefill HC tape needs its original CUDA window and feature width");
-    constexpr auto role = BufferId::DSPARK_CONTEXT_CAPTURE;
-    return {role, {.name = bufferIdName(role), .role = BufferRole::INOUT, .shape = {window, width},
+    constexpr auto role = deepseek4::DSPARK_CONTEXT_CAPTURE;
+    return {role, {.name = deepseek4::bufferIdName(role), .role = BufferRole::INOUT, .shape = {window, width},
         .tensor_type = BufferTensorType::FP32, .device = device}};
 }
 
@@ -746,7 +746,7 @@ std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierAct
                              std::pair{BufferId::MOE_EXPERT_WEIGHTS, model.expertsUsed()},
                              std::pair{BufferId::MOE_COMBINED_OUTPUT, model.hidden()},
                              std::pair{BufferId::MOE_SHARED_EXPERT_OUTPUT, model.hidden()}})
-        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+        roots.push_back({id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::SCRATCH,
             .shape = {rows, static_cast<std::size_t>(columns)}, .tensor_type = BufferTensorType::FP32, .device = device}});
     roots.push_back({BufferId::ALL_POSITION_LOGITS, {.name = "verifier_logits", .role = BufferRole::OUTPUT,
         .shape = {rows, static_cast<std::size_t>(model.vocab())}, .tensor_type = BufferTensorType::FP32, .device = device}});
@@ -754,18 +754,18 @@ std::vector<GraphArenaStorageEntry> DeepSeekV4Graph::declareCUDAExactVerifierAct
         roots.push_back({BufferId::ALL_POSITION_LOGITS_LOCAL, {.name = "verifier_logits_local", .role = BufferRole::SCRATCH,
             .shape = {rows, static_cast<std::size_t>(model.vocab() / members)}, .tensor_type = BufferTensorType::FP32, .device = device}});
     for (auto id : {BufferId::MTP_VERIFIER_INPUT_TOKENS, BufferId::MTP_VERIFIER_POSITION_IDS})
-        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INPUT,
+        roots.push_back({id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::INPUT,
             .shape = {1u, rows}, .tensor_type = BufferTensorType::INT32, .device = device}});
-    roots.push_back({BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS, {.name = "dspark_accepted_counts", .role = BufferRole::INOUT,
+    roots.push_back({deepseek4::DSPARK_VERIFY_ACCEPTED_COUNTS, {.name = "dspark_accepted_counts", .role = BufferRole::INOUT,
         .shape = {1u, 2u}, .tensor_type = BufferTensorType::INT32, .device = device}});
     constexpr auto receiptWords = (sizeof(deepseek4::DSparkGenerationDecision) + sizeof(std::int32_t) - 1) / sizeof(std::int32_t);
-    roots.push_back({BufferId::DSPARK_VERIFY_DECISION_RECEIPT, {.name = "dspark_decision_receipt", .role = BufferRole::INOUT,
+    roots.push_back({deepseek4::DSPARK_VERIFY_DECISION_RECEIPT, {.name = "dspark_decision_receipt", .role = BufferRole::INOUT,
         .shape = {1u, receiptWords}, .tensor_type = BufferTensorType::INT32, .device = device}});
     // One partial per admitted row is sufficient for the strided reduction. The
     // exact child supplies its own width; this declaration does not launch work.
-    for (auto [id, type] : {std::pair{BufferId::DSPARK_VERIFY_GREEDY_IDS, BufferTensorType::INT32},
-                            std::pair{BufferId::DSPARK_VERIFY_GREEDY_VALUES, BufferTensorType::FP32}})
-        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::SCRATCH,
+    for (auto [id, type] : {std::pair{deepseek4::DSPARK_VERIFY_GREEDY_IDS, BufferTensorType::INT32},
+                            std::pair{deepseek4::DSPARK_VERIFY_GREEDY_VALUES, BufferTensorType::FP32}})
+        roots.push_back({id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::SCRATCH,
             .shape = {2u, rows}, .tensor_type = type, .device = device}});
     return roots;
 }
@@ -810,7 +810,7 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
         auto *tensor = dynamic_cast<TensorBase *>(arena.getTensor(id));
         if (!tensor || tensor->home_device() != device || tensor->transferStorageOwner() != tensor ||
             tensor->native_type() != TensorType::FP32 || !tensor->gpu_data_ptr())
-            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted FP32 root ") + bufferIdName(id));
+            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted FP32 root ") + deepseek4::bufferIdName(id));
         return tensor;
     };
     bindings.logits = root(BufferId::ALL_POSITION_LOGITS);
@@ -821,7 +821,7 @@ std::unique_ptr<DeepSeekV4Graph> DeepSeekV4Graph::makeCUDAExactVerifier(
     builder->setBuffers(bindings);
     if (cuda_prefill_tape_)
     {
-        constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
+        constexpr auto id = deepseek4::DSPARK_CONTEXT_CAPTURE;
         if (arena.getTensor(id) != core_.arena()->getTensor(id))
             throw std::invalid_argument("DeepSeek-V4 verifier must borrow the original target HC tape root");
         builder->sealCUDAPrefillHCTape(cuda_prefill_tape_);
@@ -834,7 +834,7 @@ const std::int32_t *DeepSeekV4Graph::cudaAcceptedCounts() const
     const auto device = core_.config().default_device;
     if (!device.is_cuda() || !core_.arena() || !core_.config().deepseek_v4_verifier)
         throw std::invalid_argument("DeepSeek-V4 accepted CUDA bank leaf requires its exact verifier builder");
-    const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(BufferId::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    const auto *root = dynamic_cast<const TensorBase *>(core_.arena()->getTensor(deepseek4::DSPARK_VERIFY_ACCEPTED_COUNTS));
     if (!root || root->transferStorageOwner() != root || root->home_device() != device ||
         root->current_device() != device || root->native_type() != TensorType::INT32 ||
         root->size_bytes() != 2 * sizeof(std::int32_t) || !root->gpu_data_ptr())
@@ -888,7 +888,7 @@ std::vector<ComputeGraph> DeepSeekV4Graph::buildCUDAExactVerifierFamily(IKVCache
         if (!root || root->home_device() != device || root->transferStorageOwner() != root ||
             root->native_type() != TensorType::INT32 ||
             root->size_bytes() != static_cast<std::size_t>(width) * sizeof(std::int32_t) || !root->gpu_data_ptr())
-            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted row input ") + bufferIdName(id));
+            throw std::invalid_argument(std::string("DeepSeek-V4 exact CUDA verifier lost its admitted row input ") + deepseek4::bufferIdName(id));
         return static_cast<const std::int32_t *>(root->gpu_data_ptr());
     };
     ForwardInput input;
@@ -1005,11 +1005,11 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
             return graph;
         }
         deepseek4::appendDSparkCPUCommittedPrefillSuffix(graph, cpu_prefill_sidecar_, input.seq_len,
-            {{root(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
-             {root(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},
-             {root(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
+            {{root(deepseek4::DSPARK_CONTEXT_CAPTURE), deepseek4::DSPARK_CONTEXT_CAPTURE},
+             {root(deepseek4::DSPARK_CONTEXT_PROJECTED), deepseek4::DSPARK_CONTEXT_PROJECTED},
+             {root(deepseek4::DSPARK_CONTEXT_LATENT), deepseek4::DSPARK_CONTEXT_LATENT},
              NativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
-             {root(B::DSPARK_RING), B::DSPARK_RING}});
+             {root(deepseek4::DSPARK_RING), deepseek4::DSPARK_RING}});
     }
     return graph;
 }
@@ -1073,19 +1073,19 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
             kernels->zeroBank(root->gpu_data_ptr(), root->size_bytes(), publicationStream);
             TransferEngine::publishDeviceWrite(root, device, publicationStream);
         }
-    for (const BufferId role : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE,
-                                BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE})
+    for (const BufferId role : {deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_RING_KV, deepseek4::DSV4_COMP_RING_SCORE,
+                                deepseek4::DSV4_IDX_RING_KV, deepseek4::DSV4_IDX_RING_SCORE})
     {
         auto *bank = core_.buffers().layer_buffers.get(role);
         if (!bank)
-            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + bufferIdName(role));
+            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + deepseek4::bufferIdName(role));
         TransferEngine::prepareDeviceOutput(bank, device, publicationStream);
         kernels->zeroBank(bank->gpu_data_ptr(), bank->size_bytes(), publicationStream);
         TransferEngine::publishDeviceWrite(bank, device, publicationStream);
     }
     // Append-only pools need no zeroing (frontiers hide unwritten rows), but
     // prefix restore writes them, so they must exist before attachment.
-    for (const BufferId role : {BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL})
+    for (const BufferId role : {deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL})
         if (auto *pool = core_.buffers().layer_buffers.get(role))
             TransferEngine::prepareDeviceOutput(pool, device, publicationStream);
     attachAuxiliaryState(cache, publicationStream);
@@ -1101,7 +1101,7 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
     const auto root = [&](BufferId role) -> TensorBase * {
         auto *tensor = core_.buffers().layer_buffers.get(role);
         if (!tensor)
-            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + bufferIdName(role));
+            throw std::invalid_argument(std::string("DeepSeek-V4 is missing admitted state bank ") + deepseek4::bufferIdName(role));
         return tensor;
     };
     using Owner = DeepSeekV4AuxiliaryState;
@@ -1119,20 +1119,20 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
         const int ratio = m.layer(global_layer).ratio;
         Owner::Layer entry;
         entry.layer = global_layer;
-        entry.ring = bank(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(global_layer));
+        entry.ring = bank(deepseek4::DSV4_RAW_RING, layout.rawRingWordOffset(global_layer));
         if (ratio != 0)
         {
             const auto state = layout.compStateElementOffset(m, global_layer);
-            entry.compKV = bank(BufferId::DSV4_COMP_RING_KV, state);
-            entry.compScore = bank(BufferId::DSV4_COMP_RING_SCORE, state);
-            entry.compPool = bank(BufferId::DSV4_COMP_POOL, layout.compPoolWordOffset(m, global_layer));
+            entry.compKV = bank(deepseek4::DSV4_COMP_RING_KV, state);
+            entry.compScore = bank(deepseek4::DSV4_COMP_RING_SCORE, state);
+            entry.compPool = bank(deepseek4::DSV4_COMP_POOL, layout.compPoolWordOffset(m, global_layer));
         }
         if (ratio == 4)
         {
             const auto state = layout.indexerStateElementOffset(m, global_layer);
-            entry.idxKV = bank(BufferId::DSV4_IDX_RING_KV, state);
-            entry.idxScore = bank(BufferId::DSV4_IDX_RING_SCORE, state);
-            entry.idxPool = bank(BufferId::DSV4_IDX_POOL, layout.indexerPoolWordOffset(m, global_layer));
+            entry.idxKV = bank(deepseek4::DSV4_IDX_RING_KV, state);
+            entry.idxScore = bank(deepseek4::DSV4_IDX_RING_SCORE, state);
+            entry.idxPool = bank(deepseek4::DSV4_IDX_POOL, layout.indexerPoolWordOffset(m, global_layer));
         }
         layers.push_back(entry);
     }
@@ -1145,8 +1145,8 @@ std::optional<IGraphBuilder::PromptEmbeddingBank> DeepSeekV4Graph::promptEmbeddi
 {
     if (!deepseek4::graphAdmitsPromptImages(core_.config()))
         return std::nullopt;
-    auto *rows = core_.buffers().layer_buffers.get(BufferId::DSV4_IMAGE_BANK);
-    auto *map = core_.buffers().layer_buffers.get(BufferId::DSV4_IMAGE_ROW_MAP);
+    auto *rows = core_.buffers().layer_buffers.get(deepseek4::DSV4_IMAGE_BANK);
+    auto *map = core_.buffers().layer_buffers.get(deepseek4::DSV4_IMAGE_ROW_MAP);
     if (!rows || !map)
         throw std::invalid_argument("DeepSeek-V4 vision checkpoint is missing its admitted image bank or row map");
     PromptEmbeddingBank bank{rows, map, core_.config().d_model, std::nullopt};
@@ -1369,7 +1369,7 @@ DeepSeekV4StateLayout DeepSeekV4Graph::stateLayout() const
     auto layout = deepSeekV4StateLayout(m, 1, deepSeekV4BankContext(paged, context),
         deepseek4::indexerStorage(countedRoutedArithmetic()), core_.config().pp_layer_offset);
     // The admitted score scratch fixes the bounded indexer pass height.
-    const auto *scores = core_.buffers().layer_buffers.get(BufferId::DSV4_IDX_SCORES);
+    const auto *scores = core_.buffers().layer_buffers.get(deepseek4::DSV4_IDX_SCORES);
     if (!scores)
         throw std::invalid_argument("DeepSeek-V4 graph requires its admitted indexer score scratch");
     const auto blocks = static_cast<std::size_t>((context + 3) / 4);
@@ -1483,7 +1483,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                           : role == BufferId::HIDDEN_STATE ? buffers.current_hidden
                           : buffers.get(buffers.idFor(role));
         if (!value)
-            throw std::invalid_argument("DeepSeek-V4 is missing admitted arena buffer " + std::string(bufferIdName(role)));
+            throw std::invalid_argument("DeepSeek-V4 is missing admitted arena buffer " + std::string(deepseek4::bufferIdName(role)));
         return *value;
     };
     const auto f32 = [&](BufferId role, std::size_t element_offset = 0) {
@@ -1512,8 +1512,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto projected = deepseek4::appendDeepSeekV4VerifierAttentionLayer(graph, *core_.arena(), *verifier, m, layer_idx,
             original->participantLayer, *original, w, *core_.preparedWeightStore(), rows, {device, positions_data, 1},
             {device, positions_data, static_cast<std::size_t>(rows)},
-            {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),
-             id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
+            {id(BufferId::NORMALIZED), id(deepseek4::DSV4_QR), id(deepseek4::DSV4_Q), id(BufferId::K_PROJ),
+             id(deepseek4::DSV4_IDX_Q), id(deepseek4::DSV4_IDX_W), id(deepseek4::DSV4_ATTN), id(deepseek4::DSV4_OA),
              id(BufferId::ATTN_PROJ)}, normalized, decodeRowsStorage);
         auto attended = projected.output;
         if (device.is_cuda())
@@ -1583,13 +1583,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const int hd = m.headDim();
 
     // ---------------------------------------------------------------- query
-    const auto q_a = gemm(prefix + "q_a", w.q_a, BufferId::NORMALIZED, BufferId::DSV4_QR, normalized);
+    const auto q_a = gemm(prefix + "q_a", w.q_a, BufferId::NORMALIZED, deepseek4::DSV4_QR, normalized);
     const auto q_a_norm = prim(prefix + "q_a_norm", Stage::HeadNormRope{1, m.qLoraRank(), true, eps,
         gain(w.q_a_norm, "attn_q_a_norm"), no_rope, false, deepseek4::ActivationQuant::None, std::nullopt,
-        f32(BufferId::DSV4_QR)}, {q_a});
-    const auto q_b = gemm(prefix + "q_b", w.q_b, BufferId::DSV4_QR, BufferId::DSV4_Q, q_a_norm);
+        f32(deepseek4::DSV4_QR)}, {q_a});
+    const auto q_b = gemm(prefix + "q_b", w.q_b, deepseek4::DSV4_QR, deepseek4::DSV4_Q, q_a_norm);
     const auto q_rope = prim(prefix + "q_norm_rope", Stage::HeadNormRope{shard.head_count, hd, true, eps, std::nullopt,
-        policy.rope, false, deepseek4::ActivationQuant::None, positions, f32(BufferId::DSV4_Q)}, {q_b});
+        policy.rope, false, deepseek4::ActivationQuant::None, positions, f32(deepseek4::DSV4_Q)}, {q_b});
     auto &frontiers = layer_frontiers_[layer_idx];
     frontiers.terminal_row = nullptr;
     frontiers.q_norm_rope_node = q_rope;
@@ -1694,7 +1694,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         GridControl::TerminalRow kept;
         if ((cut == GridControl::WoCut::JoinedDecoded || cut == GridControl::WoCut::JoinedTerminalWindow) && headReadsOneRow(layer_idx, device))
         {
-            constexpr auto id = BufferId::DSV4_TERMINAL_ROW;
+            constexpr auto id = deepseek4::DSV4_TERMINAL_ROW;
             auto *root = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!root || root->native_type() != TensorType::INT32 || root->numel() != 2u ||
                 !core_.arena()->allocateDeviceStorage(id, device) || !root->gpu_data_ptr())
@@ -1763,17 +1763,17 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         pool_rows = geometry.poolRows;
         const auto state_offset = layout.compStateElementOffset(m, layer_idx);
         const auto pool_offset = layout.compPoolWordOffset(m, layer_idx);
-        const auto c_kv = gemm(prefix + "comp_kv", w.compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_COMP_KV, normalized);
-        const auto c_sc = gemm(prefix + "comp_gate", w.compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_COMP_SCORE, normalized);
+        const auto c_kv = gemm(prefix + "comp_kv", w.compressor.kv, BufferId::NORMALIZED, deepseek4::DSV4_COMP_KV, normalized);
+        const auto c_sc = gemm(prefix + "comp_gate", w.compressor.gate, BufferId::NORMALIZED, deepseek4::DSV4_COMP_SCORE, normalized);
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
         if (ingress) ingress->compressor = deepseek4::DecodeCompressorRegion{composer.ref(c_kv), composer.ref(c_sc)};
 #endif
         const auto ape = gain(w.compressor.ape, "attn_compressor_ape");
         const auto compressed = compressedBank("comp", c_kv, c_sc, {geometry, positions,
-            f32(BufferId::DSV4_COMP_KV), f32(BufferId::DSV4_COMP_SCORE), ape,
-            f32(BufferId::DSV4_COMP_RING_KV, state_offset), f32(BufferId::DSV4_COMP_RING_SCORE, state_offset),
+            f32(deepseek4::DSV4_COMP_KV), f32(deepseek4::DSV4_COMP_SCORE), ape,
+            f32(deepseek4::DSV4_COMP_RING_KV, state_offset), f32(deepseek4::DSV4_COMP_RING_SCORE, state_offset),
             gain(w.compressor.norm, "attn_compressor_norm"), eps, policy.rope,
-            i32at(BufferId::DSV4_COMP_POOL, pool_offset)});
+            i32at(deepseek4::DSV4_COMP_POOL, pool_offset)});
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
         if (ingress)
             ingress->compressor->publication = deepseek4::CompactStateRegion{
@@ -1781,7 +1781,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 #endif
         attention_dependencies.push_back(compressed.pool);
         if (compressed.carry != compressed.pool) bank_writers.push_back(compressed.carry);
-        pool = i32at(BufferId::DSV4_COMP_POOL, pool_offset);
+        pool = i32at(deepseek4::DSV4_COMP_POOL, pool_offset);
         if (policy.ratio == 4)
         {
             const int ihd = m.indexerHeadDim();
@@ -1789,24 +1789,24 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                 deepseek4::CompressedStream::Indexer, 0, layout.indexer.storage};
             const auto istate = layout.indexerStateElementOffset(m, layer_idx);
             const auto ipool = layout.indexerPoolWordOffset(m, layer_idx);
-            const auto i_q = gemm(prefix + "idx_q", w.indexer_q_b, BufferId::DSV4_QR, BufferId::DSV4_IDX_Q, q_a_norm);
+            const auto i_q = gemm(prefix + "idx_q", w.indexer_q_b, deepseek4::DSV4_QR, deepseek4::DSV4_IDX_Q, q_a_norm);
             const auto i_q_rope = prim(prefix + "idx_q_rope", Stage::HeadNormRope{m.indexerHeads(), ihd, false, eps,
                 std::nullopt, policy.rope, false, layout.indexer.fp8() ? deepseek4::ActivationQuant::HadamardE4M3
                                                                       : deepseek4::ActivationQuant::HadamardFP4, positions,
-                f32(BufferId::DSV4_IDX_Q)}, {i_q});
-            const auto i_w = gemm(prefix + "idx_w", w.indexer_proj, BufferId::NORMALIZED, BufferId::DSV4_IDX_W, normalized);
-            const auto i_kv = gemm(prefix + "idx_kv", w.indexer_compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_IDX_KV, normalized);
-            const auto i_sc = gemm(prefix + "idx_gate", w.indexer_compressor.gate, BufferId::NORMALIZED, BufferId::DSV4_IDX_SCORE, normalized);
+                f32(deepseek4::DSV4_IDX_Q)}, {i_q});
+            const auto i_w = gemm(prefix + "idx_w", w.indexer_proj, BufferId::NORMALIZED, deepseek4::DSV4_IDX_W, normalized);
+            const auto i_kv = gemm(prefix + "idx_kv", w.indexer_compressor.kv, BufferId::NORMALIZED, deepseek4::DSV4_IDX_KV, normalized);
+            const auto i_sc = gemm(prefix + "idx_gate", w.indexer_compressor.gate, BufferId::NORMALIZED, deepseek4::DSV4_IDX_SCORE, normalized);
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             if (ingress) ingress->indexer = deepseek4::DecodeIndexerRegion{
                 {composer.ref(i_kv), composer.ref(i_sc)}, composer.ref(i_w), composer.ref(i_q), composer.ref(i_q_rope)};
 #endif
             const auto i_ape = gain(w.indexer_compressor.ape, "indexer_compressor_ape");
             const auto indexer = compressedBank("idx", i_kv, i_sc, {indexer_geometry, positions,
-                f32(BufferId::DSV4_IDX_KV), f32(BufferId::DSV4_IDX_SCORE), i_ape,
-                f32(BufferId::DSV4_IDX_RING_KV, istate), f32(BufferId::DSV4_IDX_RING_SCORE, istate),
+                f32(deepseek4::DSV4_IDX_KV), f32(deepseek4::DSV4_IDX_SCORE), i_ape,
+                f32(deepseek4::DSV4_IDX_RING_KV, istate), f32(deepseek4::DSV4_IDX_RING_SCORE, istate),
                 gain(w.indexer_compressor.norm, "indexer_compressor_norm"), eps, policy.rope,
-                i32at(BufferId::DSV4_IDX_POOL, ipool)});
+                i32at(deepseek4::DSV4_IDX_POOL, ipool)});
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             if (ingress)
                 ingress->indexer->compressor.publication = deepseek4::CompactStateRegion{
@@ -1816,14 +1816,14 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             const float weight_scale = 1.0f / std::sqrt(static_cast<float>(ihd) * static_cast<float>(m.indexerHeads()));
             const auto topk = prim(prefix + "idx_topk", Stage::IndexerTopK{m.indexerHeads(), layout.indexer, 4,
                 m.indexerTopK(), layout.csaBlocks, layout.indexerScoreRows, weight_scale, positions,
-                f32(BufferId::DSV4_IDX_Q), f32(BufferId::DSV4_IDX_W), i32at(BufferId::DSV4_IDX_POOL, ipool), f32(BufferId::DSV4_IDX_SCORES),
-                i32(BufferId::DSV4_IDX_SELECTED), core_.config().max_seq_len, layout.inPages()}, {i_q_rope, i_w, indexer.pool});
+                f32(deepseek4::DSV4_IDX_Q), f32(deepseek4::DSV4_IDX_W), i32at(deepseek4::DSV4_IDX_POOL, ipool), f32(deepseek4::DSV4_IDX_SCORES),
+                i32(deepseek4::DSV4_IDX_SELECTED), core_.config().max_seq_len, layout.inPages()}, {i_q_rope, i_w, indexer.pool});
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
             frontiers.shortlist_node = topk;
             shortlist = composer.ref(topk);
 #endif
             attention_dependencies.push_back(topk);
-            selected = i32(BufferId::DSV4_IDX_SELECTED);
+            selected = i32(deepseek4::DSV4_IDX_SELECTED);
         }
     }
 
@@ -1831,12 +1831,12 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto access = policy.ratio == 0 ? deepseek4::CompressedAccess::None
                       : policy.ratio == 4 ? deepseek4::CompressedAccess::Selected
                                           : deepseek4::CompressedAccess::All;
-    const auto raw_ring = i32at(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(layer_idx));
+    const auto raw_ring = i32at(deepseek4::DSV4_RAW_RING, layout.rawRingWordOffset(layer_idx));
     std::optional<FloatBinding> split_decode_partial;
     if (device.is_cuda() && core_.activeForwardInputConstruction() &&
         core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Decode &&
         core_.modelForwardInput().execution_role == ForwardExecutionRole::MainInference)
-        split_decode_partial = f32(BufferId::DSV4_ATTN_PARTIAL);
+        split_decode_partial = f32(deepseek4::DSV4_ATTN_PARTIAL);
     const auto cpu_attn_arithmetic =
         (device.is_cpu() && core_.activeForwardInputConstruction() &&
          core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
@@ -1846,8 +1846,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     graph.addNode(prefix + "attention", std::make_unique<Stage>(Stage::Params{
         .device_id = device, .mpi_ctx = core_.mpiContext().get(), .rows = stage_rows,
         .operation = Stage::SparseAttention{shard.head_count, layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
-            access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
-            f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
+            access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(deepseek4::DSV4_Q),
+            f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(deepseek4::DSV4_ATTN),
             split_decode_partial, imageTokens(rows, device), imageSentinelIds(), layout.inPages(), cpu_attn_arithmetic}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
@@ -1869,8 +1869,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         throw std::invalid_argument("DeepSeek-V4 layer is missing attn_output_a");
     const auto wo_a = prim(prefix + "wo_a", Stage::GroupedProjection{shard.group_count, m.outputLoraRank(),
         m.heads() * hd / m.outputGroups(), DeepSeekV4NativeWeightBinding(*w.output_a->tensor),
-        f32(BufferId::DSV4_ATTN), f32(BufferId::DSV4_OA)}, {prefix + "attention"});
-    const auto wo_b = gemm(prefix + "wo_b", w.output_b, BufferId::DSV4_OA, BufferId::ATTN_PROJ, wo_a);
+        f32(deepseek4::DSV4_ATTN), f32(deepseek4::DSV4_OA)}, {prefix + "attention"});
+    const auto wo_b = gemm(prefix + "wo_b", w.output_b, deepseek4::DSV4_OA, BufferId::ATTN_PROJ, wo_a);
     // Bank writers read this layer's K_PROJ / compressor scratch: the next
     // layer (ordered after this terminal) must not overwrite it earlier.
     for (const auto &writer : bank_writers) graph.addDependency(wo_b, writer);
@@ -2037,7 +2037,7 @@ std::optional<deepseek4::DSparkPrefillHCTapeBinding> DeepSeekV4Graph::layerTape(
     const auto layers = manifest.targetLayers();
     const auto selected = std::ranges::lower_bound(layers, layer);
     if (selected == layers.end() || *selected != layer) return std::nullopt;
-    constexpr auto id = BufferId::DSPARK_CONTEXT_CAPTURE;
+    constexpr auto id = deepseek4::DSPARK_CONTEXT_CAPTURE;
     auto &root = dynamic_cast<TensorBase &>(*core_.arena()->getTensor(id));
     return deepseek4::DSparkPrefillHCTapeBinding{{root, id}, manifest.window(),
         static_cast<int>(layers.size()), static_cast<int>(selected - layers.begin()),
@@ -2099,8 +2099,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 firstRows->reqWidth = serving_body_->row_req_width;
             }
             else if (local == 0)
-                for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
-                         BufferId::DSV4_IDX_RING_SCORE})
+                for (const auto id : {deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_RING_KV, deepseek4::DSV4_COMP_RING_SCORE, deepseek4::DSV4_IDX_RING_KV,
+                         deepseek4::DSV4_IDX_RING_SCORE})
                     if (auto *const tensor = dynamic_cast<TensorBase *>(core_.arena()->getTensor(id))) firstRows->savedRoots.emplace_back(id, tensor);
             if (hopperFlow)
             {
@@ -2336,7 +2336,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
     std::optional<deepseek4::DSparkPrefillHCTapeBinding> tape;
     if (hasTape)
     {
-        constexpr auto root = BufferId::DSPARK_CONTEXT_CAPTURE;
+        constexpr auto root = deepseek4::DSPARK_CONTEXT_CAPTURE;
         auto *const tensor = dynamic_cast<TensorBase *>(core_.arena()->getTensor(root));
         if (hosted || !prefill || decode || !tensor)
             throw std::invalid_argument("DeepSeek-V4 native prefill tape lost the original counted local publication edge");
@@ -2388,11 +2388,11 @@ ComputeGraph DeepSeekV4Graph::buildFFNGraph(const LayerWeights &layer, Activatio
             throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot infer an independent live row count");
         liveRows = *native;
     }
-    auto *tape = buffers.get(BufferId::DSPARK_CONTEXT_CAPTURE);
-    if (!buffers.current_hidden || !tape || core_.arena()->getTensor(BufferId::DSPARK_CONTEXT_CAPTURE) != tape)
+    auto *tape = buffers.get(deepseek4::DSPARK_CONTEXT_CAPTURE);
+    if (!buffers.current_hidden || !tape || core_.arena()->getTensor(deepseek4::DSPARK_CONTEXT_CAPTURE) != tape)
         throw std::invalid_argument("DeepSeek-V4 CPU HC tape lost its original FFN trunk or arena root");
     (void)deepseek4::appendDSparkCPUTargetHCCapture(graph, layer_idx, **capture, device, seq_len, core_.config().deepseek_v4->hcMult(),
-        retention, {*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)}, {*tape, BufferId::DSPARK_CONTEXT_CAPTURE},
+        retention, {*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)}, {*tape, deepseek4::DSPARK_CONTEXT_CAPTURE},
         liveRows);
     return graph;
 }

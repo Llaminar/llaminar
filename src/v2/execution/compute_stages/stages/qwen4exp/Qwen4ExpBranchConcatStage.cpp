@@ -29,7 +29,7 @@ Qwen4ExpBranchConcatStage::Qwen4ExpBranchConcatStage(Params params)
     const std::array bindings{params_.hidden,params_.embedding,params_.output};
     const std::array bytes{unit*4,unit,unit*8};
     for(std::size_t i=0;i<bindings.size();++i){const auto &b=bindings[i];
-        require(b.tensor&&b.buffer<BufferId::_COUNT&&b.tensor->native_type()==TensorType::FP32&&b.byteOffset%4==0&&
+        require(b.tensor&&isValidBufferId(b.buffer)&&b.tensor->native_type()==TensorType::FP32&&b.byteOffset%4==0&&
             b.byteOffset<=b.tensor->size_bytes()&&bytes[i]<=b.tensor->size_bytes()-b.byteOffset);
         for(std::size_t j=0;j<i;++j){const auto &p=bindings[j];
             require(b.buffer!=p.buffer||b.tensor==p.tensor);

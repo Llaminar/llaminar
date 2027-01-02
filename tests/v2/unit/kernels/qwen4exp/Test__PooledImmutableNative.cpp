@@ -33,6 +33,7 @@
 #include <tuple>
 #include <stdexcept>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 namespace {
 namespace q=qwen4exp;
@@ -392,7 +393,7 @@ TEST(PooledImmutableNative, ClosedProducerSpansRejectUnusedInvalidRoleAndOverlap
     Pool pool(std::array{0u});const auto& plan=pool.owners[0]->plan;
     auto root=std::make_shared<INT8Tensor>(std::vector<std::size_t>{128});
     q::PooledNativeOperandSpans spans;const auto invocation=static_cast<unsigned>(q::PooledNativeOperand::Invocation);
-    spans[invocation]=q::PooledNativeTensorSpan{root,BufferId::QFN_NGRAM_LOOKUP_STATE,0,sizeof(n::Invocation)};
+    spans[invocation]=q::PooledNativeTensorSpan{root,qwen4exp::QFN_NGRAM_LOOKUP_STATE,0,sizeof(n::Invocation)};
     EXPECT_NO_THROW(q::PooledImmutableOwnerOperands(n::OwnerAction::Pin,plan,spans));
     q::PooledImmutableOwnerOperands declared(n::OwnerAction::Pin,plan,spans);
     const auto identity=declared.declarationIdentity();
@@ -412,9 +413,9 @@ TEST(PooledImmutableNative, ClosedProducerSpansRejectUnusedInvalidRoleAndOverlap
 
     auto invalid=spans;invalid[invocation]->buffer=static_cast<BufferId>(static_cast<unsigned>(BufferId::_COUNT)+1);
     EXPECT_THROW(q::PooledImmutableOwnerOperands(n::OwnerAction::Pin,plan,invalid),std::invalid_argument);
-    auto extra=spans;extra[static_cast<unsigned>(q::PooledNativeOperand::Payload)]=q::PooledNativeTensorSpan{root,BufferId::QFN_NGRAM_LOOKUP_STATE,64,1};
+    auto extra=spans;extra[static_cast<unsigned>(q::PooledNativeOperand::Payload)]=q::PooledNativeTensorSpan{root,qwen4exp::QFN_NGRAM_LOOKUP_STATE,64,1};
     EXPECT_THROW(q::PooledImmutableOwnerOperands(n::OwnerAction::Pin,plan,extra),std::invalid_argument);
-    auto overlap=spans;overlap[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{root,BufferId::QFN_NGRAM_LOOKUP_STATE,0,sizeof(n::SourceFrontier)};
+    auto overlap=spans;overlap[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{root,qwen4exp::QFN_NGRAM_LOOKUP_STATE,0,sizeof(n::SourceFrontier)};
     EXPECT_THROW(q::PooledImmutableOwnerOperands(n::OwnerAction::SealSource,plan,overlap),std::invalid_argument);
 }
 

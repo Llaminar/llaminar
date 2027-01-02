@@ -69,7 +69,7 @@ void Qwen4ExpPrimitiveStage::add(Qwen4ExpArenaBinding<Type> binding,
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
     require(binding.tensor && binding.tensor->native_type() == Type,
             "Qwen4Exp stage arena operand has the wrong native scalar type");
-    require(binding.buffer < BufferId::_COUNT, "Qwen4Exp stage requires a canonical arena BufferId");
+    require(isValidBufferId(binding.buffer), "Qwen4Exp stage requires a canonical arena BufferId");
     require(rows > 0 && columns > 0 && rows <= std::numeric_limits<std::size_t>::max() / columns / 4,
             "Qwen4Exp stage operand geometry is empty or overflows bytes");
     const auto bytes = rows * columns * 4;

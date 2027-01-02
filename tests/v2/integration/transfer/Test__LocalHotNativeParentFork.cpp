@@ -25,6 +25,7 @@
 #include <functional>
 #include <iostream>
 #include <thread>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test {
 namespace {

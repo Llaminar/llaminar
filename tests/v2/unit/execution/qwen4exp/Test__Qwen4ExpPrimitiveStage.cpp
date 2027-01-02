@@ -24,6 +24,7 @@
 #include <vector>
 #include <memory>
 #include <string_view>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 namespace
@@ -219,10 +220,10 @@ TEST(Qwen4ExpPrimitiveStage, NativeExecutionInputsReplayWithoutCopyingOrMutating
         return Qwen4ExpNativeIntInput{DeviceId::cpu(),data,count};
     };
     Stage hash({.rows={3,native(&live,1)},.operation=Stage::NgramHash{
-        native(tokens.data(),tokens.size()),Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY),
-        Int(ids,BufferId::QFN_NGRAM_ROW_IDS),hashPolicy()}});
+        native(tokens.data(),tokens.size()),Int(prior,qwen4exp::QFN_PLE_TOKEN_HISTORY),
+        Int(ids,qwen4exp::QFN_NGRAM_ROW_IDS),hashPolicy()}});
     Stage commit({.rows={3,native(&live,1)},.operation=Stage::CommitTokenHistory{
-        {native(&accepted,1),0},Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY),
+        {native(&accepted,1),0},Int(prior,qwen4exp::QFN_PLE_TOKEN_HISTORY),
         native(tokens.data(),tokens.size()),Int(next,BufferId::MTP_CONDITION_TOKEN)}});
     ASSERT_TRUE(hash.execute(&context));
     ASSERT_TRUE(commit.execute(&context));
@@ -235,16 +236,16 @@ TEST(Qwen4ExpPrimitiveStage, NativeExecutionInputsReplayWithoutCopyingOrMutating
     EXPECT_EQ(tokens[1],248044);
     EXPECT_THROW((Stage({.rows={3,{}},.operation=Stage::NgramHash{
         Qwen4ExpNativeIntInput{DeviceId::cuda(0),tokens.data(),3},
-        Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY),Int(ids,BufferId::QFN_NGRAM_ROW_IDS),hashPolicy()}})),std::invalid_argument);
+        Int(prior,qwen4exp::QFN_PLE_TOKEN_HISTORY),Int(ids,qwen4exp::QFN_NGRAM_ROW_IDS),hashPolicy()}})),std::invalid_argument);
     EXPECT_THROW((Stage({.rows={3,{}},.operation=Stage::NgramHash{
-        native(tokens.data(),2),Int(prior,BufferId::QFN_PLE_TOKEN_HISTORY),
-        Int(ids,BufferId::QFN_NGRAM_ROW_IDS),hashPolicy()}})),std::invalid_argument);
+        native(tokens.data(),2),Int(prior,qwen4exp::QFN_PLE_TOKEN_HISTORY),
+        Int(ids,qwen4exp::QFN_NGRAM_ROW_IDS),hashPolicy()}})),std::invalid_argument);
 }
 
 /** @test No operation may assume a write-only arena result already has native storage. */
 TEST(Qwen4ExpPrimitiveStage, WriteOnlyArenaResultsRequireColdPreparation) {
  FP32Tensor input({2,7}),output({2,28});
- Stage expand({.rows={2,{}},.operation=Stage::ResidualExpand{7,Float(input,BufferId::QFN_EMBEDDING_ROWS),Float(output,BufferId::HIDDEN_STATE)}});
+ Stage expand({.rows={2,{}},.operation=Stage::ResidualExpand{7,Float(input,BufferId::EMBEDDING_ROWS),Float(output,BufferId::HIDDEN_STATE)}});
  const auto c=expand.bufferContract();ASSERT_EQ(c.outputs.size(),1u);EXPECT_TRUE(c.outputs[0].prepare_write_storage);
  EXPECT_EQ(c.writesRequiringPrepare().size(),1u);
  Stage alias({.rows={2,{}},.operation=Stage::ResidualDown{7,Float(input,BufferId::NORMALIZED),Float(input,BufferId::NORMALIZED)}});
@@ -393,13 +394,13 @@ TEST(Qwen4ExpPrimitiveStage, PrefillNextWindowBindsOriginalInputsAndChangesCaptu
     const auto window=qwen4exp::Qwen4ExpPrefillNextWindowBinding::fromOriginalChunk(original,DeviceId::cpu(),bucket,layout);
     const auto make=[&](auto binding){return std::make_unique<Stage>(Stage::Params{.device_id=DeviceId::cpu(),.rows={bucket,{}},
         .operation=Stage::NgramHash{Qwen4ExpNativeIntInput{DeviceId::cpu(),tokens,capacity},
-            Int(history,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY),Int(ids,BufferId::QFN_NGRAM_ROW_IDS),hashPolicy(),binding}});};
+            Int(history,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY),Int(ids,qwen4exp::QFN_NGRAM_ROW_IDS),hashPolicy(),binding}});};
     EXPECT_THROW((void)qwen4exp::Qwen4ExpPrefillNextWindowBinding::fromOriginalChunk(original,DeviceId::cpu(),bucket,
         RequestInputPositionLayoutRequirement::Existing),std::invalid_argument);
     auto stage=make(window);const auto identity=stage->graphCaptureVariantSignature();
-    EXPECT_FALSE(stage->matchesNgramHashOutput(&ids,BufferId::QFN_NGRAM_ROW_IDS,0,bucket*16*8));
-    EXPECT_TRUE(stage->matchesNgramHashOutput(&ids,BufferId::QFN_NGRAM_ROW_IDS,0,bucket*16*8,window.captureIdentity()));
-    EXPECT_FALSE(stage->matchesNgramHashOutput(&ids,BufferId::QFN_NGRAM_ROW_IDS,0,bucket*16*8,window.captureIdentity()+1));
+    EXPECT_FALSE(stage->matchesNgramHashOutput(&ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,bucket*16*8));
+    EXPECT_TRUE(stage->matchesNgramHashOutput(&ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,bucket*16*8,window.captureIdentity()));
+    EXPECT_FALSE(stage->matchesNgramHashOutput(&ids,qwen4exp::QFN_NGRAM_ROW_IDS,0,bucket*16*8,window.captureIdentity()+1));
     EXPECT_TRUE(!stage->bufferContract().inputs.empty());
     EXPECT_TRUE(stage->execute(&context));
     std::vector<std::int64_t> expected(bucket*16);auto kernel=qwen4exp::createCPUQwen4ExpKernels();

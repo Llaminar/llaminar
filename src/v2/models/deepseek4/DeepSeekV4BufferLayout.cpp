@@ -9,6 +9,7 @@
  * outermost, then rows, then the row payload (FP32 elements or packed words).
  */
 #include "DeepSeekV4BufferLayout.h"
+#include "DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "DeepSeekV4Config.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
@@ -44,40 +45,40 @@ std::size_t sum(std::size_t a, std::size_t b)
 }
 
 const std::vector<DeepSeekV4BufferDeclaration> declarations{
-    {BufferId::QFN_EMBEDDING_ROWS, {"qfn_embedding_rows", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_HC_MIXES, {"dsv4_hc_mixes", {"seq_len", "dsv4_mix_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_HC_POST, {"dsv4_hc_post", {"seq_len", "dsv4_hc"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_HC_COMB, {"dsv4_hc_comb", {"seq_len", "dsv4_hc_square"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_QR, {"dsv4_qr", {"seq_len", "dsv4_q_rank"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_Q, {"dsv4_q", {"seq_len", "dsv4_q_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_COMP_KV, {"dsv4_comp_kv", {"seq_len", "dsv4_comp_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_COMP_SCORE, {"dsv4_comp_score", {"seq_len", "dsv4_comp_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_Q, {"dsv4_idx_q", {"seq_len", "dsv4_idx_q_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_W, {"dsv4_idx_w", {"seq_len", "dsv4_idx_heads"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_KV, {"dsv4_idx_kv", {"seq_len", "dsv4_idx_comp_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_SCORE, {"dsv4_idx_score", {"seq_len", "dsv4_idx_comp_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_SCORES, {"dsv4_idx_scores", {"dsv4_idx_score_rows", "dsv4_idx_score_blocks"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_IDX_SELECTED, {"dsv4_idx_selected", {"seq_len", "dsv4_idx_topk"}, "int32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_ATTN, {"dsv4_attn", {"seq_len", "dsv4_q_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_ATTN_PARTIAL, {"dsv4_attn_partial", {"dsv4_attn_partial_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_OA, {"dsv4_oa", {"seq_len", "dsv4_oa_width"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_ROUTER_LOGITS, {"dsv4_router_logits", {"seq_len", "dsv4_experts"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_ROUTE_IDS, {"dsv4_route_ids", {"seq_len", "dsv4_experts_used"}, "int32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_ROUTE_WEIGHTS, {"dsv4_route_weights", {"seq_len", "dsv4_experts_used"}, "fp32", BufferSemantic::Scratch}},
-    {BufferId::DSV4_RAW_RING, {"dsv4_raw_ring", {"dsv4_raw_ring_words"}, "int32", BufferSemantic::InOut}},
-    {BufferId::DSV4_COMP_RING_KV, {"dsv4_comp_ring_kv", {"dsv4_comp_state_elements"}, "fp32", BufferSemantic::InOut}},
-    {BufferId::DSV4_COMP_RING_SCORE, {"dsv4_comp_ring_score", {"dsv4_comp_state_elements"}, "fp32", BufferSemantic::InOut}},
-    {BufferId::DSV4_COMP_POOL, {"dsv4_comp_pool", {"dsv4_comp_pool_words"}, "int32", BufferSemantic::InOut}},
-    {BufferId::DSV4_IDX_RING_KV, {"dsv4_idx_ring_kv", {"dsv4_idx_state_elements"}, "fp32", BufferSemantic::InOut}},
-    {BufferId::DSV4_IDX_RING_SCORE, {"dsv4_idx_ring_score", {"dsv4_idx_state_elements"}, "fp32", BufferSemantic::InOut}},
-    {BufferId::DSV4_IDX_POOL, {"dsv4_idx_pool", {"dsv4_idx_pool_words"}, "int32", BufferSemantic::InOut}},
+    {BufferId::EMBEDDING_ROWS, {"qfn_embedding_rows", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_HC_MIXES, {"dsv4_hc_mixes", {"seq_len", "dsv4_mix_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_HC_POST, {"dsv4_hc_post", {"seq_len", "dsv4_hc"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_HC_COMB, {"dsv4_hc_comb", {"seq_len", "dsv4_hc_square"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_QR, {"dsv4_qr", {"seq_len", "dsv4_q_rank"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_Q, {"dsv4_q", {"seq_len", "dsv4_q_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_COMP_KV, {"dsv4_comp_kv", {"seq_len", "dsv4_comp_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_COMP_SCORE, {"dsv4_comp_score", {"seq_len", "dsv4_comp_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_IDX_Q, {"dsv4_idx_q", {"seq_len", "dsv4_idx_q_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_IDX_W, {"dsv4_idx_w", {"seq_len", "dsv4_idx_heads"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_IDX_KV, {"dsv4_idx_kv", {"seq_len", "dsv4_idx_comp_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_IDX_SCORE, {"dsv4_idx_score", {"seq_len", "dsv4_idx_comp_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_IDX_SCORES, {"dsv4_idx_scores", {"dsv4_idx_score_rows", "dsv4_idx_score_blocks"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_IDX_SELECTED, {"dsv4_idx_selected", {"seq_len", "dsv4_idx_topk"}, "int32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_ATTN, {"dsv4_attn", {"seq_len", "dsv4_q_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_ATTN_PARTIAL, {"dsv4_attn_partial", {"dsv4_attn_partial_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_OA, {"dsv4_oa", {"seq_len", "dsv4_oa_width"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_ROUTER_LOGITS, {"dsv4_router_logits", {"seq_len", "dsv4_experts"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_ROUTE_IDS, {"dsv4_route_ids", {"seq_len", "dsv4_experts_used"}, "int32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_ROUTE_WEIGHTS, {"dsv4_route_weights", {"seq_len", "dsv4_experts_used"}, "fp32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_RAW_RING, {"dsv4_raw_ring", {"dsv4_raw_ring_words"}, "int32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_COMP_RING_KV, {"dsv4_comp_ring_kv", {"dsv4_comp_state_elements"}, "fp32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_COMP_RING_SCORE, {"dsv4_comp_ring_score", {"dsv4_comp_state_elements"}, "fp32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_COMP_POOL, {"dsv4_comp_pool", {"dsv4_comp_pool_words"}, "int32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_IDX_RING_KV, {"dsv4_idx_ring_kv", {"dsv4_idx_state_elements"}, "fp32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_IDX_RING_SCORE, {"dsv4_idx_ring_score", {"dsv4_idx_state_elements"}, "fp32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_IDX_POOL, {"dsv4_idx_pool", {"dsv4_idx_pool_words"}, "int32", BufferSemantic::InOut}},
     // Live rows behind the last attention of a prefill whose head reads one row, and that row's token.
-    {BufferId::DSV4_TERMINAL_ROW, {"dsv4_terminal_row", {"dsv4_terminal_row_words"}, "int32", BufferSemantic::Scratch}},
+    {deepseek4::DSV4_TERMINAL_ROW, {"dsv4_terminal_row", {"dsv4_terminal_row_words"}, "int32", BufferSemantic::Scratch}},
     // Vision: request image rows (four learned sentinels at their type index,
     // then encoded IMAGE rows) and the per-position bank row (-1 = token
     // embedding). Uploaded at request admission; one element for text models.
-    {BufferId::DSV4_IMAGE_BANK, {"dsv4_image_bank", {"dsv4_image_bank_rows", "d_model"}, "fp32", BufferSemantic::InOut}},
-    {BufferId::DSV4_IMAGE_ROW_MAP, {"dsv4_image_row_map", {"dsv4_image_map_rows"}, "int32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_IMAGE_BANK, {"dsv4_image_bank", {"dsv4_image_bank_rows", "d_model"}, "fp32", BufferSemantic::InOut}},
+    {deepseek4::DSV4_IMAGE_ROW_MAP, {"dsv4_image_row_map", {"dsv4_image_map_rows"}, "int32", BufferSemantic::InOut}},
 };
 
 /** @brief Sequence slots of every persistent bank (one request per graph today). */
@@ -391,7 +392,7 @@ namespace
 bool includesDeepSeekV4Root(BufferId id, DeepSeekV4PromptImageLayout images)
 {
     return images == DeepSeekV4PromptImageLayout::CheckpointBank ||
-           (id != BufferId::DSV4_IMAGE_BANK && id != BufferId::DSV4_IMAGE_ROW_MAP);
+           (id != deepseek4::DSV4_IMAGE_BANK && id != deepseek4::DSV4_IMAGE_ROW_MAP);
 }
 }
 
@@ -477,7 +478,7 @@ void bindDeepSeekV4ResidentRoots(GraphSchema &schema, RoutedProjectionWorkspaceO
 void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images,
     CoreAttentionActivationLayout attention)
 {
-    const bool model_roots = attention.query == BufferId::DSV4_Q && attention.output == BufferId::DSV4_ATTN;
+    const bool model_roots = attention.query == deepseek4::DSV4_Q && attention.output == deepseek4::DSV4_ATTN;
     if (!model_roots && (attention.query != BufferId::Q_PROJ || attention.output != BufferId::ATTN_OUTPUT))
         throw std::invalid_argument("DeepSeek-V4 schema received a foreign core attention layout");
     const auto widen = [](BufferSpec &spec) {

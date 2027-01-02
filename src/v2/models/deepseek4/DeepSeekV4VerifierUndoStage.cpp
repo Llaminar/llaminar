@@ -3,6 +3,7 @@
  * @brief Cold owner of the restore launch for verifier rows on the committed attention state.
  */
 #include "DeepSeekV4VerifierUndoStage.h"
+#include "DeepSeekV4BufferId.h"
 
 #ifdef HAVE_CUDA
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -120,8 +121,8 @@ std::unique_ptr<IComputeStage> makeDeepSeekV4VerifierUndoStage(BufferArena &aren
     auto *const root = dynamic_cast<TensorBase *>(arena.getTensor(table.root));
     if (!root) throw std::invalid_argument("DeepSeek-V4 verifier undo: the arena has no root for replaced state");
     std::vector<std::pair<BufferId, TensorBase *>> committed;
-    for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
-             BufferId::DSV4_IDX_RING_SCORE})
+    for (const auto id : {deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_RING_KV, deepseek4::DSV4_COMP_RING_SCORE, deepseek4::DSV4_IDX_RING_KV,
+             deepseek4::DSV4_IDX_RING_SCORE})
         if (auto *const tensor = dynamic_cast<TensorBase *>(arena.getTensor(id))) committed.emplace_back(id, tensor);
     return std::make_unique<VerifierUndoStage>(*root, std::move(committed), table, static_cast<unsigned>(workspace.geometry().maxRows), std::move(registry), receipt);
 }

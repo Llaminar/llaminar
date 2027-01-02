@@ -24,6 +24,7 @@
 #include "utils/MPIContext.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2
 {
@@ -107,8 +108,8 @@ TEST(Qwen4ExpGraphStateBindings, DeclaredArenaRetainsIntegerHistoriesAndAllSpars
     BufferArena arena(::llaminar2::test::cpuArenaFixtureConfig(&factory));
     // Allocate only persistent model state while preserving the actual schema,
     // resolver and typed arena path. No expert weights or GPU work are needed.
-    for(const auto role:{BufferId::QFN_PLE_TOKEN_HISTORY,BufferId::QFN_PLE_CONV_HISTORY,
-                         BufferId::QFN_QSA_POOLED_KEYS,BufferId::QFN_QSA_PARTIAL_KEYS})
+    for(const auto role:{qwen4exp::QFN_PLE_TOKEN_HISTORY,qwen4exp::QFN_PLE_CONV_HISTORY,
+                         qwen4exp::QFN_QSA_POOLED_KEYS,qwen4exp::QFN_QSA_PARTIAL_KEYS})
     {
         const auto declaration=std::find_if(qwen4ExpBufferDeclarations().begin(),qwen4ExpBufferDeclarations().end(),
             [role](const auto &entry){return entry.id==role;});
@@ -119,7 +120,7 @@ TEST(Qwen4ExpGraphStateBindings, DeclaredArenaRetainsIntegerHistoriesAndAllSpars
         ASSERT_TRUE(arena.registerBuffer(role,*descriptor));
     }
     ASSERT_TRUE(arena.allocate());
-    ASSERT_EQ(dynamic_cast<TensorBase *>(arena.getTensor(BufferId::QFN_PLE_TOKEN_HISTORY))->native_type(),TensorType::INT32);
+    ASSERT_EQ(dynamic_cast<TensorBase *>(arena.getTensor(qwen4exp::QFN_PLE_TOKEN_HISTORY))->native_type(),TensorType::INT32);
     graph.setArena(&arena);
     auto cache=createCPURingKVCache(ActivationPrecision::FP32,mpi,48,1,512,1,128,DeviceId::cpu());
     ASSERT_NO_THROW(graph.initializeCacheAuxiliaryState(*cache,nullptr));
@@ -148,12 +149,12 @@ TEST(Qwen4ExpGraphStateBindings, CacheSetupBindsDeclaredRolesBeforeFirstForward)
         std::fill_n(pools.mutable_data(),pools.numel(),-71.0f);
         std::fill_n(partial.mutable_data(),partial.numel(),-72.0f);
         BufferArena arena{::llaminar2::test::cpuArenaFixtureConfig()};
-        ASSERT_TRUE(arena.registerExternalBuffer(BufferId::QFN_QSA_POOLED_KEYS,&pools));
-        ASSERT_TRUE(arena.registerExternalBuffer(BufferId::QFN_QSA_PARTIAL_KEYS,&partial));
+        ASSERT_TRUE(arena.registerExternalBuffer(qwen4exp::QFN_QSA_POOLED_KEYS,&pools));
+        ASSERT_TRUE(arena.registerExternalBuffer(qwen4exp::QFN_QSA_PARTIAL_KEYS,&partial));
         if(first==0)
         {
-            ASSERT_TRUE(arena.registerExternalBuffer(BufferId::QFN_PLE_TOKEN_HISTORY,&tokens));
-            ASSERT_TRUE(arena.registerExternalBuffer(BufferId::QFN_PLE_CONV_HISTORY,&history));
+            ASSERT_TRUE(arena.registerExternalBuffer(qwen4exp::QFN_PLE_TOKEN_HISTORY,&tokens));
+            ASSERT_TRUE(arena.registerExternalBuffer(qwen4exp::QFN_PLE_CONV_HISTORY,&history));
         }
         graph.setArena(&arena);
         // This cache fixture retains global-indexed slots without full GDN

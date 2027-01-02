@@ -12,6 +12,7 @@
 #include "PooledImmutableDirectedTransport.h"
 #include "PooledImmutableDirectedMessageGeometry.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <set>
 #include <stdexcept>
 namespace llaminar2::qwen4exp {
@@ -22,24 +23,24 @@ size_t index(PooledReadWireRole role){const auto i=static_cast<unsigned>(role);i
 /** @return Original reverse direction, independent of mutable counts. */
 bool reverse(PooledReadWireRole role){(void)index(role);return role==PooledReadWireRole::Receipt || role==PooledReadWireRole::Rows;}
 /** @return Exact original frame/native authority for one canonical role. */
-std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==BufferId::QFN_POOLED_SOURCE_FRAME || id==BufferId::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;}
+std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==qwen4exp::QFN_POOLED_SOURCE_FRAME || id==qwen4exp::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;}
 }
 PooledPinWireSpan PooledImmutableCapturedReadWave::source(PooledReadWireRole role)const{
     (void)index(role);const auto source=publication_->sourceWave();const auto storage=source->boundary()->pooledStorage();const auto& s=storage->geometry().parameters();const auto owner=pooledSourceOwner(source);const auto& o=owner->plan().parameters();
     switch(role){
-    case PooledReadWireRole::Outcome:return {BufferId::QFN_POOLED_SOURCE_NATIVE,s.offsets.frontier,sizeof(n::SourceFrontier)};
-    case PooledReadWireRole::Requests:return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,s.coordinator.native.pin_commands,size_t{s.coordinator.native.reply_capacity}*sizeof(n::p::Grant)};
-    case PooledReadWireRole::Receipt:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::HitReadReceipt)};
-    case PooledReadWireRole::Rows:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.source_payload,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).rows()};
+    case PooledReadWireRole::Outcome:return {qwen4exp::QFN_POOLED_SOURCE_NATIVE,s.offsets.frontier,sizeof(n::SourceFrontier)};
+    case PooledReadWireRole::Requests:return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,s.coordinator.native.pin_commands,size_t{s.coordinator.native.reply_capacity}*sizeof(n::p::Grant)};
+    case PooledReadWireRole::Receipt:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::HitReadReceipt)};
+    case PooledReadWireRole::Rows:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.source_payload,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).rows()};
     }throw std::invalid_argument("Unknown read source");
 }
 PooledPinWireSpan PooledImmutableCapturedReadWave::destination(PooledReadWireRole role)const{
     (void)index(role);const auto source=publication_->sourceWave();const auto& s=source->boundary()->pooledStorage()->geometry().parameters();const auto& o=pooledSourceOwner(source)->plan().parameters();
     switch(role){
-    case PooledReadWireRole::Outcome:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.source_outcome,sizeof(n::SourceFrontier)};
-    case PooledReadWireRole::Requests:return {BufferId::QFN_POOLED_OWNER_FRAME,o.frame.commands,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).grants()};
-    case PooledReadWireRole::Receipt:return {BufferId::QFN_POOLED_SOURCE_NATIVE,s.offsets.seal_receipt,sizeof(n::HitReadReceipt)};
-    case PooledReadWireRole::Rows:return {BufferId::QFN_POOLED_SOURCE_FRAME,s.offsets.payload,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).rows()};
+    case PooledReadWireRole::Outcome:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.source_outcome,sizeof(n::SourceFrontier)};
+    case PooledReadWireRole::Requests:return {qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.commands,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).grants()};
+    case PooledReadWireRole::Receipt:return {qwen4exp::QFN_POOLED_SOURCE_NATIVE,s.offsets.seal_receipt,sizeof(n::HitReadReceipt)};
+    case PooledReadWireRole::Rows:return {qwen4exp::QFN_POOLED_SOURCE_FRAME,s.offsets.payload,PooledImmutableDirectedMessageGeometry::fromPlan(pooledSourceOwner(source)->plan()).rows()};
     }throw std::invalid_argument("Unknown read destination");
 }
 std::shared_ptr<const PooledImmutableCapturedReadWave> PooledImmutableCapturedReadWave::bind(
@@ -65,7 +66,7 @@ PooledNativeOperandSpans PooledImmutableCapturedReadWave::ownerInputs()const{
     requireCurrent();const auto source=publication_->sourceWave();const auto owner=pooledSourceOwner(source);const auto& o=owner->plan().parameters();const auto roots=owner->roots();auto out=source->previous()->previous()->pin()->forward()->ownerInputs(pooled_native::OwnerAction::Begin);
     const auto operand=[&](PooledNativeOperand role,PooledPinWireSpan span){if(span.bytes)out[static_cast<size_t>(role)]=PooledNativeTensorSpan{root(roots,span.buffer),span.buffer,span.offset,span.bytes};};
     operand(PooledNativeOperand::Outcome,destination(PooledReadWireRole::Outcome));
-    if(o.native.reply_capacity){operand(PooledNativeOperand::Records,destination(PooledReadWireRole::Requests));operand(PooledNativeOperand::RecordBytes,{BufferId::QFN_POOLED_OWNER_NATIVE,o.native.ingress+offsetof(n::OwnerIngress,record_bytes),8});}
+    if(o.native.reply_capacity){operand(PooledNativeOperand::Records,destination(PooledReadWireRole::Requests));operand(PooledNativeOperand::RecordBytes,{qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.ingress+offsetof(n::OwnerIngress,record_bytes),8});}
     return out;
 }
 uint64_t PooledImmutableCapturedReadWave::captureIdentity()const{requireCurrent();auto h=publication_->captureIdentity();for(size_t i=0;i<bindings_.size();++i){h=(h^i)*1099511628211ULL;if(bindings_[i]){h=(h^bindings_[i]->first.captureIdentity())*1099511628211ULL;h=(h^bindings_[i]->second.captureIdentity())*1099511628211ULL;}}return h?h:1;}
@@ -106,13 +107,13 @@ public:
     /** @return Every original payload, count and descriptor authority; receives publish their distinct native scalar. */
     StageBufferContract bufferContract()const override{requireDeclarations();auto c=StageBufferContract::build();const bool send=side_==CapturedTransferEndpoint::Producer;const auto span=send?edge_->source(role_):edge_->destination(role_);if(send)c.addInput(span.buffer,"INT8");else c.addPreallocatedInOut(span.buffer,"INT8");
         if((role_==q::PooledReadWireRole::Requests && !send) || (role_==q::PooledReadWireRole::Rows && !send)){
-            const auto id=role_==q::PooledReadWireRole::Requests?BufferId::QFN_POOLED_OWNER_NATIVE:BufferId::QFN_POOLED_SOURCE_NATIVE;if(id!=span.buffer)c.addPreallocatedInOut(id,"INT8");}
+            const auto id=role_==q::PooledReadWireRole::Requests?qwen4exp::QFN_POOLED_OWNER_NATIVE:qwen4exp::QFN_POOLED_SOURCE_NATIVE;if(id!=span.buffer)c.addPreallocatedInOut(id,"INT8");}
         return c;}
     StageDumpInfo buildDumpInfoImpl()const override{StageDumpInfo d;d.addScalarInt("read_role",static_cast<unsigned>(role_));d.addScalarInt("read_endpoint",static_cast<unsigned>(side_));return d;}
 private:
     /** @brief Authenticate both original payload/frame and descriptor/count native roots before recording. */
-    void requireDeclarations()const{if(!arena_ || !edge_)throw std::logic_error("Read lost original owner");edge_->requireCurrent();(void)edge_->binding(role_,side_);const auto source=edge_->publication()->sourceWave();const bool own=ownerEndpoint(role_,side_);const auto storage=source->boundary()->pooledStorage();const auto roots=own?q::pooledSourceOwner(source)->roots():storage->roots();const auto span=side_==CapturedTransferEndpoint::Producer?edge_->source(role_):edge_->destination(role_);const auto native=own?BufferId::QFN_POOLED_OWNER_NATIVE:BufferId::QFN_POOLED_SOURCE_NATIVE;
-        auto payload=span.buffer==BufferId::QFN_POOLED_COORDINATOR_NATIVE?storage->coordinator()->roots().native:(span.buffer==BufferId::QFN_POOLED_SOURCE_FRAME || span.buffer==BufferId::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native);
+    void requireDeclarations()const{if(!arena_ || !edge_)throw std::logic_error("Read lost original owner");edge_->requireCurrent();(void)edge_->binding(role_,side_);const auto source=edge_->publication()->sourceWave();const bool own=ownerEndpoint(role_,side_);const auto storage=source->boundary()->pooledStorage();const auto roots=own?q::pooledSourceOwner(source)->roots():storage->roots();const auto span=side_==CapturedTransferEndpoint::Producer?edge_->source(role_):edge_->destination(role_);const auto native=own?qwen4exp::QFN_POOLED_OWNER_NATIVE:qwen4exp::QFN_POOLED_SOURCE_NATIVE;
+        auto payload=span.buffer==qwen4exp::QFN_POOLED_COORDINATOR_NATIVE?storage->coordinator()->roots().native:(span.buffer==qwen4exp::QFN_POOLED_SOURCE_FRAME || span.buffer==qwen4exp::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native);
         if(arena_->getTensor(span.buffer)!=payload.get() || arena_->getTensor(native)!=roots.native.get())throw std::logic_error("Read replaced original payload/descriptor/count root");}
     BufferArena* arena_;std::shared_ptr<const q::PooledImmutableCapturedReadWave> edge_;q::PooledReadWireRole role_;CapturedTransferEndpoint side_;
     bool native_collective_=false; // Cold-selected original transport; capture policy never probes runtime state.

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <string>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 using namespace llaminar2;
 
@@ -150,8 +151,8 @@ TEST(Test__ActivationMemoryEstimator, DeepSeekV4ModelAttentionDeclaresExactCoreR
     const auto cuda = DeviceId::cuda(0);
     const auto expected = coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, cuda);
     const auto generic = coreAttentionActivationLayout(AttentionStateOwner::KVCache, cuda);
-    EXPECT_EQ(expected.query, BufferId::DSV4_Q);
-    EXPECT_EQ(expected.output, BufferId::DSV4_ATTN);
+    EXPECT_EQ(expected.query, deepseek4::DSV4_Q);
+    EXPECT_EQ(expected.output, deepseek4::DSV4_ATTN);
     for (const auto device : {DeviceId::cpu(), DeviceId::rocm(0)})
     {
         const auto other = coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, device);

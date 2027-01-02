@@ -68,7 +68,7 @@ namespace
             {
                 require((rows.countOwner() ? tape_->rows && *tape_->rows == rows.captureIdentity()
                                            : !tape_->rows && tape_->window >= rows.physicalRows()) &&
-                    tape_->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && tape_->root.tensor &&
+                    tape_->root.buffer == deepseek4::DSPARK_CONTEXT_CAPTURE && tape_->root.tensor &&
                     tape_->window > 0 && tape_->ordinal >= 0 && tape_->ordinal < tape_->layers &&
                     tape_->root.tensor->shape() == std::vector<std::size_t>{static_cast<std::size_t>(tape_->window),
                         static_cast<std::size_t>(tape_->layers) * w.hidden},

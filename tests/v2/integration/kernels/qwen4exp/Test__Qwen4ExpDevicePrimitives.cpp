@@ -61,6 +61,7 @@
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 using namespace llaminar2::qwen4exp;
@@ -633,28 +634,28 @@ void proveResidentOwnerStage(DeviceId device)
         ASSERT_TRUE(arena.registerBuffer(BufferId::MTP_GENERATION_CONTROL,1,
             sampling_math::kDeviceGenerationControlCount,"INT32",device));
         ASSERT_TRUE(arena.registerBuffer(BufferId::PREFILL_CHUNK_GEOMETRY,1,1,"INT32",device));
-        ASSERT_TRUE(arena.registerBuffer(BufferId::QFN_NGRAM_ROW_IDS,capacity,32,"INT32",device));
-        ASSERT_TRUE(arena.registerBuffer(BufferId::QFN_PLE_EMBEDDING,capacity,16*width,"FP32",device));
+        ASSERT_TRUE(arena.registerBuffer(qwen4exp::QFN_NGRAM_ROW_IDS,capacity,32,"INT32",device));
+        ASSERT_TRUE(arena.registerBuffer(qwen4exp::QFN_PLE_EMBEDDING,capacity,16*width,"FP32",device));
         ASSERT_TRUE(arena.allocate());
         for(auto id:{BufferId::MTP_GENERATION_CONTROL,BufferId::PREFILL_CHUNK_GEOMETRY,
-            BufferId::QFN_NGRAM_ROW_IDS,BufferId::QFN_PLE_EMBEDDING})
+            qwen4exp::QFN_NGRAM_ROW_IDS,qwen4exp::QFN_PLE_EMBEDDING})
         {
             auto *tensor=arena.getTensor(id);
             std::memset(tensor->raw_mutable_data(),0,tensor->size_bytes());
             TransferEngine::prepareDeviceInput(tensor,device,worker.defaultStream());
             TransferEngine::requireDeviceInput(tensor,device,worker.defaultStream());
         }
-        ASSERT_EQ(arena.getTensor(BufferId::QFN_NGRAM_NATIVE_ROWS),nullptr);
-        ASSERT_EQ(arena.getTensor(BufferId::QFN_NGRAM_LOOKUP_STATE),nullptr);
+        ASSERT_EQ(arena.getTensor(qwen4exp::QFN_NGRAM_NATIVE_ROWS),nullptr);
+        ASSERT_EQ(arena.getTensor(qwen4exp::QFN_NGRAM_LOOKUP_STATE),nullptr);
         const auto control=DeviceGenerationControlBinding::admit(arena,device,0);
-        auto *idTensor=arena.getSharedTensor(BufferId::QFN_NGRAM_ROW_IDS).get();
+        auto *idTensor=arena.getSharedTensor(qwen4exp::QFN_NGRAM_ROW_IDS).get();
         auto *liveTensor=arena.getSharedTensor(BufferId::PREFILL_CHUNK_GEOMETRY).get();
-        auto *outputTensor=arena.getSharedTensor(BufferId::QFN_PLE_EMBEDDING).get();
+        auto *outputTensor=arena.getSharedTensor(qwen4exp::QFN_PLE_EMBEDDING).get();
         auto context=IDeviceContext::create(device,1);
         ImmutableLookupStage stage({.device_id=device,
             .rows={capacity,Qwen4ExpIntBinding(*liveTensor,BufferId::PREFILL_CHUNK_GEOMETRY)},
-            .ids=Qwen4ExpIntBinding(*idTensor,BufferId::QFN_NGRAM_ROW_IDS),
-            .output=Qwen4ExpFloatBinding(*outputTensor,BufferId::QFN_PLE_EMBEDDING),
+            .ids=Qwen4ExpIntBinding(*idTensor,qwen4exp::QFN_NGRAM_ROW_IDS),
+            .output=Qwen4ExpFloatBinding(*outputTensor,qwen4exp::QFN_PLE_EMBEDDING),
             .format=TensorType::IQ4_NL,.rowElements=width,.rowBytes=rowBytes,
             .storage=ImmutableLookupStage::ResidentGPUStorage{table,control}});
         // Declared last: retire graph and join terminal I/O before its stage,
@@ -856,16 +857,16 @@ void proveLookup(DeviceId device,bool adaptive=false,LookupFrontierProof frontie
             auto context=IDeviceContext::create(device,1);
             auto stageOwner=std::make_unique<ImmutableLookupStage>(ImmutableLookupStage::Params{
                 .device_id=device,.rows={capacity,Qwen4ExpIntBinding(liveTensor,BufferId::PREFILL_CHUNK_GEOMETRY)},
-                .ids=Qwen4ExpIntBinding(idTensor,BufferId::QFN_NGRAM_ROW_IDS),
-                .output=Qwen4ExpFloatBinding(outputTensor,BufferId::QFN_PLE_EMBEDDING),
+                .ids=Qwen4ExpIntBinding(idTensor,qwen4exp::QFN_NGRAM_ROW_IDS),
+                .output=Qwen4ExpFloatBinding(outputTensor,qwen4exp::QFN_PLE_EMBEDDING),
                 .format=TensorType::IQ4_NL,.rowElements=width,.rowBytes=rowBytes,
-                .storage=ImmutableLookupStage::GPUStorage{boundary,Qwen4ExpIntBinding(stateTensor,BufferId::QFN_NGRAM_LOOKUP_STATE),Qwen4ExpIntBinding(nativeTensor,BufferId::QFN_NGRAM_NATIVE_ROWS)}});
+                .storage=ImmutableLookupStage::GPUStorage{boundary,Qwen4ExpIntBinding(stateTensor,qwen4exp::QFN_NGRAM_LOOKUP_STATE),Qwen4ExpIntBinding(nativeTensor,qwen4exp::QFN_NGRAM_NATIVE_ROWS)}});
             auto *stage=stageOwner.get();
             test::MockMPIContext mpi;TensorFactory factory(mpi);BufferArena frontierArena(::llaminar2::test::cpuArenaFixtureConfig(&factory));
             for(const auto &[role,tensor]:std::array<std::pair<BufferId,ITensor *>,5>{{
-                {BufferId::QFN_NGRAM_LOOKUP_STATE,&stateTensor},{BufferId::PREFILL_CHUNK_GEOMETRY,&liveTensor},
-                {BufferId::QFN_NGRAM_ROW_IDS,&idTensor},{BufferId::QFN_NGRAM_NATIVE_ROWS,&nativeTensor},
-                {BufferId::QFN_PLE_EMBEDDING,&outputTensor}}})
+                {qwen4exp::QFN_NGRAM_LOOKUP_STATE,&stateTensor},{BufferId::PREFILL_CHUNK_GEOMETRY,&liveTensor},
+                {qwen4exp::QFN_NGRAM_ROW_IDS,&idTensor},{qwen4exp::QFN_NGRAM_NATIVE_ROWS,&nativeTensor},
+                {qwen4exp::QFN_PLE_EMBEDDING,&outputTensor}}})
                 require(frontierArena.registerExternalBuffer(role,tensor),"Lookup original external arena binding failed");
             ComputeGraph frontierGraph;frontierGraph.addNode("lookup_protocol_frontier",std::move(stageOwner),device);
             DeviceGraphExecutor executor;executor.setArena(&frontierArena);

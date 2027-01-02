@@ -21,6 +21,7 @@
 
 #include "backends/DeviceId.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 {
@@ -568,7 +569,7 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
             EXPECT_EQ(got.size(), want.size());
             using Policy = BufferDescriptor::StoragePolicy;
             const auto expected = device.is_gpu() ? Policy::DeviceOnly : Policy::Standard;
-            for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
+            for (const auto id : {deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL,
                                   BufferId::NORMALIZED, BufferId::K_PROJ, BufferId::ATTN_PROJ, BufferId::HIDDEN_STATE,
                                   BufferId::LM_HEAD_INPUT_ROW, BufferId::LM_HEAD_INPUT_ROWS,
                                   BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
@@ -576,17 +577,17 @@ TEST(DeepSeekV4Admission, AdmittedRootsEqualTheActualGraphInventory)
                                   BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT})
             {
                 ASSERT_TRUE(want.contains(id));
-                EXPECT_EQ(want.at(id)->storage, expected) << bufferIdName(id);
+                EXPECT_EQ(want.at(id)->storage, expected) << deepseek4::bufferIdName(id);
             }
             for (const auto &entry : deepSeekV4BufferDeclarations())
                 if (entry.spec.semantic == BufferSemantic::Scratch)
                 {
                     ASSERT_TRUE(want.contains(entry.id));
-                    EXPECT_EQ(want.at(entry.id)->storage, expected) << bufferIdName(entry.id);
+                    EXPECT_EQ(want.at(entry.id)->storage, expected) << deepseek4::bufferIdName(entry.id);
                 }
             for (const auto &[id, descriptor] : want)
             {
-                SCOPED_TRACE(std::string(bufferIdName(id)) + " root " + descriptor->name);
+                SCOPED_TRACE(std::string(deepseek4::bufferIdName(id)) + " root " + descriptor->name);
                 const auto found = got.find(id);
                 ASSERT_NE(found, got.end());
                 EXPECT_EQ(found->second->tensor_type, descriptor->tensor_type);
@@ -673,7 +674,7 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                 };
                 const auto slot = find(graphLayout), claim = find(admitted);
                 if (!images &&
-                    (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP))
+                    (declaration.id == deepseek4::DSV4_IMAGE_BANK || declaration.id == deepseek4::DSV4_IMAGE_ROW_MAP))
                 {
                     EXPECT_EQ(slot, graphLayout.entries().end());
                     EXPECT_EQ(claim, admitted.entries().end());
@@ -683,7 +684,7 @@ TEST(DeepSeekV4Admission, ParticipantArenaResolvesOnlyItsAssignedQueriesAndGroup
                 ASSERT_NE(slot, graphLayout.entries().end());
                 ASSERT_NE(claim, admitted.entries().end());
                 EXPECT_EQ(slot->descriptor.shape, claim->descriptor.shape) << declaration.spec.name;
-                if (declaration.id == BufferId::DSV4_IMAGE_BANK || declaration.id == BufferId::DSV4_IMAGE_ROW_MAP)
+                if (declaration.id == deepseek4::DSV4_IMAGE_BANK || declaration.id == deepseek4::DSV4_IMAGE_ROW_MAP)
                     EXPECT_EQ(slot->descriptor.storage, BufferDescriptor::StoragePolicy::DeviceOnly);
             }
             const auto &formula = resolver.custom_formulas;

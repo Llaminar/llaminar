@@ -7,6 +7,7 @@
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/compute_stages/StageParamsBase.h"
 #include "memory/BufferId.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "kernels/qwen4exp/Qwen4ExpKernels.h"
 
 #include <cstdint>
@@ -27,7 +28,7 @@ public:
         const std::int32_t *tokens_device = nullptr; ///< Body live token IDs on device.
         const std::int32_t *token_history_bank = nullptr; ///< Persistent [seats, 2] device bank.
         TensorBase *output_ids = nullptr;            ///< INT32 [rows, 32] backing INT64 [rows, 16].
-        BufferId output_buffer_id = BufferId::QFN_NGRAM_ROW_IDS;
+        BufferId output_buffer_id = qwen4exp::QFN_NGRAM_ROW_IDS;
         qwen4exp::NgramHashPolicy policy{};
     };
     struct Conv
@@ -39,8 +40,8 @@ public:
         const TensorBase *gated = nullptr;
         const TensorBase *residual = nullptr;
         TensorBase *output = nullptr;
-        BufferId normalized_buffer_id = BufferId::QFN_PLE_NORMALIZED;
-        BufferId gated_buffer_id = BufferId::QFN_PLE_GATED;
+        BufferId normalized_buffer_id = qwen4exp::QFN_PLE_NORMALIZED;
+        BufferId gated_buffer_id = qwen4exp::QFN_PLE_GATED;
         BufferId residual_buffer_id = BufferId::HIDDEN_STATE;
         BufferId output_buffer_id = BufferId::HIDDEN_STATE;
     };
@@ -49,7 +50,7 @@ public:
         int channels = 0;
         const std::int32_t *tokens_device = nullptr;
         const TensorBase *normalized = nullptr;
-        BufferId normalized_buffer_id = BufferId::QFN_PLE_NORMALIZED;
+        BufferId normalized_buffer_id = qwen4exp::QFN_PLE_NORMALIZED;
         std::int32_t *token_history_bank = nullptr;
         float *conv_history_bank = nullptr;
         std::int32_t *token_trace = nullptr;         ///< Non-null iff verifier (width > 1).

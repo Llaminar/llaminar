@@ -10,6 +10,7 @@
 #include "QwenGraphBase.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "../qwen4exp/Qwen4ExpBufferId.h"
 #include "../qwen4exp/Qwen4ExpConfig.h"
 #include "../qwen4exp/Qwen4ExpHCUpArithmetic.h"
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
@@ -38,7 +39,7 @@ Qwen4ExpFloatBinding branchBuffer(ActivationBuffers &buffers, BufferId role)
     auto *tensor = buffers.get(id);
     if (!tensor)
         throw std::invalid_argument("Flash Next is missing admitted arena buffer " +
-                                    std::string(bufferIdName(id)));
+                                    std::string(qwen4exp::bufferIdName(id)));
     return {*tensor, id};
 }
 
@@ -84,9 +85,9 @@ Qwen4ExpHyperconnectionReadBuffers readBuffers(ActivationBuffers &buffers,
 {
     if (!trunk || !mixed)
         throw std::invalid_argument("Flash Next branch mixer requires admitted trunk and compute rows");
-    const auto down = branchBuffer(buffers, BufferId::QFN_HC_DOWN);
-    return {{*trunk, trunkId}, branchBuffer(buffers, BufferId::QFN_HC_NORMALIZED),
-            down, down, branchBuffer(buffers, BufferId::QFN_HC_READ_LOGITS), {*mixed, mixedId}};
+    const auto down = branchBuffer(buffers, qwen4exp::QFN_HC_DOWN);
+    return {{*trunk, trunkId}, branchBuffer(buffers, qwen4exp::QFN_HC_NORMALIZED),
+            down, down, branchBuffer(buffers, qwen4exp::QFN_HC_READ_LOGITS), {*mixed, mixedId}};
 }
 
 /** @brief Capture all immutable mixer policy and preserve the grouped verifier arithmetic. */
@@ -251,7 +252,7 @@ std::string QwenGraphBase::addBranchBlockWrite(ComputeGraph &graph,
     return Qwen4ExpHyperconnectionBuilder::appendWrite(graph,
         std::move(read.value()),
         {{*buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)},
-         branchBuffer(buffers, BufferId::QFN_HC_WRITE_LOGITS),
+         branchBuffer(buffers, qwen4exp::QFN_HC_WRITE_LOGITS),
          predictor_output ? predictor_output->binding()
                           : Qwen4ExpFloatBinding{*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)}}, {dependency});
 }
@@ -447,7 +448,7 @@ std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,
     graph.addNode("embedding_expand", std::make_unique<Stage>(Stage::Params{
         .device_id = device, .mpi_ctx = mpi_ctx_.get(), .rows = modelExtensionRows(rows,device),
         .operation = Stage::ResidualExpand{config_.d_model,
-            {*embedding, BufferId::QFN_EMBEDDING_ROWS}, {*trunk, BufferId::HIDDEN_STATE}}}), device);
+            {*embedding, BufferId::EMBEDDING_ROWS}, {*trunk, BufferId::HIDDEN_STATE}}}), device);
     graph.addDependency("embedding_expand", dependency);
     return "embedding_expand";
 }
@@ -456,9 +457,9 @@ TensorBase *QwenGraphBase::embeddingDestination(TensorBase *ordinary_trunk) cons
 {
     if (!config_.usesResidualTrunk())
         return ordinary_trunk;
-    auto *tensor = buffers_.layer_buffers.get(BufferId::QFN_EMBEDDING_ROWS);
+    auto *tensor = buffers_.layer_buffers.get(BufferId::EMBEDDING_ROWS);
     if (!tensor)
-        throw std::invalid_argument("Flash Next vocabulary lookup requires QFN_EMBEDDING_ROWS");
+        throw std::invalid_argument("Flash Next vocabulary lookup requires EMBEDDING_ROWS");
     return tensor;
 }
 } // namespace llaminar2

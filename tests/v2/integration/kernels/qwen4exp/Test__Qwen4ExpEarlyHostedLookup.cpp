@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <unistd.h>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 using namespace llaminar2::qwen4exp;
@@ -179,7 +180,7 @@ void proveEarlyHostedLookup(DeviceId device)
             auto service = ImmutableLookupService::create(table, layout, std::array{device}, memory, DeviceId::cpu(),ioBinding->take(ioKey));
             auto protocol = std::make_shared<INT32Tensor>(std::vector<std::size_t>{16});
             test::GraphArenaTestHarness arena;
-            require(arena.arena().registerExternalBuffer(BufferId::QFN_NGRAM_LOOKUP_STATE, protocol.get()),
+            require(arena.arena().registerExternalBuffer(qwen4exp::QFN_NGRAM_LOOKUP_STATE, protocol.get()),
                 "Early lookup protocol registration failed");
             const auto integer = [&](BufferId role, std::size_t count) {
                 return arena.createPersistentTensor<INT32Tensor>(role, std::vector<std::size_t>{count});
@@ -189,12 +190,12 @@ void proveEarlyHostedLookup(DeviceId device)
                     std::vector<std::size_t>{static_cast<std::size_t>(capacity), width});
             };
             auto *tokens = integer(BufferId::REQUEST_TOKEN_IDS, capacity);
-            auto *prior = integer(BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY, 2);
+            auto *prior = integer(qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY, 2);
             auto *count = integer(BufferId::PREFILL_CHUNK_GEOMETRY, 1);
-            auto *ids = integer(BufferId::QFN_NGRAM_ROW_IDS, maxIds * 2);
-            auto *native = integer(BufferId::QFN_NGRAM_NATIVE_ROWS, maxIds * Source::rowBytes / 4);
-            auto *output = floating(BufferId::QFN_PLE_EMBEDDING, 16 * hidden);
-            auto *input = floating(BufferId::QFN_EMBEDDING_ROWS, hidden);
+            auto *ids = integer(qwen4exp::QFN_NGRAM_ROW_IDS, maxIds * 2);
+            auto *native = integer(qwen4exp::QFN_NGRAM_NATIVE_ROWS, maxIds * Source::rowBytes / 4);
+            auto *output = floating(qwen4exp::QFN_PLE_EMBEDDING, 16 * hidden);
+            auto *input = floating(BufferId::EMBEDDING_ROWS, hidden);
             auto *trunk = floating(BufferId::HIDDEN_STATE, 4 * hidden);
             auto *control = integer(BufferId::MTP_GENERATION_CONTROL, sampling_math::kDeviceGenerationControlCount);
             const std::array<TensorBase *, 10> roots{protocol.get(), tokens, prior, count, ids,
@@ -229,19 +230,19 @@ void proveEarlyHostedLookup(DeviceId device)
                 .hidden=16*hidden, .epsilon=1e-6f, .hash=hash,
                 .nativeFormat=TensorType::IQ4_NL, .nativeRowElements=hidden, .nativeRowBytes=Source::rowBytes};
             const ImmutableLookupStage::GPUStorage sourceBinding{boundary,
-                Int(*protocol, BufferId::QFN_NGRAM_LOOKUP_STATE), Int(*native, BufferId::QFN_NGRAM_NATIVE_ROWS)};
+                Int(*protocol, qwen4exp::QFN_NGRAM_LOOKUP_STATE), Int(*native, qwen4exp::QFN_NGRAM_NATIVE_ROWS)};
             ComputeGraph graph;
             auto frame = Qwen4ExpEarlyLookupFrame::publish(graph, declaration,
-                Int(*tokens, BufferId::REQUEST_TOKEN_IDS), Int(*prior, BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY),
-                Int(*ids, BufferId::QFN_NGRAM_ROW_IDS), Float(*output, BufferId::QFN_PLE_EMBEDDING), sourceBinding);
+                Int(*tokens, BufferId::REQUEST_TOKEN_IDS), Int(*prior, qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY),
+                Int(*ids, qwen4exp::QFN_NGRAM_ROW_IDS), Float(*output, qwen4exp::QFN_PLE_EMBEDDING), sourceBinding);
             const auto hashIdentity = graph.getNode("early_hash")->stage->graphCaptureVariantSignature();
             graph.addNode("trunk", std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
                 .device_id=device, .rows=rows, .operation=Qwen4ExpPrimitiveStage::ResidualExpand{
-                    hidden, Float(*input, BufferId::QFN_EMBEDDING_ROWS), Float(*trunk, BufferId::HIDDEN_STATE)}}), device);
+                    hidden, Float(*input, BufferId::EMBEDDING_ROWS), Float(*trunk, BufferId::HIDDEN_STATE)}}), device);
             graph.addDependency("trunk", frame->producer());
             auto consumed = frame->consume(graph, ImmutableLookupStage::Params{
-                .device_id=device, .rows=rows, .ids=Int(*ids, BufferId::QFN_NGRAM_ROW_IDS),
-                .output=Float(*output, BufferId::QFN_PLE_EMBEDDING), .format=TensorType::IQ4_NL,
+                .device_id=device, .rows=rows, .ids=Int(*ids, qwen4exp::QFN_NGRAM_ROW_IDS),
+                .output=Float(*output, qwen4exp::QFN_PLE_EMBEDDING), .format=TensorType::IQ4_NL,
                 .rowElements=hidden, .rowBytes=Source::rowBytes, .storage=sourceBinding}, hashIdentity, {"trunk"});
             graph.addNode("ple_gather", std::move(consumed.stage), device);
             for (const auto &dependency : consumed.dependencies) graph.addDependency("ple_gather", dependency);

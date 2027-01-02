@@ -7,6 +7,7 @@
  * roots and the source representation cannot be exchanged after recording.
  */
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4PreparedDrafter.h"
@@ -125,8 +126,8 @@ public:
     {
         auto out = StageBufferContract::build();
         if (!serving_) out.addInput(B::MTP_CONDITION_TOKEN, "INT32");
-        out.addOutput(B::DSPARK_POSITIONS, "INT32").addOutput(B::DSPARK_BLOCK_IDS, "INT32")
-            .addOutput(B::DSPARK_EMBEDDING, "FP32").addOutput(B::DSPARK_TRUNK, "FP32");
+        out.addOutput(deepseek4::DSPARK_POSITIONS, "INT32").addOutput(deepseek4::DSPARK_BLOCK_IDS, "INT32")
+            .addOutput(deepseek4::DSPARK_EMBEDDING, "FP32").addOutput(deepseek4::DSPARK_TRUNK, "FP32");
         if (source_.ref) out.addPreparedWeight(source_.tensor.get(), source_.store.get(), *source_.ref);
         else out.addWeight(source_.tensor.get());
         return out;
@@ -233,11 +234,11 @@ std::array<GraphArenaStorageEntry, 4> DSparkCUDADraftIngress::declareOutputs(con
     verify(device.is_cuda() && device.is_valid() && maxRequests > 0, "output roots require an admitted CUDA participant");
     const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
     const auto root = [&](B id, std::size_t cols, BufferTensorType type) -> GraphArenaStorageEntry {
-        return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::OUTPUT, .shape = {rows, cols},
+        return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = BufferRole::OUTPUT, .shape = {rows, cols},
             .tensor_type = type, .device = device}};
     };
-    return {root(B::DSPARK_POSITIONS, 1, BufferTensorType::INT32), root(B::DSPARK_BLOCK_IDS, 1, BufferTensorType::INT32),
-        root(B::DSPARK_EMBEDDING, m.hidden(), BufferTensorType::FP32), root(B::DSPARK_TRUNK, m.block().hcWidth, BufferTensorType::FP32)};
+    return {root(deepseek4::DSPARK_POSITIONS, 1, BufferTensorType::INT32), root(deepseek4::DSPARK_BLOCK_IDS, 1, BufferTensorType::INT32),
+        root(deepseek4::DSPARK_EMBEDDING, m.hidden(), BufferTensorType::FP32), root(deepseek4::DSPARK_TRUNK, m.block().hcWidth, BufferTensorType::FP32)};
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDADraftIngress::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,

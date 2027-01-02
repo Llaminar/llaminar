@@ -41,6 +41,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <limits>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace
 {
@@ -146,20 +147,20 @@ void prove(DeviceId device)
                     value.decoded[(token*2+head)*256+d]=static_cast<float>(coordinate);
                 }
             }
-            const Int replay(control,BufferId::QFN_QSA_REPLAY);
+            const Int replay(control,qwen4exp::QFN_QSA_REPLAY);
             Stage indexer({.device_id=device,.rowCapacity=rows,.tokenCapacity=tokens,.replay=replay,
-                .operation=Stage::Indexer{Float(query,BufferId::QFN_QSA_QUERY),Float(raw,BufferId::QFN_QSA_RAW_KEY),
-                    Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS),Float(pools,BufferId::QFN_QSA_POOLED_KEYS),Weight(gain),Weight(gain),
-                    Weight(cosine),Weight(sine),Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY),Float(scores,BufferId::QFN_QSA_SCORES),
-                    Int(selected,BufferId::QFN_QSA_SELECTED),Int(count,BufferId::QFN_QSA_SELECTED_COUNT),blocks,positions}});
-            Stage::SelectedAttention attentionOp{{*cache,0,0,policy},Float(coreQuery,BufferId::QFN_QSA_PREPARED_QUERY),
-                Int(selected,BufferId::QFN_QSA_SELECTED),Int(count,BufferId::QFN_QSA_SELECTED_COUNT),Float(output,BufferId::ATTN_OUTPUT),
-                {},Int(control,BufferId::QFN_QSA_REPLAY,16),Int(partials,BufferId::QFN_QSA_PARTIALS),Int(observations,BufferId::QFN_QSA_OBSERVATIONS)};
+                .operation=Stage::Indexer{Float(query,qwen4exp::QFN_QSA_QUERY),Float(raw,qwen4exp::QFN_QSA_RAW_KEY),
+                    Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS),Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS),Weight(gain),Weight(gain),
+                    Weight(cosine),Weight(sine),Float(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY),Float(scores,qwen4exp::QFN_QSA_SCORES),
+                    Int(selected,qwen4exp::QFN_QSA_SELECTED),Int(count,qwen4exp::QFN_QSA_SELECTED_COUNT),blocks,positions}});
+            Stage::SelectedAttention attentionOp{{*cache,0,0,policy},Float(coreQuery,qwen4exp::QFN_QSA_PREPARED_QUERY),
+                Int(selected,qwen4exp::QFN_QSA_SELECTED),Int(count,qwen4exp::QFN_QSA_SELECTED_COUNT),Float(output,BufferId::ATTN_OUTPUT),
+                {},Int(control,qwen4exp::QFN_QSA_REPLAY,16),Int(partials,qwen4exp::QFN_QSA_PARTIALS),Int(observations,qwen4exp::QFN_QSA_OBSERVATIONS)};
             if(preRotary) { attentionOp.keyCosine=Weight(cosine);attentionOp.keySine=Weight(sine);attentionOp.keyPositionCapacity=positions; }
             Stage selectedStage({.device_id=device,.rowCapacity=rows,.tokenCapacity=tokens,.replay=replay,.operation=attentionOp});
             Stage commit({.device_id=device,.rowCapacity=rows,.tokenCapacity=tokens,.replay=replay,
-                .operation=Stage::CommitPartial{Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS),Float(raw,BufferId::QFN_QSA_RAW_KEY),
-                    Int(control,BufferId::QFN_QSA_REPLAY,12),Float(committed,BufferId::QFN_PLE_CONV_HISTORY)}});
+                .operation=Stage::CommitPartial{Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS),Float(raw,qwen4exp::QFN_QSA_RAW_KEY),
+                    Int(control,qwen4exp::QFN_QSA_REPLAY,12),Float(committed,qwen4exp::QFN_PLE_CONV_HISTORY)}});
             for(auto *stage : std::array<IComputeStage *,3>{&indexer,&selectedStage,&commit})stage->setGPUStream(storage.stream);
             storage.graph=worker.createGraphCapture(storage.stream);
             {
@@ -352,15 +353,15 @@ void proveStageSelectorForwarding(DeviceId device,
             SCOPED_TRACE(rows);
             llaminar2::test::MockMPIContext mpi;TensorFactory factory(mpi);BufferArena arena(::llaminar2::test::cpuArenaFixtureConfig(&factory));
             const auto declare=[&](BufferId id,int n,int width,const char* type){require(arena.registerBuffer(id,n,width,type,device),"Selector arena role admission failed");};
-            declare(BufferId::QFN_QSA_QUERY,rows,512,"FP32");declare(BufferId::QFN_QSA_RAW_KEY,rows,128,"FP32");
-            declare(BufferId::QFN_QSA_PARTIAL_KEYS,4,128,"FP32");declare(BufferId::QFN_QSA_POOLED_KEYS,blocks,128,"FP32");
-            declare(BufferId::QFN_QSA_PREPARED_QUERY,rows,512,"FP32");declare(BufferId::QFN_QSA_SCORES,rows,blocks,"FP32");
-            declare(BufferId::QFN_QSA_SELECTED,rows,2051,"INT32");declare(BufferId::QFN_QSA_SELECTED_COUNT,rows,1,"INT32");
-            declare(BufferId::QFN_QSA_REPLAY,1,3,"INT32");require(arena.allocate(),"Selector arena allocation failed");
+            declare(qwen4exp::QFN_QSA_QUERY,rows,512,"FP32");declare(qwen4exp::QFN_QSA_RAW_KEY,rows,128,"FP32");
+            declare(qwen4exp::QFN_QSA_PARTIAL_KEYS,4,128,"FP32");declare(qwen4exp::QFN_QSA_POOLED_KEYS,blocks,128,"FP32");
+            declare(qwen4exp::QFN_QSA_PREPARED_QUERY,rows,512,"FP32");declare(qwen4exp::QFN_QSA_SCORES,rows,blocks,"FP32");
+            declare(qwen4exp::QFN_QSA_SELECTED,rows,2051,"INT32");declare(qwen4exp::QFN_QSA_SELECTED_COUNT,rows,1,"INT32");
+            declare(qwen4exp::QFN_QSA_REPLAY,1,3,"INT32");require(arena.allocate(),"Selector arena allocation failed");
             const auto tensor=[&](BufferId id)->TensorBase&{auto* value=dynamic_cast<TensorBase*>(arena.getTensor(id));require(value,"Selector arena role is absent");return *value;};
-            auto& query=tensor(BufferId::QFN_QSA_QUERY);auto& raw=tensor(BufferId::QFN_QSA_RAW_KEY);auto& prior=tensor(BufferId::QFN_QSA_PARTIAL_KEYS);
-            auto& pools=tensor(BufferId::QFN_QSA_POOLED_KEYS);auto& prepared=tensor(BufferId::QFN_QSA_PREPARED_QUERY);auto& scores=tensor(BufferId::QFN_QSA_SCORES);
-            auto& selected=tensor(BufferId::QFN_QSA_SELECTED);auto& counts=tensor(BufferId::QFN_QSA_SELECTED_COUNT);auto& replay=tensor(BufferId::QFN_QSA_REPLAY);
+            auto& query=tensor(qwen4exp::QFN_QSA_QUERY);auto& raw=tensor(qwen4exp::QFN_QSA_RAW_KEY);auto& prior=tensor(qwen4exp::QFN_QSA_PARTIAL_KEYS);
+            auto& pools=tensor(qwen4exp::QFN_QSA_POOLED_KEYS);auto& prepared=tensor(qwen4exp::QFN_QSA_PREPARED_QUERY);auto& scores=tensor(qwen4exp::QFN_QSA_SCORES);
+            auto& selected=tensor(qwen4exp::QFN_QSA_SELECTED);auto& counts=tensor(qwen4exp::QFN_QSA_SELECTED_COUNT);auto& replay=tensor(qwen4exp::QFN_QSA_REPLAY);
             FP32Tensor gain({128}),cosine({positions,32}),sine({positions,32});
             std::fill_n(gain.mutable_data(),gain.numel(),1.f);std::fill_n(cosine.mutable_data(),cosine.numel(),1.f);std::fill_n(sine.mutable_data(),sine.numel(),0.f);
             for(auto* value:{&query,&raw,&prior,&pools,&prepared,&scores})for(std::size_t i=0;i<value->numel();++i)
@@ -383,12 +384,12 @@ void proveStageSelectorForwarding(DeviceId device,
             const auto expectedPolicies=policies.size();
             for(const auto policy:policies){
                 SCOPED_TRACE(static_cast<int>(policy));
-                Stage::Indexer input{Float(query,BufferId::QFN_QSA_QUERY),Float(raw,BufferId::QFN_QSA_RAW_KEY),Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS),
-                    Float(pools,BufferId::QFN_QSA_POOLED_KEYS),Weight(gain),Weight(gain),Weight(cosine),Weight(sine),
-                    Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY),Float(scores,BufferId::QFN_QSA_SCORES),
-                    Int(selected,BufferId::QFN_QSA_SELECTED),Int(counts,BufferId::QFN_QSA_SELECTED_COUNT),blocks,positions};
+                Stage::Indexer input{Float(query,qwen4exp::QFN_QSA_QUERY),Float(raw,qwen4exp::QFN_QSA_RAW_KEY),Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS),
+                    Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS),Weight(gain),Weight(gain),Weight(cosine),Weight(sine),
+                    Float(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY),Float(scores,qwen4exp::QFN_QSA_SCORES),
+                    Int(selected,qwen4exp::QFN_QSA_SELECTED),Int(counts,qwen4exp::QFN_QSA_SELECTED_COUNT),blocks,positions};
                 input.poolSelection=policy;input.queryDemand=demand;input.representation=representation;
-                Stage stage({.device_id=device,.rowCapacity=rows,.tokenCapacity=tokens,.replay=Int(replay,BufferId::QFN_QSA_REPLAY),.operation=input});
+                Stage stage({.device_id=device,.rowCapacity=rows,.tokenCapacity=tokens,.replay=Int(replay,qwen4exp::QFN_QSA_REPLAY),.operation=input});
                 stage.setGPUStream(storage.stream);const auto signature=stage.graphCaptureVariantSignature();ASSERT_NE(signature,0u);EXPECT_TRUE(signatures.insert(signature).second);
                 storage.graph=worker.createGraphCapture(storage.stream);
                 {ScopedBackendGraphCapture capture(worker,*storage.graph,"QSA explicit selector stage forwarding");require(capture.begin(),"Selector Stage capture begin failed");
@@ -495,13 +496,13 @@ void proveObservedIndexer(DeviceId device)
         }
         auto stage=std::make_unique<Stage>(Stage::Params{
             .device_id=device,.rowCapacity=rows,.tokenCapacity=tokens,
-            .replay=Int(control,BufferId::QFN_QSA_REPLAY,4),
+            .replay=Int(control,qwen4exp::QFN_QSA_REPLAY,4),
             .operation=Stage::Indexer{
-                Float(query,BufferId::QFN_QSA_QUERY),Float(raw,BufferId::QFN_QSA_RAW_KEY),
-                Float(prior,BufferId::QFN_QSA_PARTIAL_KEYS),Float(pools,BufferId::QFN_QSA_POOLED_KEYS,128*4),
+                Float(query,qwen4exp::QFN_QSA_QUERY),Float(raw,qwen4exp::QFN_QSA_RAW_KEY),
+                Float(prior,qwen4exp::QFN_QSA_PARTIAL_KEYS),Float(pools,qwen4exp::QFN_QSA_POOLED_KEYS,128*4),
                 Weight(gain),Weight(gain),Weight(cosine),Weight(sine),
-                Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY,512*4),Float(scores,BufferId::QFN_QSA_SCORES),
-                Int(selected,BufferId::QFN_QSA_SELECTED),Int(counts,BufferId::QFN_QSA_SELECTED_COUNT),blocks,positions}});
+                Float(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY,512*4),Float(scores,qwen4exp::QFN_QSA_SCORES),
+                Int(selected,qwen4exp::QFN_QSA_SELECTED),Int(counts,qwen4exp::QFN_QSA_SELECTED_COUNT),blocks,positions}});
         stage->setGPUStream(storage.stream);
         ComputeNode node("native_observed_indexer",std::move(stage),device);
         ASSERT_FALSE(node.stage->allowsZeroOutput());

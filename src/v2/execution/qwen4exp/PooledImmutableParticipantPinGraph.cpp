@@ -17,6 +17,7 @@
 #include "PooledImmutableParticipantFreeGraph.h"
 #include "PooledImmutableParticipantLocalGraph.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <algorithm>
 #include <stdexcept>
 #include <set>
@@ -33,7 +34,7 @@ uint64_t combine(uint64_t first,uint64_t second){return ((first^second)*10995116
 void input(PooledNativeOperandSpans& result,PooledNativeOperand role,const PooledImmutableNativeRoots& roots,PooledPinWireSpan span)
 {
     if(!span.bytes)return;
-    const auto root=span.buffer==BufferId::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;
+    const auto root=span.buffer==qwen4exp::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;
     if(!root || root->is_view() || root->transferStorageOwner()!=root.get() ||
        span.offset>root->size_bytes() || span.bytes>root->size_bytes()-span.offset)
         throw std::invalid_argument("Pooled pin operand lost its original canonical root extent");
@@ -59,20 +60,20 @@ bool PooledImmutablePinEdge::capturedChannelTransport()const noexcept
 size_t PooledImmutablePinEdge::maximumCommandBytes()const noexcept
 {return PooledImmutableDirectedMessageGeometry::fromPlan(owner_).commands();}
 PooledPinWireSpan PooledImmutablePinEdge::commandSource()const noexcept
-{return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.pin_commands,
+{return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.pin_commands,
     size_t{coordinator_.parameters().native.reply_capacity}*sizeof(p::OwnerCommand)};}
 PooledPinWireSpan PooledImmutablePinEdge::commandSlice()const noexcept
-{return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.pin_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice)};}
+{return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.pin_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice)};}
 PooledPinWireSpan PooledImmutablePinEdge::commandDestination()const noexcept
-{return {BufferId::QFN_POOLED_OWNER_FRAME,owner_.parameters().frame.commands,maximumCommandBytes()};}
+{return {qwen4exp::QFN_POOLED_OWNER_FRAME,owner_.parameters().frame.commands,maximumCommandBytes()};}
 PooledPinWireSpan PooledImmutablePinEdge::invocationSource()const noexcept
-{return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.invocation,sizeof(n::Invocation)};}
+{return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.invocation,sizeof(n::Invocation)};}
 PooledPinWireSpan PooledImmutablePinEdge::invocationDestination()const noexcept
-{return remote()?PooledPinWireSpan{BufferId::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.ingress+offsetof(n::OwnerIngress,invocation),sizeof(n::Invocation)}:invocationSource();}
+{return remote()?PooledPinWireSpan{qwen4exp::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.ingress+offsetof(n::OwnerIngress,invocation),sizeof(n::Invocation)}:invocationSource();}
 std::optional<PooledPinWireSpan> PooledImmutablePinEdge::incomingCount()const noexcept
 {
     if(!hasCommands())return {};
-    if(remote())return PooledPinWireSpan{BufferId::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.ingress+offsetof(n::OwnerIngress,record_bytes),sizeof(uint64_t)};
+    if(remote())return PooledPinWireSpan{qwen4exp::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.ingress+offsetof(n::OwnerIngress,record_bytes),sizeof(uint64_t)};
     const auto slice=commandSlice();return PooledPinWireSpan{slice.buffer,slice.offset+offsetof(n::DirectedSlice,live_bytes),sizeof(uint64_t)};
 }
 CapturedTransferChannelMemory PooledImmutablePinEdge::channelMemory()const
@@ -81,21 +82,21 @@ CapturedTransferChannelMemory PooledImmutablePinEdge::channelMemory()const
     return PooledImmutableDirectedChannelGeometry::fromPlans(coordinator_,owner_).forwardMemory();
 }
 PooledPinWireSpan PooledImmutablePinEdge::replySource()const noexcept
-{return {BufferId::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.replies,PooledImmutableDirectedMessageGeometry::fromPlan(owner_).grants()};}
+{return {qwen4exp::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.replies,PooledImmutableDirectedMessageGeometry::fromPlan(owner_).grants()};}
 PooledPinWireSpan PooledImmutablePinEdge::replyCountSource()const noexcept
-{return {BufferId::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.progress+offsetof(n::OwnerProgress,reply_bytes),sizeof(uint64_t)};}
+{return {qwen4exp::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.progress+offsetof(n::OwnerProgress,reply_bytes),sizeof(uint64_t)};}
 PooledPinWireSpan PooledImmutablePinEdge::replyDestination()const noexcept
-{return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.pin_commands,size_t{coordinator_.parameters().native.reply_capacity}*sizeof(p::Grant)};}
+{return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.pin_commands,size_t{coordinator_.parameters().native.reply_capacity}*sizeof(p::Grant)};}
 std::optional<PooledPinWireSpan> PooledImmutablePinEdge::replyCountDestination()const noexcept
-{return hasCommands()?std::optional(PooledPinWireSpan{BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.ingress_count,8}):std::nullopt;}
+{return hasCommands()?std::optional(PooledPinWireSpan{qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.ingress_count,8}):std::nullopt;}
 PooledPinWireSpan PooledImmutablePinEdge::pinHeaderSource()const noexcept
-{return {BufferId::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.header,sizeof(p::PinHeader)};}
+{return {qwen4exp::QFN_POOLED_OWNER_NATIVE,owner_.parameters().native.header,sizeof(p::PinHeader)};}
 PooledPinWireSpan PooledImmutablePinEdge::pinHeaderDestination()const noexcept
-{return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.ingress_frontier+size_t{coordinate()}*sizeof(p::PinHeader),sizeof(p::PinHeader)};}
+{return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.ingress_frontier+size_t{coordinate()}*sizeof(p::PinHeader),sizeof(p::PinHeader)};}
 PooledPinWireSpan PooledImmutablePinEdge::frontierSource()const noexcept
-{return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.ingress_frontier,PooledImmutableDirectedMessageGeometry::fromPlan(owner_).pinHeaders()};}
+{return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,coordinator_.parameters().native.ingress_frontier,PooledImmutableDirectedMessageGeometry::fromPlan(owner_).pinHeaders()};}
 PooledPinWireSpan PooledImmutablePinEdge::frontierDestination()const noexcept
-{return {BufferId::QFN_POOLED_OWNER_FRAME,owner_.parameters().frame.pin_headers,frontierSource().bytes};}
+{return {qwen4exp::QFN_POOLED_OWNER_FRAME,owner_.parameters().frame.pin_headers,frontierSource().bytes};}
 CapturedTransferChannelMemory PooledImmutablePinEdge::returnChannelMemory()const
 {if(!capturedChannelTransport())throw std::invalid_argument("Pooled return edge requires actual admitted native/rank transport; no mapped substitute");return PooledImmutableDirectedChannelGeometry::fromPlans(coordinator_,owner_).reverseMemory();}
 uint64_t PooledImmutablePinEdge::messageKey(PooledPinWireRole role)const
@@ -361,10 +362,10 @@ public:
     StageBufferContract bufferContract()const override
     {
         requireDeclarations();auto result=StageBufferContract::build();
-        if(endpoint_==CapturedTransferEndpoint::Producer)result.addInput(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
+        if(endpoint_==CapturedTransferEndpoint::Producer)result.addInput(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");
         else{
-            result.addPreallocatedInOut(BufferId::QFN_POOLED_OWNER_NATIVE,"INT8");
-            if((role_==q::PooledPinWireRole::Commands || role_==q::PooledPinWireRole::Frontier))result.addPreallocatedInOut(BufferId::QFN_POOLED_OWNER_FRAME,"INT8");
+            result.addPreallocatedInOut(qwen4exp::QFN_POOLED_OWNER_NATIVE,"INT8");
+            if((role_==q::PooledPinWireRole::Commands || role_==q::PooledPinWireRole::Frontier))result.addPreallocatedInOut(qwen4exp::QFN_POOLED_OWNER_FRAME,"INT8");
         }
         return result;
     }
@@ -378,12 +379,12 @@ private:
         if(!arena_ || !edge_)throw std::invalid_argument("Pooled transfer lost its original participant declaration");
         edge_->requireCurrent();(void)edge_->binding(role_,endpoint_);
         if(endpoint_==CapturedTransferEndpoint::Producer){
-            if(arena_->getTensor(BufferId::QFN_POOLED_COORDINATOR_NATIVE)!=edge_->coordinatorStorage()->roots().native.get())
+            if(arena_->getTensor(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE)!=edge_->coordinatorStorage()->roots().native.get())
                 throw std::logic_error("Pooled sender arena does not retain its original coordinator root");
         }else{
             const auto roots=edge_->ownerStorage()->roots();
-            if(arena_->getTensor(BufferId::QFN_POOLED_OWNER_NATIVE)!=roots.native.get() ||
-               ((role_==q::PooledPinWireRole::Commands || role_==q::PooledPinWireRole::Frontier) && arena_->getTensor(BufferId::QFN_POOLED_OWNER_FRAME)!=roots.frame.get()))
+            if(arena_->getTensor(qwen4exp::QFN_POOLED_OWNER_NATIVE)!=roots.native.get() ||
+               ((role_==q::PooledPinWireRole::Commands || role_==q::PooledPinWireRole::Frontier) && arena_->getTensor(qwen4exp::QFN_POOLED_OWNER_FRAME)!=roots.frame.get()))
                 throw std::logic_error("Pooled receiver arena does not retain its original native/frame roots");
         }
     }
@@ -441,7 +442,7 @@ public:
     /** @return All roots belong to the existing source-owned geometry/PMA. */
     StageBufferRequirements getBufferRequirements()const override{return {};}
     /** @return A read-only owner producer or original coordinator InOut receive bank. */
-    StageBufferContract bufferContract()const override{requireDeclarations();auto c=StageBufferContract::build();if(endpoint_==CapturedTransferEndpoint::Producer)c.addInput(BufferId::QFN_POOLED_OWNER_NATIVE,"INT8");else c.addPreallocatedInOut(BufferId::QFN_POOLED_COORDINATOR_NATIVE,"INT8");return c;}
+    StageBufferContract bufferContract()const override{requireDeclarations();auto c=StageBufferContract::build();if(endpoint_==CapturedTransferEndpoint::Producer)c.addInput(qwen4exp::QFN_POOLED_OWNER_NATIVE,"INT8");else c.addPreallocatedInOut(qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,"INT8");return c;}
     /** @return Immutable nominal metadata only, never a live native observation. */
     StageDumpInfo buildDumpInfoImpl()const override{StageDumpInfo d;d.addScalarInt("pin_return_role",static_cast<unsigned>(role_));return d;}
 private:
@@ -449,7 +450,7 @@ private:
     void requireDeclarations()const{
         if(!arena_ || !edge_)throw std::logic_error("Pin return lost its original edge");edge_->requireCurrent();(void)edge_->binding(role_,endpoint_);
         const bool owner=endpoint_==CapturedTransferEndpoint::Producer;const auto root=owner?edge_->forward()->ownerStorage()->roots().native:edge_->forward()->coordinatorStorage()->roots().native;
-        if(arena_->getTensor(owner?BufferId::QFN_POOLED_OWNER_NATIVE:BufferId::QFN_POOLED_COORDINATOR_NATIVE)!=root.get())throw std::logic_error("Pin return arena replaced its actual original authority");}
+        if(arena_->getTensor(owner?qwen4exp::QFN_POOLED_OWNER_NATIVE:qwen4exp::QFN_POOLED_COORDINATOR_NATIVE)!=root.get())throw std::logic_error("Pin return arena replaced its actual original authority");}
     BufferArena* arena_;
     std::shared_ptr<const q::PooledImmutableCapturedPinReturn> edge_;
     q::PooledPinWireRole role_;
@@ -744,7 +745,7 @@ void requirePooledMixedPinCompletion(const ComputeGraph& graph,const PooledImmut
         previous=names.headerReceived;
     }
     const auto* sealStage=dynamic_cast<const PooledImmutableNativePhaseStage*>(node(original.seal)->stage.get());const auto* seal=sealStage?std::get_if<PooledImmutableNativePhaseStage::Coordinator>(&sealStage->phase()):nullptr;
-    q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,storage->plan().parameters().native.ingress_frontier,owners.size()*sizeof(n::p::PinHeader)};
+    q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,storage->plan().parameters().native.ingress_frontier,owners.size()*sizeof(n::p::PinHeader)};
     const q::PooledImmutableCoordinatorOperands expected(n::CoordinatorAction::SealPins,storage->plan(),{},std::move(spans));
     if(!seal || seal->storage!=storage || seal->action!=n::CoordinatorAction::SealPins || seal->operands.declarationIdentity()!=expected.declarationIdentity())throw std::invalid_argument("Mixed Pin replaced complete original SealPins frontier");
     requirePooledOriginalDependencies(graph,original.commandsProduced,std::move(commandDependencies));
@@ -823,7 +824,7 @@ PooledImmutableMixedPinCompletion appendPooledPinCoordinatorMembers(ComputeGraph
     }
     const auto seal=prefix+"/seal_pins";requireNames(graph,{seal});
     q::PooledNativeOperandSpans full{};const auto roots=coordinator->roots();
-    full[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,
+    full[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,
         plan.parameters().native.ingress_frontier,owners.size()*sizeof(n::p::PinHeader)};
     auto sealed=std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{
         n::CoordinatorAction::SealPins,coordinator,q::PooledImmutableCoordinatorOperands(n::CoordinatorAction::SealPins,plan,{},std::move(full))});

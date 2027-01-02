@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <array>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #ifndef QFN_GEOMETRY_ONLY
 #include "planning/MemoryPlanner.h"
 #include "planning/PhysicalMemoryAuthority.h"
@@ -149,13 +150,13 @@ std::vector<SnapshotStorageLayout> nativeIndexerLayouts(int rows, int blocks=102
         pools({std::size_t(blocks),128}),prepared({std::size_t(rows),512}),scores({std::size_t(rows),std::size_t(blocks)}),
         gain({128}),cosine({4096,32}),sine({4096,32});
     INT32Tensor replay({3}),indices({std::size_t(rows),2051}),counts({std::size_t(rows)});
-    S::Params params{.device_id=DeviceId::cpu(),.rowCapacity=rows,.tokenCapacity=4096,.replay=I(replay,BufferId::QFN_QSA_REPLAY),
-        .operation=S::Indexer{F(query,BufferId::QFN_QSA_QUERY),F(raw,BufferId::QFN_QSA_RAW_KEY),
-          F(partial,BufferId::QFN_QSA_PARTIAL_KEYS),F(pools,BufferId::QFN_QSA_POOLED_KEYS),
+    S::Params params{.device_id=DeviceId::cpu(),.rowCapacity=rows,.tokenCapacity=4096,.replay=I(replay,qwen4exp::QFN_QSA_REPLAY),
+        .operation=S::Indexer{F(query,qwen4exp::QFN_QSA_QUERY),F(raw,qwen4exp::QFN_QSA_RAW_KEY),
+          F(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS),F(pools,qwen4exp::QFN_QSA_POOLED_KEYS),
           Qwen4ExpImmutableWeightBinding(gain),Qwen4ExpImmutableWeightBinding(gain),
           Qwen4ExpImmutableWeightBinding(cosine),Qwen4ExpImmutableWeightBinding(sine),
-          F(prepared,BufferId::QFN_QSA_PREPARED_QUERY),F(scores,BufferId::QFN_QSA_SCORES),
-          I(indices,BufferId::QFN_QSA_SELECTED),I(counts,BufferId::QFN_QSA_SELECTED_COUNT),blocks,4096}};
+          F(prepared,qwen4exp::QFN_QSA_PREPARED_QUERY),F(scores,qwen4exp::QFN_QSA_SCORES),
+          I(indices,qwen4exp::QFN_QSA_SELECTED),I(counts,qwen4exp::QFN_QSA_SELECTED_COUNT),blocks,4096}};
     if (blocks!=1024) {
         // Assert admission failure before any dump/manifest API is called.
         EXPECT_THROW((void)S(std::move(params)),std::invalid_argument);

@@ -34,6 +34,7 @@ extern "C" bool hipOps_rope_fp32_decode(float *,float *,const float *,int,int,in
 
 #include "../qwen4exp/QwenSparseFP16Parts33ROCmTest.h"
 #include "../qwen4exp/QwenSparseRefineFlushROCmReplayTest.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 #ifdef HAVE_ROCM
 #include "../qwen4exp/QwenSparseFP16OnlineRescaleROCmTest.h"
@@ -2782,26 +2783,26 @@ TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
 
     auto makeIndexer = [&](DeviceId dev, QwenSparseQueryDemand demand, bool bindQ8) {
         QwenSparseAttentionStage::Indexer op{
-            Qwen4ExpFloatBinding(tQuery, BufferId::QFN_QSA_QUERY),
-            Qwen4ExpFloatBinding(tRaw, BufferId::QFN_QSA_RAW_KEY),
-            Qwen4ExpFloatBinding(tPrior, BufferId::QFN_QSA_PARTIAL_KEYS),
-            Qwen4ExpFloatBinding(tPools, BufferId::QFN_QSA_POOLED_KEYS),
+            Qwen4ExpFloatBinding(tQuery, qwen4exp::QFN_QSA_QUERY),
+            Qwen4ExpFloatBinding(tRaw, qwen4exp::QFN_QSA_RAW_KEY),
+            Qwen4ExpFloatBinding(tPrior, qwen4exp::QFN_QSA_PARTIAL_KEYS),
+            Qwen4ExpFloatBinding(tPools, qwen4exp::QFN_QSA_POOLED_KEYS),
             Qwen4ExpImmutableWeightBinding(tQNorm),
             Qwen4ExpImmutableWeightBinding(tKNorm),
             std::nullopt, std::nullopt,
-            Qwen4ExpFloatBinding(tPrepQ, BufferId::QFN_QSA_PREPARED_QUERY),
-            Qwen4ExpFloatBinding(tScores, BufferId::QFN_QSA_SCORES),
-            Qwen4ExpIntBinding(tSel, BufferId::QFN_QSA_SELECTED),
-            Qwen4ExpIntBinding(tCnt, BufferId::QFN_QSA_SELECTED_COUNT),
+            Qwen4ExpFloatBinding(tPrepQ, qwen4exp::QFN_QSA_PREPARED_QUERY),
+            Qwen4ExpFloatBinding(tScores, qwen4exp::QFN_QSA_SCORES),
+            Qwen4ExpIntBinding(tSel, qwen4exp::QFN_QSA_SELECTED),
+            Qwen4ExpIntBinding(tCnt, qwen4exp::QFN_QSA_SELECTED_COUNT),
             kBlocks, kCtx, 64, 1.0e-6f, QwenSparseScalar::FP32,
             QwenSparseRotarySource::AnalyticTheta, 10000000.0f,
             std::nullopt, QwenSparsePoolSelection::Bounded1024_1024, demand,
             false, false,
-            bindQ8 ? std::optional{Qwen4ExpIntBinding(tPoolsQ8, BufferId::QFN_QSA_POOLED_KEYS_Q8)} : std::nullopt,
-            bindQ8 ? std::optional{Qwen4ExpIntBinding(tQMeta, BufferId::QFN_QSA_QUERY_Q8_META)} : std::nullopt};
+            bindQ8 ? std::optional{Qwen4ExpIntBinding(tPoolsQ8, qwen4exp::QFN_QSA_POOLED_KEYS_Q8)} : std::nullopt,
+            bindQ8 ? std::optional{Qwen4ExpIntBinding(tQMeta, qwen4exp::QFN_QSA_QUERY_Q8_META)} : std::nullopt};
         return QwenSparseAttentionStage(QwenSparseAttentionStage::Params{
             .device_id = dev, .rowCapacity = kRows, .tokenCapacity = kCtx,
-            .replay = Qwen4ExpIntBinding(tReplay, BufferId::QFN_QSA_REPLAY),
+            .replay = Qwen4ExpIntBinding(tReplay, qwen4exp::QFN_QSA_REPLAY),
             .operation = std::move(op)});
     };
 
@@ -2816,12 +2817,12 @@ TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
         return std::any_of(views.begin(), views.end(), [&](const auto &v) { return v.id == id; });
     };
     const auto cAll = stageQ8All.bufferContract();
-    EXPECT_TRUE(hasId(cAll.inouts, BufferId::QFN_QSA_POOLED_KEYS_Q8));
-    EXPECT_TRUE(hasId(cAll.outputs, BufferId::QFN_QSA_QUERY_Q8_META));
+    EXPECT_TRUE(hasId(cAll.inouts, qwen4exp::QFN_QSA_POOLED_KEYS_Q8));
+    EXPECT_TRUE(hasId(cAll.outputs, qwen4exp::QFN_QSA_QUERY_Q8_META));
 
     const auto cNoRank = stageQ8NoRank.bufferContract();
-    EXPECT_TRUE(hasId(cNoRank.inouts, BufferId::QFN_QSA_POOLED_KEYS_Q8));
-    EXPECT_FALSE(hasId(cNoRank.outputs, BufferId::QFN_QSA_QUERY_Q8_META));
+    EXPECT_TRUE(hasId(cNoRank.inouts, qwen4exp::QFN_QSA_POOLED_KEYS_Q8));
+    EXPECT_FALSE(hasId(cNoRank.outputs, qwen4exp::QFN_QSA_QUERY_Q8_META));
 
     // buildDumpInfoImpl() must skip private Q8 acceleration buffers without failing snapshot shape validation.
     EXPECT_NO_THROW((void)stageQ8All.buildDumpInfoImpl());

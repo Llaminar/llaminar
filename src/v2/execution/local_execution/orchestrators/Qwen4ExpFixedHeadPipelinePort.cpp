@@ -20,6 +20,7 @@
 #include "loaders/ResidentImmutableRowTable.h"
 #include "loaders/ResolvedImmutableRowTablePlacement.h"
 #include "memory/BufferArena.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "models/qwen4exp/Qwen4ExpReplicatedPLEQuery.h"
 #include "utils/PerfStatsCollector.h"
 #include <algorithm>
@@ -229,9 +230,9 @@ Qwen4ExpFixedHeadPipelinePort::Qwen4ExpFixedHeadPipelinePort(
     });
     const auto bytes = projection_->scratchBytes(owner_.allocator, projection_->maximumRows(), placement_->extent().rowBytes());
     if (bytes) {
-        if (!participant_.arena->allocateDeviceStorage(BufferId::QFN_NGRAM_SHARD_PIPELINE_NATIVE, participant_.device))
+        if (!participant_.arena->allocateDeviceStorage(qwen4exp::QFN_NGRAM_SHARD_PIPELINE_NATIVE, participant_.device))
             throw std::runtime_error("Fixed PLE original pipeline scratch could not materialize from its arena");
-        scratch_ = bank(BufferId::QFN_NGRAM_SHARD_PIPELINE_NATIVE);
+        scratch_ = bank(qwen4exp::QFN_NGRAM_SHARD_PIPELINE_NATIVE);
         if (scratch_->size_bytes() != bytes)
             throw std::invalid_argument("Fixed PLE pipeline scratch differs from its exact physical BOM");
     }
@@ -301,11 +302,11 @@ std::vector<std::shared_ptr<const Qwen4ExpFixedHeadPipelinePort>> Qwen4ExpFixedH
         reader_devices.push_back(reader.device);
         reader_streams.push_back(port.participant_.setup_stream);
         // Bank addresses are frozen before the complete serving graph family.
-        for (const auto role : {BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER, BufferId::QFN_NGRAM_SHARD_HEADERS,
-                 BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS, BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,
-                 BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE}) {
+        for (const auto role : {qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER, qwen4exp::QFN_NGRAM_SHARD_HEADERS,
+                 qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS, qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,
+                 qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE}) {
             if (projection->consumers().size() == 1 &&
-                (role == BufferId::QFN_NGRAM_SHARD_HEADERS || role == BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE)) continue;
+                (role == qwen4exp::QFN_NGRAM_SHARD_HEADERS || role == qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE)) continue;
             if (!port.participant_.arena->allocateDeviceStorage(role, reader.device))
                 throw std::runtime_error("Fixed PLE original reader bank could not materialize from its arena");
         }
@@ -376,7 +377,7 @@ std::string Qwen4ExpFixedHeadPipelinePort::appendStorage(ComputeGraph &graph, co
     const auto count = input.seq_len;
     const auto control = DeviceGenerationControlBinding::admit(*participant_.arena, participant_.device, 0);
     const q::FixedHeadPipelineError error{control.healthy(), control.error(), {control.row()}};
-    constexpr auto scratch_role = BufferId::QFN_NGRAM_SHARD_PIPELINE_NATIVE;
+    constexpr auto scratch_role = qwen4exp::QFN_NGRAM_SHARD_PIPELINE_NATIVE;
     constexpr auto control_role = BufferId::MTP_GENERATION_CONTROL;
     using Access = Operand::Access;
     using Receipt = DeviceGenerationCollectiveReceipt;
@@ -439,13 +440,13 @@ void Qwen4ExpFixedHeadPipelinePort::appendConsumer(ComputeGraph &fragment, const
         raw_ids->size_bytes() < product(product(capacity, q::kNgramHeads), sizeof(std::int64_t)) ||
         output_owner->size_bytes() < product(product(capacity, q::kNgramHeads), table_->rangeView().rowElements() * sizeof(float)))
         throw std::invalid_argument("Fixed PLE pipeline original ID and decoded output envelopes disagree");
-    constexpr auto scratch_role = BufferId::QFN_NGRAM_SHARD_PIPELINE_NATIVE;
+    constexpr auto scratch_role = qwen4exp::QFN_NGRAM_SHARD_PIPELINE_NATIVE;
     constexpr auto control_role = BufferId::MTP_GENERATION_CONTROL;
-    constexpr auto local_header_role = BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER;
-    constexpr auto headers_role = BufferId::QFN_NGRAM_SHARD_HEADERS;
-    constexpr auto transport_role = BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS;
-    constexpr auto local_native_role = BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE;
-    constexpr auto gathered_native_role = BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE;
+    constexpr auto local_header_role = qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER;
+    constexpr auto headers_role = qwen4exp::QFN_NGRAM_SHARD_HEADERS;
+    constexpr auto transport_role = qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS;
+    constexpr auto local_native_role = qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE;
+    constexpr auto gathered_native_role = qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE;
     const auto control = DeviceGenerationControlBinding::admit(*participant_.arena, participant_.device, 0);
     const q::FixedHeadPipelineError error{control.healthy(), control.error(), {control.row()}};
     const auto actual_reader = owner_.consumer_index;

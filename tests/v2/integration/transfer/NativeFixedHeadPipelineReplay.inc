@@ -19,6 +19,7 @@
 #include "utils/EmbeddingVerifierFormats.h"
 #include <map>
 #include <numeric>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace {
 namespace fixed_replay {
@@ -250,7 +251,7 @@ void addGather(Body& body, const Participant& p, LocalTPContext& readers, int re
         .participant = reader, .stage_name = name, .input_buffer_id = local_role,
         .output_buffer_id = received_role,
         .arena_rows = NativeAllGatherStage::ArenaRows{p.reader.transport.get(),
-            BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS, 0, capacity, stride},
+            qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS, 0, capacity, stride},
         .payload_receipt = receipt});
     p.worker->submitAndWait([&] {
         stage->setGPUStream(p.stream);
@@ -360,8 +361,8 @@ void recordReader(Body& body, const Participant& p, std::span<const Edge> edges,
         {b.local_header,b.transport,p.control_owner},
         [&p,consensus] { p.kernels->sealConsumer(consensus,p.stream); });
     if (readers) addGather(body,p,*readers,reader,"fixed pipeline replay status",
-        b.local_header,BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER,b.headers,
-        BufferId::QFN_NGRAM_SHARD_HEADERS,1,sizeof(q::FixedHeadValidationHeader));
+        b.local_header,qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER,b.headers,
+        qwen4exp::QFN_NGRAM_SHARD_HEADERS,1,sizeof(q::FixedHeadValidationHeader));
     body.add("reader error consensus before payload", {readers?b.headers:b.local_header,b.original,p.control_owner},
         {b.transport,p.control_owner}, [&p,consensus] { p.kernels->validateConsensus(consensus,p.stream); });
 
@@ -382,7 +383,7 @@ void recordReader(Body& body, const Participant& p, std::span<const Edge> edges,
             },true);
     } else if (readers) {
         addGather(body,p,*readers,reader,"fixed pipeline replay payload",
-            b.contribution,BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,b.gathered,BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE,
+            b.contribution,qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,b.gathered,qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE,
             wire_rows,assembled*stride,gather_receipt);
     }
     q::FixedHeadPipelineDecode decode{payload,error,{},population,pointer<float>(b.output)};

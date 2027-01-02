@@ -11,6 +11,7 @@
 #pragma once
 
 #include "DeepSeekV4AuxiliaryState.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4VerifierCarryProjection.h"
 #include "DeepSeekV4Weights.h"
@@ -116,12 +117,12 @@ struct DeepSeekV4VerifierBankProducers
     const auto tensor = [&](BufferId id) -> TensorBase & {
         auto *root = dynamic_cast<TensorBase *>(arena.getTensor(id));
         if (!root || root->transferStorageOwner() != root || root->home_device() != device)
-            throw std::invalid_argument(std::string("DeepSeek-V4 verifier lost its original arena root ") + bufferIdName(id));
+            throw std::invalid_argument(std::string("DeepSeek-V4 verifier lost its original arena root ") + deepseek4::bufferIdName(id));
         return *root;
     };
     const auto partial = [&]() -> std::optional<FloatBinding> {
         if (!device.is_cuda()) return std::nullopt;
-        constexpr auto id = BufferId::DSPARK_VERIFY_ATTN_PARTIALS;
+        constexpr auto id = deepseek4::DSPARK_VERIFY_ATTN_PARTIALS;
         return FloatBinding(tensor(id), id);
     }();
     const auto pendingFloat = [&](Bank bank) {
@@ -204,13 +205,13 @@ struct DeepSeekV4VerifierBankProducers
             ready.push_back(edges->score);
             return Stage::DecodeRows::Carry{geometry, policy.rope, model.normEps(), pendingFloat(kv), pendingFloat(score),
                 ImmutableWeightBinding(*weight(w.ape, stem + "_ape.weight").tensor), ImmutableWeightBinding(*weight(w.norm, stem + "_norm.weight").tensor),
-                ofRequest(carry, indexer ? original.idxKV : original.compKV, indexer ? BufferId::DSV4_IDX_RING_KV : BufferId::DSV4_COMP_RING_KV),
-                ofRequest(carry, indexer ? original.idxScore : original.compScore, indexer ? BufferId::DSV4_IDX_RING_SCORE : BufferId::DSV4_COMP_RING_SCORE),
-                ofRequest(records, indexer ? original.idxPool : original.compPool, indexer ? BufferId::DSV4_IDX_POOL : BufferId::DSV4_COMP_POOL)};
+                ofRequest(carry, indexer ? original.idxKV : original.compKV, indexer ? deepseek4::DSV4_IDX_RING_KV : deepseek4::DSV4_COMP_RING_KV),
+                ofRequest(carry, indexer ? original.idxScore : original.compScore, indexer ? deepseek4::DSV4_IDX_RING_SCORE : deepseek4::DSV4_COMP_RING_SCORE),
+                ofRequest(records, indexer ? original.idxPool : original.compPool, indexer ? deepseek4::DSV4_IDX_POOL : deepseek4::DSV4_COMP_POOL)};
         };
         Stage::DecodeRows state{.heads = layout.geometry().heads, .ratio = policy.ratio, .format = format,
             .scale = 1.f / std::sqrt(static_cast<float>(model.headDim())), .rope = policy.rope, .query = query.query, .currentKeys = inputs.currentKey,
-            .sinks = ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor), .ring = ofRequest(records, original.ring, BufferId::DSV4_RAW_RING),
+            .sinks = ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor), .ring = ofRequest(records, original.ring, deepseek4::DSV4_RAW_RING),
             .attention = std::nullopt, .indexer = std::nullopt, .index = std::nullopt, .output = query.output, .partial = *partial};
         if (policy.ratio != 0) state.attention = carryOf(CompressedStream::Attention, weights.compressor, inputs.normalizedReady);
         if (policy.ratio == 4)
@@ -219,8 +220,8 @@ struct DeepSeekV4VerifierBankProducers
             const auto &idx = *query.indexer;
             require(arena.getTensor(idx.query.buffer) == idx.query.tensor && arena.getTensor(idx.weights.buffer) == idx.weights.tensor &&
                     layout.geometry().indexerTopK == model.indexerTopK(), "foreign CSA query or top-k geometry");
-            constexpr auto ids = BufferId::DSPARK_VERIFY_IDX_SELECTED;
-            constexpr auto scratch = BufferId::DSPARK_VERIFY_IDX_SCORES;
+            constexpr auto ids = deepseek4::DSPARK_VERIFY_IDX_SELECTED;
+            constexpr auto scratch = deepseek4::DSPARK_VERIFY_IDX_SCORES;
             state.index = Stage::DecodeRows::Index{model.indexerHeads(), layout.geometry().indexerTopK,
                 PackedIndexerKeyFormat{model.indexerHeadDim(), *decodeRows},
                 1.f / std::sqrt(static_cast<float>(model.indexerHeadDim()) * static_cast<float>(model.indexerHeads())), idx.query, idx.weights,
@@ -263,8 +264,8 @@ struct DeepSeekV4VerifierBankProducers
             geometry, policy.rope, model.normEps(), pendingFloat(kv), pendingFloat(score),
             ImmutableWeightBinding(*weight(w.ape, stem + "_ape.weight").tensor),
             ImmutableWeightBinding(*weight(w.norm, stem + "_norm.weight").tensor),
-            indexer ? carry(original.idxKV, BufferId::DSV4_IDX_RING_KV) : carry(original.compKV, BufferId::DSV4_COMP_RING_KV),
-            indexer ? carry(original.idxScore, BufferId::DSV4_IDX_RING_SCORE) : carry(original.compScore, BufferId::DSV4_COMP_RING_SCORE),
+            indexer ? carry(original.idxKV, deepseek4::DSV4_IDX_RING_KV) : carry(original.compKV, deepseek4::DSV4_COMP_RING_KV),
+            indexer ? carry(original.idxScore, deepseek4::DSV4_IDX_RING_SCORE) : carry(original.compScore, deepseek4::DSV4_COMP_RING_SCORE),
             pendingPacked(pool, geometry.entryBytes())})});
         return base + "pool";
     };
@@ -284,8 +285,8 @@ struct DeepSeekV4VerifierBankProducers
         require(arena.getTensor(idx.query.buffer) == idx.query.tensor && arena.getTensor(idx.weights.buffer) == idx.weights.tensor &&
                 layout.geometry().indexerTopK == model.indexerTopK(), "foreign CSA query or top-k geometry");
         const PackedIndexerKeyFormat idxFormat{model.indexerHeadDim()};
-        constexpr auto ids = BufferId::DSPARK_VERIFY_IDX_SELECTED;
-        constexpr auto scratch = BufferId::DSPARK_VERIFY_IDX_SCORES;
+        constexpr auto ids = deepseek4::DSPARK_VERIFY_IDX_SELECTED;
+        constexpr auto scratch = deepseek4::DSPARK_VERIFY_IDX_SCORES;
         selected.emplace(tensor(ids), ids);
         const float scale = 1.f / std::sqrt(static_cast<float>(model.indexerHeadDim()) * static_cast<float>(model.indexerHeads()));
         const auto name = prefix + "idx_select";
@@ -293,7 +294,7 @@ struct DeepSeekV4VerifierBankProducers
         nodes.push_back({name, {idx.queryReady, idx.weightsReady, *out.indexerCompressor},
             std::make_unique<Stage>(device, arena, frame, Stage::Select{
                 model.indexerHeads(), layout.geometry().indexerTopK, idxFormat, scale, idx.query, idx.weights,
-                pool(Bank::IndexerPool, idxFormat.entryBytes(), original.idxPool, BufferId::DSV4_IDX_POOL),
+                pool(Bank::IndexerPool, idxFormat.entryBytes(), original.idxPool, deepseek4::DSV4_IDX_POOL),
                 *selected, FloatBinding(tensor(scratch), scratch)})});
         attentionDeps.push_back(name);
     }
@@ -302,8 +303,8 @@ struct DeepSeekV4VerifierBankProducers
         Stage::Attend{layout.geometry().heads, policy.ratio, selected ? layout.geometry().indexerTopK : 0,
             format, scale, policy.rope, query.query, inputs.currentKey,
             ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor),
-            records(original.ring, BufferId::DSV4_RAW_RING), liveRows > 1 || device.is_cuda() ? raw : std::nullopt,
-            pool(Bank::AttentionPool, format.entryBytes(), original.compPool, BufferId::DSV4_COMP_POOL), selected, query.output,
+            records(original.ring, deepseek4::DSV4_RAW_RING), liveRows > 1 || device.is_cuda() ? raw : std::nullopt,
+            pool(Bank::AttentionPool, format.entryBytes(), original.compPool, deepseek4::DSV4_COMP_POOL), selected, query.output,
             partial})});
     for (const auto &node : nodes) require(!graph.getNode(node.name), "duplicate verifier attention producer");
     for (auto &node : nodes)

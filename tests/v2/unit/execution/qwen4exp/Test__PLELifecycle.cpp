@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <cstring>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 /** @brief Explicit already-materialized input/normalization producer in a device-free graph. */
@@ -49,13 +50,13 @@ struct Fixture {
  /** @brief Attach the one real state owner; no model or GPU backend is initialized. */
  Fixture(){
   Qwen4ExpAuxiliaryState::Params p{.cache=*cache,.device=DeviceId::cpu(),.requestCapacity=1,.eosToken=42};
-  p.pleHistories.push_back({1,1,0,C,{ordinaryTokens,BufferId::QFN_PLE_TOKEN_HISTORY},
-   {ordinaryTokens,BufferId::QFN_PLE_TOKEN_HISTORY,8},{ordinaryConv,BufferId::QFN_PLE_CONV_HISTORY},
-   {ordinaryConv,BufferId::QFN_PLE_CONV_HISTORY,9*C*4},
-   Qwen4ExpAuxiliaryState::PLEVerifierStorage{M,{priorTokens,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY},
-    {transaction,BufferId::QFN_PLE_TRANSACTION_LIVE},{retainedTokens,BufferId::QFN_PLE_RETAINED_TOKENS},
-    {copyBytes,BufferId::QFN_PLE_TRANSACTION_COPY_BYTES},{priorConv,BufferId::QFN_PLE_PRIOR_CONV_HISTORY},
-    {retainedNorm,BufferId::QFN_PLE_RETAINED_NORMALIZED}}});
+  p.pleHistories.push_back({1,1,0,C,{ordinaryTokens,qwen4exp::QFN_PLE_TOKEN_HISTORY},
+   {ordinaryTokens,qwen4exp::QFN_PLE_TOKEN_HISTORY,8},{ordinaryConv,qwen4exp::QFN_PLE_CONV_HISTORY},
+   {ordinaryConv,qwen4exp::QFN_PLE_CONV_HISTORY,9*C*4},
+   Qwen4ExpAuxiliaryState::PLEVerifierStorage{M,{priorTokens,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY},
+    {transaction,qwen4exp::QFN_PLE_TRANSACTION_LIVE},{retainedTokens,qwen4exp::QFN_PLE_RETAINED_TOKENS},
+    {copyBytes,qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES},{priorConv,qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY},
+    {retainedNorm,qwen4exp::QFN_PLE_RETAINED_NORMALIZED}}});
   auto state=std::make_unique<Qwen4ExpAuxiliaryState>(std::move(p));owner=state.get();cache->attachAuxiliaryState(std::move(state),nullptr);
   auto*h=static_cast<int*>(ordinaryTokens.raw_mutable_data());h[0]=100;h[1]=101;
   for(int i=0;i<9*C;++i)ordinaryConv.mutable_data()[i]=float(-1000-i);
@@ -80,12 +81,12 @@ struct Fixture {
    dependencies={"tokens_ready"};
   }
   auto prior=owner->appendVerifierPLEPrior(graph,"ple_",0,rows(),tokenInput(),
-   {normalized,BufferId::QFN_PLE_NORMALIZED},dependencies);
-  EXPECT_EQ(prior.tokens().buffer,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY);
+   {normalized,qwen4exp::QFN_PLE_NORMALIZED},dependencies);
+  EXPECT_EQ(prior.tokens().buffer,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY);
   graph.addNode("conv_norm",std::make_unique<ReadyStage>());
   graph.addDependency("conv_norm",prior.snapshotProducer());
   owner->appendVerifierPLERetain(graph,"ple_",std::move(prior),tokenInput(),
-   {normalized,BufferId::QFN_PLE_NORMALIZED},{"conv_norm"});
+   {normalized,qwen4exp::QFN_PLE_NORMALIZED},{"conv_norm"});
   EXPECT_THROW((void)prior.snapshotProducer(),std::logic_error);
  }
 };
@@ -146,7 +147,7 @@ TEST(PLELifecycle, PriorRejectsMissingAndForeignProducerBeforeMutation)
   graph.addNode("producer",std::make_unique<ReadyStage>(foreign),foreign);
   const auto append=[&](const std::vector<std::string>&dependencies) {
    return fixture.owner->appendVerifierPLEPrior(graph,"ple_",0,fixture.rows(),fixture.tokenInput(),
-    {fixture.normalized,BufferId::QFN_PLE_NORMALIZED},dependencies);
+    {fixture.normalized,qwen4exp::QFN_PLE_NORMALIZED},dependencies);
   };
   EXPECT_THROW(append({}),std::invalid_argument);
   EXPECT_THROW(append({"missing"}),std::invalid_argument);
@@ -164,7 +165,7 @@ TEST(PLELifecycle, PriorRejectsMissingAndForeignProducerBeforeMutation)
  * or retirement, and the test performs no publication after that reset.
  */
 TEST(PLELifecycle, DedicatedPriorSurvivesOrdinaryNextPromotionAndReset){llaminar::v2::ThreadCountGuard threads(1);Fixture f;ComputeGraph verifier;f.compose(verifier);f.execute(verifier);std::array<int,2>originalT;std::memcpy(originalT.data(),f.priorTokens.raw_data(),8);const auto originalC=std::vector<float>(f.priorConv.data(),f.priorConv.data()+9*Fixture::C);
- ComputeGraph ordinary;ordinary.addNode("ready",std::make_unique<ReadyStage>());f.owner->appendAcceptedPLECommit(ordinary,"ordinary_",0,{1,std::nullopt},{std::nullopt,1},f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"});f.execute(ordinary);f.owner->reset({0,2,0,1},nullptr);
+ ComputeGraph ordinary;ordinary.addNode("ready",std::make_unique<ReadyStage>());f.owner->appendAcceptedPLECommit(ordinary,"ordinary_",0,{1,std::nullopt},{std::nullopt,1},f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"});f.execute(ordinary);f.owner->reset({0,2,0,1},nullptr);
  EXPECT_EQ(std::memcmp(originalT.data(),f.priorTokens.raw_data(),8),0);EXPECT_EQ(std::memcmp(originalC.data(),f.priorConv.raw_data(),9*Fixture::C*4),0);
  EXPECT_NE(std::memcmp(originalT.data(),f.ordinaryTokens.raw_data(),8),0);
 }
@@ -189,9 +190,9 @@ TEST(PLELifecycle, RepeatAcceptanceAndNextTransactionUseDistinctImmutableOrigins
 /** @test Empty observed transactions preserve all dedicated payload bytes and publish exact zero traffic. */
 TEST(PLELifecycle, EmptyTransactionCopiesNoPriorOrCandidatePayload){llaminar::v2::ThreadCountGuard threads(1);Fixture f;f.live=0;std::fill_n(f.priorConv.mutable_data(),9*Fixture::C,-777.0f);std::fill_n(static_cast<int*>(f.priorTokens.raw_mutable_data()),2,-777);ComputeGraph g;f.compose(g);f.execute(g);const auto*b=static_cast<const std::uint64_t*>(f.copyBytes.raw_data());EXPECT_EQ(b[0],0u);EXPECT_EQ(b[1],0u);auto r=f.publish(g,0);ASSERT_TRUE(r.ok)<<r.error;for(int i=0;i<9*Fixture::C;++i)EXPECT_EQ(f.priorConv.data()[i],-777.0f);}
 /** @test A capability cannot be consumed by a foreign graph or reused after valid composition. */
-TEST(PLELifecycle, CapabilityRejectsCrossGraphAndDoubleConsumption){Fixture f;ComputeGraph a,b;a.addNode("ready",std::make_unique<ReadyStage>());b.addNode("ready",std::make_unique<ReadyStage>());auto p=f.owner->appendVerifierPLEPrior(a,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"});
- EXPECT_THROW(f.owner->appendVerifierPLERetain(b,"ple_",std::move(p),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);f.owner->appendVerifierPLERetain(a,"ple_",std::move(p),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"});
- EXPECT_THROW(f.owner->appendVerifierPLERetain(a,"second_",std::move(p),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);}
+TEST(PLELifecycle, CapabilityRejectsCrossGraphAndDoubleConsumption){Fixture f;ComputeGraph a,b;a.addNode("ready",std::make_unique<ReadyStage>());b.addNode("ready",std::make_unique<ReadyStage>());auto p=f.owner->appendVerifierPLEPrior(a,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"});
+ EXPECT_THROW(f.owner->appendVerifierPLERetain(b,"ple_",std::move(p),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);f.owner->appendVerifierPLERetain(a,"ple_",std::move(p),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"});
+ EXPECT_THROW(f.owner->appendVerifierPLERetain(a,"second_",std::move(p),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);}
 /** @test Sole declaration/PMA input prices exactly dedicated tails, live metadata and live-capacity candidates. */
 TEST(PLELifecycle, DedicatedPLEMTPDeclarationsUseExactGeometryAndPlacement){
  Qwen4ExpMemoryGeometry geometry;geometry.residual_width=32;geometry.residual_branches=4;
@@ -212,21 +213,21 @@ TEST(PLELifecycle, DedicatedPLEMTPDeclarationsUseExactGeometryAndPlacement){
 /** @test Replacing the named producer invalidates its weak stage-owned proof before edges change. */
 TEST(PLELifecycle, CapabilityRejectsProducerReplacementBeforeMutation){
  Fixture f;ComputeGraph graph;graph.addNode("ready",std::make_unique<ReadyStage>());
- auto prior=f.owner->appendVerifierPLEPrior(graph,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"});
+ auto prior=f.owner->appendVerifierPLEPrior(graph,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"});
  const auto producer=prior.snapshotProducer();graph.addNode(producer,std::make_unique<ReadyStage>());
  EXPECT_THROW(prior.snapshotProducer(),std::logic_error);
- EXPECT_THROW(f.owner->appendVerifierPLERetain(graph,"ple_",std::move(prior),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);
+ EXPECT_THROW(f.owner->appendVerifierPLERetain(graph,"ple_",std::move(prior),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);
  EXPECT_EQ(graph.getNode("ple_retain_candidates"),nullptr);
 }
 /** @test Clearing/rebuilding the same graph/name cannot revive an original capability. */
 TEST(PLELifecycle, CapabilityRejectsClearRebuildBeforeMutation){
  Fixture f;ComputeGraph graph;graph.addNode("ready",std::make_unique<ReadyStage>());
- auto prior=f.owner->appendVerifierPLEPrior(graph,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"});
+ auto prior=f.owner->appendVerifierPLEPrior(graph,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"});
  graph.clear();graph.addNode("ready",std::make_unique<ReadyStage>());
- auto current=f.owner->appendVerifierPLEPrior(graph,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"});
- EXPECT_THROW(f.owner->appendVerifierPLERetain(graph,"old_",std::move(prior),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);
+ auto current=f.owner->appendVerifierPLEPrior(graph,"ple_",0,f.rows(),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"});
+ EXPECT_THROW(f.owner->appendVerifierPLERetain(graph,"old_",std::move(prior),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"}),std::invalid_argument);
  EXPECT_EQ(graph.getNode("old_retain_candidates"),nullptr);
- EXPECT_NO_THROW(f.owner->appendVerifierPLERetain(graph,"new_",std::move(current),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{"ready"}));
+ EXPECT_NO_THROW(f.owner->appendVerifierPLERetain(graph,"new_",std::move(current),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"ready"}));
 }
 /** @test Capture identity follows exact native ownership/policy while counts remain device/CPU state. */
 TEST(PLELifecycle, RetainedStageCaptureIdentityUsesNativeOwnersAndGeometry){
@@ -255,18 +256,18 @@ TEST(PLELifecycle, EarlyCurrentPriorHashRetainReplay)
   Fixture f;ComputeGraph graph;
   const Qwen4ExpStageRows rows{capacity,f.rows().liveRows};
   auto prior=f.owner->appendVerifierPLEPrior(graph,"early_",0,rows,f.tokenInput(),
-   {f.normalized,BufferId::QFN_PLE_NORMALIZED},{});
+   {f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{});
   INT32Tensor ids({Fixture::M*16*2});
   qwen4exp::NgramHashPolicy policy;policy.multipliers={9007199254740993ULL,9007199254740995ULL,9007199254740997ULL};policy.eosToken=42;
   for(int head=0;head<16;++head){policy.moduli[head]=1009+head;policy.offsets[head]=2048*head;}
   ASSERT_NO_THROW(prior.requireFor(graph,DeviceId::cpu(),rows,prior.tokens(),prior.convolution()));
   graph.addNode("hash",std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
    .device_id=DeviceId::cpu(),.rows=rows,.operation=Qwen4ExpPrimitiveStage::NgramHash{
-    f.tokenInput(),prior.tokens(),{ids,BufferId::QFN_NGRAM_ROW_IDS},policy}}));
+    f.tokenInput(),prior.tokens(),{ids,qwen4exp::QFN_NGRAM_ROW_IDS},policy}}));
   prior.orderBefore(graph,"hash");
   graph.addNode("trunk",std::make_unique<ReadyStage>());graph.addDependency("trunk","hash");
   f.owner->appendVerifierPLERetain(graph,"early_",std::move(prior),f.tokenInput(),
-   {f.normalized,BufferId::QFN_PLE_NORMALIZED},{"trunk"});
+   {f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{"trunk"});
   EXPECT_THROW(prior.orderBefore(graph,"hash"),std::invalid_argument);
   const auto order=graph.getExecutionOrder();
   const auto at=[&](const char*name){return std::find(order.begin(),order.end(),name)-order.begin();};
@@ -298,7 +299,7 @@ TEST(PLELifecycle, EarlyCurrentPriorHashRetainReplay)
 TEST(PLELifecycle, EarlyCurrentPriorRejectsSubstitutedAuthority)
 {
  Fixture f;ComputeGraph graph,foreign;
- auto prior=f.owner->appendVerifierPLEPrior(graph,"early_",0,f.rows(),f.tokenInput(),{f.normalized,BufferId::QFN_PLE_NORMALIZED},{});
+ auto prior=f.owner->appendVerifierPLEPrior(graph,"early_",0,f.rows(),f.tokenInput(),{f.normalized,qwen4exp::QFN_PLE_NORMALIZED},{});
  const auto before=graph.getExecutionOrder();int sameValue=f.live;
  auto wrongRows=f.rows();wrongRows.liveRows=Qwen4ExpNativeIntInput{DeviceId::cpu(),&sameValue,1};
  EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),wrongRows,prior.tokens(),prior.convolution()),std::invalid_argument);
@@ -306,8 +307,8 @@ TEST(PLELifecycle, EarlyCurrentPriorRejectsSubstitutedAuthority)
  EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),wrongRows,prior.tokens(),prior.convolution()),std::invalid_argument);
  EXPECT_THROW(prior.requireFor(graph,DeviceId::cuda(0),f.rows(),prior.tokens(),prior.convolution()),std::invalid_argument);
  EXPECT_THROW(prior.requireFor(foreign,DeviceId::cpu(),f.rows(),prior.tokens(),prior.convolution()),std::invalid_argument);
- EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),f.rows(),{f.ordinaryTokens,BufferId::QFN_PLE_TOKEN_HISTORY},prior.convolution()),std::invalid_argument);
- EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),f.rows(),prior.tokens(),{f.ordinaryConv,BufferId::QFN_PLE_CONV_HISTORY}),std::invalid_argument);
+ EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),f.rows(),{f.ordinaryTokens,qwen4exp::QFN_PLE_TOKEN_HISTORY},prior.convolution()),std::invalid_argument);
+ EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),f.rows(),prior.tokens(),{f.ordinaryConv,qwen4exp::QFN_PLE_CONV_HISTORY}),std::invalid_argument);
  ASSERT_EQ(graph.getExecutionOrder(),before);
  auto* snapshot=graph.getNode(prior.snapshotProducer());snapshot->device=DeviceId::cuda(0);
  EXPECT_THROW(prior.requireFor(graph,DeviceId::cpu(),f.rows(),prior.tokens(),prior.convolution()),std::invalid_argument);

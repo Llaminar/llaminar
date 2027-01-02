@@ -4,6 +4,7 @@
  */
 
 #include "DeepSeekV4Hyperconnection.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4HeadMixArithmetic.h"
@@ -38,7 +39,7 @@ namespace llaminar2
             if (!tensor)
             {
                 throw std::invalid_argument(
-                    "DeepSeek-V4 is missing admitted arena buffer " + std::string(bufferIdName(id)));
+                    "DeepSeek-V4 is missing admitted arena buffer " + std::string(deepseek4::bufferIdName(id)));
             }
             return {*tensor, id};
         }
@@ -67,7 +68,7 @@ namespace llaminar2
             throw std::invalid_argument("DeepSeek-V4 hyper-connection requires its frozen fn projection and trunk");
         const auto &config = core.config();
         const auto &buffers = core.buffers().layer_buffers;
-        TensorBase *mixes = buffers.get(buffers.idFor(BufferId::DSV4_HC_MIXES));
+        TensorBase *mixes = buffers.get(buffers.idFor(deepseek4::DSV4_HC_MIXES));
         if (!mixes)
             throw std::invalid_argument("DeepSeek-V4 is missing admitted DSV4_HC_MIXES");
         const int n = static_cast<int>(fn->tensor->shape()[0]);
@@ -83,7 +84,7 @@ namespace llaminar2
             .n = n,
             .k = k,
             .a_buffer_id = trunk_id,
-            .c_buffer_id = buffers.idFor(BufferId::DSV4_HC_MIXES),
+            .c_buffer_id = buffers.idFor(deepseek4::DSV4_HC_MIXES),
             .force_decode_equivalent_verifier_prefill = config.serving_group_decode ||
                 (device.is_cuda() && config.deepseek_v4_verifier &&
                  fn == core.weightBindings().deepseek_v4_head.fn && rows > 1 &&
@@ -133,15 +134,15 @@ namespace llaminar2
             .outputEps = model.normEps(),
             .sinkhornIters = model.sinkhornIters(),
             .trunk = {*buffers.current_hidden, buffers.idFor(BufferId::HIDDEN_STATE)},
-            .mixes = dsv4Buffer(buffers, BufferId::DSV4_HC_MIXES),
+            .mixes = dsv4Buffer(buffers, deepseek4::DSV4_HC_MIXES),
             .scale = dsv4Gain(site.scale, "scale"),
             .base = dsv4Gain(site.base, "base"),
             .gain = dsv4Gain(attention ? bindings.attn_norm : bindings.ffn_norm,
                              attention ? "attn_norm (layer read)" : "ffn_norm (layer read)"),
             .mixed = std::nullopt,
             .output = {*buffers.normalized, buffers.idFor(BufferId::NORMALIZED)},
-            .post = dsv4Buffer(buffers, BufferId::DSV4_HC_POST),
-            .comb = dsv4Buffer(buffers, BufferId::DSV4_HC_COMB),
+            .post = dsv4Buffer(buffers, deepseek4::DSV4_HC_POST),
+            .comb = dsv4Buffer(buffers, deepseek4::DSV4_HC_COMB),
         };
         const std::string terminal = prefix + role + "_norm";
         graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{
@@ -169,8 +170,8 @@ namespace llaminar2
             .hc = config.deepseek_v4->hcMult(),
             .hidden = config.d_model,
             .block = {*buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)},
-            .post = dsv4Buffer(buffers, BufferId::DSV4_HC_POST),
-            .comb = dsv4Buffer(buffers, BufferId::DSV4_HC_COMB),
+            .post = dsv4Buffer(buffers, deepseek4::DSV4_HC_POST),
+            .comb = dsv4Buffer(buffers, deepseek4::DSV4_HC_COMB),
             .trunk = trunk,
             .output = trunk,
         };
@@ -233,7 +234,7 @@ namespace llaminar2
             .outputEps = model.normEps(),
             .sinkhornIters = model.sinkhornIters(),
             .trunk = {*hidden, input_buffer_id},
-            .mixes = dsv4Buffer(buffers, BufferId::DSV4_HC_MIXES),
+            .mixes = dsv4Buffer(buffers, deepseek4::DSV4_HC_MIXES),
             .scale = dsv4Gain(head.scale, "head scale"),
             .base = dsv4Gain(head.base, "head base"),
             .gain = dsv4Gain(core.modelFinalNormBinding(), "output norm"),
@@ -286,8 +287,8 @@ namespace llaminar2
                 {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount},
                 IntInput(NativeIntInput{device, tokens, count}),
                 IntInput(NativeIntInput{device, positions, count}),
-                {*bank, BufferId::DSV4_IMAGE_BANK},
-                {*map, BufferId::DSV4_IMAGE_ROW_MAP}});
+                {*bank, deepseek4::DSV4_IMAGE_BANK},
+                {*map, deepseek4::DSV4_IMAGE_ROW_MAP}});
         }
         const auto stage_rows = core.modelExtensionRows(rows, device);
         const auto work = device.is_cuda() && stage_rows.liveRows && image
@@ -300,7 +301,7 @@ namespace llaminar2
                                               .operation = Stage::HCExpand{
                                                   config.deepseek_v4->hcMult(),
                                                   config.d_model,
-                                                  {*embedding, BufferId::QFN_EMBEDDING_ROWS},
+                                                  {*embedding, BufferId::EMBEDDING_ROWS},
                                                   {*trunk, BufferId::HIDDEN_STATE},
                                                   std::move(image)},
                                               .hcWork = work}),

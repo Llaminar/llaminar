@@ -54,7 +54,7 @@ void appendFullProductionHCPrefix(Lane& lane,FullProductionHCPrefix& p,std::map<
     const auto block_id=reuses_block?BufferId::FFN_OUTPUT:BufferId::ATTN_OUTPUT;
     lane.graph.addNode("ab_previous_write",std::make_unique<Stage>(Stage::Params{.device_id=device,.rows=rows,
         .operation=Stage::ResidualWrite{int(hidden),F(*p.residual,BufferId::RESIDUAL),
-            F(*p.previous,block_id),F(*p.raw,BufferId::QFN_HC_WRITE_LOGITS),
+            F(*p.previous,block_id),F(*p.raw,qwen4exp::QFN_HC_WRITE_LOGITS),
             F(*p.post,BufferId::ATTN_PROJ)}}),device);
     const auto down=p.down_prepared.store->binding(p.down_prepared.ref);
     const auto up=p.up_prepared.store->binding(p.up_prepared.ref);
@@ -67,9 +67,9 @@ void appendFullProductionHCPrefix(Lane& lane,FullProductionHCPrefix& p,std::map<
         Qwen4ExpImmutableWeightBinding(*p.gain),Qwen4ExpPreparedProjection(*down,*p.down_prepared.store,device),
         Qwen4ExpPreparedProjection(*up,*p.up_prepared.store,device)};
     const Qwen4ExpHyperconnectionReadBuffers buffers{
-        F(*p.post,BufferId::ATTN_PROJ),F(*p.normalized,BufferId::QFN_HC_NORMALIZED),
-        F(*p.down,BufferId::QFN_HC_DOWN),F(*p.activated,BufferId::UP_PROJ),
-        F(*p.logits,BufferId::QFN_HC_READ_LOGITS),F(*lane.hidden,BufferId::NORMALIZED)};
+        F(*p.post,BufferId::ATTN_PROJ),F(*p.normalized,qwen4exp::QFN_HC_NORMALIZED),
+        F(*p.down,qwen4exp::QFN_HC_DOWN),F(*p.activated,BufferId::UP_PROJ),
+        F(*p.logits,qwen4exp::QFN_HC_READ_LOGITS),F(*lane.hidden,BufferId::NORMALIZED)};
     std::string read;
     if(production==FullProductionHCProbe::MiddleRead) {
         const auto inject=p.inject_prepared.store->binding(p.inject_prepared.ref);
@@ -83,7 +83,7 @@ void appendFullProductionHCPrefix(Lane& lane,FullProductionHCPrefix& p,std::map<
         const std::string block="m1_decode/ffn_sum";
         const auto* sum=lane.graph.getNode(block);
         require(sum&&sum->stage->isCollectiveStage(),"middle read retains its actual final collective producer");
-        const auto injection_id=p.injection.get()==p.raw.get()?BufferId::QFN_HC_WRITE_LOGITS:BufferId::GATE_PROJ;
+        const auto injection_id=p.injection.get()==p.raw.get()?qwen4exp::QFN_HC_WRITE_LOGITS:BufferId::GATE_PROJ;
         Qwen4ExpHyperconnectionBuilder::appendWrite(lane.graph,std::move(capability),
             {F(*lane.combined,BufferId::FFN_OUTPUT),F(*p.injection,injection_id),
              F(*p.next_trunk,BufferId::HIDDEN_STATE)},{block});
@@ -92,9 +92,9 @@ void appendFullProductionHCPrefix(Lane& lane,FullProductionHCPrefix& p,std::map<
     if(production!=FullProductionHCProbe::Disabled&&!lane.graph.getNode("router"))
         lowerFullNativeHCFFN(lane.graph,"shared","ab_previous_write",read);
     arenas={{BufferId::RESIDUAL,p.residual.get()},{block_id,p.previous.get()},
-        {BufferId::QFN_HC_WRITE_LOGITS,p.raw.get()},{BufferId::ATTN_PROJ,p.post.get()},
-        {BufferId::QFN_HC_NORMALIZED,p.normalized.get()},{BufferId::QFN_HC_DOWN,p.down.get()},
-        {BufferId::UP_PROJ,p.activated.get()},{BufferId::QFN_HC_READ_LOGITS,p.logits.get()}};
+        {qwen4exp::QFN_HC_WRITE_LOGITS,p.raw.get()},{BufferId::ATTN_PROJ,p.post.get()},
+        {qwen4exp::QFN_HC_NORMALIZED,p.normalized.get()},{qwen4exp::QFN_HC_DOWN,p.down.get()},
+        {BufferId::UP_PROJ,p.activated.get()},{qwen4exp::QFN_HC_READ_LOGITS,p.logits.get()}};
     // makeLane already binds this exact combined tensor. Do not register a
     // second arena entry or relax its distinct-binding validation.
     if(reuses_block)arenas.erase(block_id);
@@ -102,7 +102,7 @@ void appendFullProductionHCPrefix(Lane& lane,FullProductionHCPrefix& p,std::map<
         // A declared model reuse keeps the SAME tensor and BufferId for the
         // incoming gate and later injection. Distinct control storage retains
         // its original independent identity.
-        arenas[p.injection.get()==p.raw.get()?BufferId::QFN_HC_WRITE_LOGITS:BufferId::GATE_PROJ]=p.injection.get();
+        arenas[p.injection.get()==p.raw.get()?qwen4exp::QFN_HC_WRITE_LOGITS:BufferId::GATE_PROJ]=p.injection.get();
         arenas[BufferId::HIDDEN_STATE]=p.next_trunk.get();
     }
 }
@@ -425,8 +425,8 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
                         const auto* count=static_cast<const int32_t*>(lane.active->gpu_data_ptr());
                         const Qwen4ExpStageRows rows{1,Qwen4ExpIntInput{Qwen4ExpNativeIntInput{device,count,1}}};
                         lane.graph.addNode("ab_hc_up_reader",std::make_unique<Stage>(Stage::Params{.device_id=device,.rows=rows,
-                            .operation=Stage::ResidualRead{H,F(*p.normalized,BufferId::QFN_HC_NORMALIZED),
-                                F(*p.logits,BufferId::QFN_HC_READ_LOGITS),F(*p.reader_mixed,BufferId::Q_PROJ)}}),device);
+                            .operation=Stage::ResidualRead{H,F(*p.normalized,qwen4exp::QFN_HC_NORMALIZED),
+                                F(*p.logits,qwen4exp::QFN_HC_READ_LOGITS),F(*p.reader_mixed,BufferId::Q_PROJ)}}),device);
                         lane.graph.addDependency("ab_hc_up_reader","shared");
                         require(arenas.emplace(BufferId::Q_PROJ,p.reader_mixed.get()).second,"outside read keeps independent original output");
                         lane.outside_hc_up_reader=true;

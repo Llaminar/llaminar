@@ -10,13 +10,14 @@
 #include "kernels/qwen4exp/PooledImmutableReplicatedReaderKernels.h"
 #include "memory/BufferArena.h"
 #include "memory/StageBufferContract.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <optional>
 #include <stdexcept>
 namespace llaminar2::qwen4exp::detail {
 /** @param arena Original participant arena. @param frame Original coordinator frame.
  * @return Exact canonical frame. @throws std::logic_error For absent or substituted ownership. */
 inline TensorBase* checkedReplicatedReaderSourceFrame(BufferArena& arena,TensorBase* frame){
-    if(!frame || arena.getTensor(BufferId::QFN_POOLED_COORDINATOR_FRAME)!=frame)
+    if(!frame || arena.getTensor(qwen4exp::QFN_POOLED_COORDINATOR_FRAME)!=frame)
         throw std::logic_error("Shared PLE source metadata lost its original canonical coordinator frame");
     return frame;
 }
@@ -28,7 +29,7 @@ inline StageBufferContract replicatedReaderPhaseContract(replicated_reader::Acti
     contract.addPreallocatedInOut(BufferId::MTP_GENERATION_CONTROL,"INT32");
     if(action==replicated_reader::Action::PrepareResultHeader || action==replicated_reader::Action::PrepareResult ||
        action==replicated_reader::Action::ConfirmAck)
-        contract.addInput(BufferId::QFN_POOLED_COORDINATOR_FRAME,"INT8");
+        contract.addInput(qwen4exp::QFN_POOLED_COORDINATOR_FRAME,"INT8");
     if(action==replicated_reader::Action::AcknowledgeResult)contract.addOutput(output,"FP32");
     if(count && *count!=BufferId::MTP_GENERATION_CONTROL)contract.addInput(*count,"INT32");
     return contract;

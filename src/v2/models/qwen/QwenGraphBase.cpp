@@ -10,6 +10,7 @@
  */
 
 #include "QwenGraphBase.h"
+#include "../qwen4exp/Qwen4ExpBufferId.h"
 #include "../qwen4exp/Qwen4ExpConfig.h"
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -392,9 +393,9 @@ namespace llaminar2
             !input.mtp_main_terminal_hidden.has_value() &&
             !input.mtp_main_terminal_logits.has_value() &&
             !config_.isHybridQ16() &&
-            buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED) != nullptr &&
+            buffers_.layer_buffers.get(qwen4exp::QFN_HC_NORMALIZED) != nullptr &&
             buffers_.layer_buffers.normalized != nullptr &&
-            buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
+            buffers_.layer_buffers.get(qwen4exp::QFN_HC_READ_LOGITS) != nullptr &&
             (terminal_layer_m1_rocm_qualified || terminal_layer_m1_cuda_qualified);
         if (!can_trim_terminal_layer_prefill)
             return std::nullopt;
@@ -416,9 +417,9 @@ namespace llaminar2
 
         const auto saved_write_op = *write_op;
         const std::string layer_prefix = "layer" + std::to_string(layer) + "_";
-        auto *scratch_trunk = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
+        auto *scratch_trunk = buffers_.layer_buffers.get(qwen4exp::QFN_HC_NORMALIZED);
         auto *scratch_attn = buffers_.layer_buffers.normalized;
-        auto *scratch_gates = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
+        auto *scratch_gates = buffers_.layer_buffers.get(qwen4exp::QFN_HC_READ_LOGITS);
         const int initial_row =
             std::max(0, std::min(total_tokens, input.real_seq_len > 0 ? input.real_seq_len : total_tokens) - 1);
 
@@ -457,7 +458,7 @@ namespace llaminar2
         auto *mutable_write_node = graph.getNode(attn_last);
         mutable_write_node->stage =
             makeLiveRowSelect(saved_write_op.residual.tensor, saved_write_op.residual.buffer,
-                              scratch_trunk, BufferId::QFN_HC_NORMALIZED, config_.residualWidth());
+                              scratch_trunk, qwen4exp::QFN_HC_NORMALIZED, config_.residualWidth());
 
         const std::string hidden_commit = layer_prefix + "trim_hidden_commit";
         const std::string attn_stage = layer_prefix + "trim_attn_stage";
@@ -467,7 +468,7 @@ namespace llaminar2
         const std::string trimmed_write = layer_prefix + "hc_attn_write_trimmed";
 
         graph.addNode(hidden_commit,
-                      makeRow0Commit(scratch_trunk, BufferId::QFN_HC_NORMALIZED,
+                      makeRow0Commit(scratch_trunk, qwen4exp::QFN_HC_NORMALIZED,
                                      saved_write_op.residual.tensor, saved_write_op.residual.buffer,
                                      config_.residualWidth()),
                       device);
@@ -488,12 +489,12 @@ namespace llaminar2
 
         graph.addNode(gates_stage,
                       makeLiveRowSelect(saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer,
-                                        scratch_gates, BufferId::QFN_HC_READ_LOGITS, 4),
+                                        scratch_gates, qwen4exp::QFN_HC_READ_LOGITS, 4),
                       device);
         graph.addDependency(gates_stage, attn_commit);
 
         graph.addNode(gates_commit,
-                      makeRow0Commit(scratch_gates, BufferId::QFN_HC_READ_LOGITS,
+                      makeRow0Commit(scratch_gates, qwen4exp::QFN_HC_READ_LOGITS,
                                      saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer, 4),
                       device);
         graph.addDependency(gates_commit, gates_stage);

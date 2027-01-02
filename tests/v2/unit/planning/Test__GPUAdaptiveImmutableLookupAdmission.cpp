@@ -39,6 +39,7 @@
 #include <limits>
 #include <type_traits>
 #include "../../utils/CompiledGPUBackends.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace
 {
@@ -390,9 +391,9 @@ TEST(GPUAdaptiveImmutableLookupAdmission, GraphArenaDeclarationDoesNotAcquireUnp
             // This is the actual factory's declaration order, before any model
             // source boundary exists. No backend or physical owner is created.
             ASSERT_NO_THROW(graph.setArena(&arena));
-            for (const auto role : {BufferId::QFN_POOLED_OWNER_CACHE,
-                                   BufferId::QFN_POOLED_OWNER_FRAME,
-                                   BufferId::QFN_NGRAM_LOOKUP_STATE})
+            for (const auto role : {qwen4exp::QFN_POOLED_OWNER_CACHE,
+                                   qwen4exp::QFN_POOLED_OWNER_FRAME,
+                                   qwen4exp::QFN_NGRAM_LOOKUP_STATE})
                 EXPECT_FALSE(arena.isRegistered(role));
             EXPECT_EQ(graph.config().ngram_table_placement.get(), selected.placement.get());
             try

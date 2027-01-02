@@ -17,7 +17,7 @@ ImmutableVerifierPrior::ImmutableVerifierPrior(ComputeGraph&graph,DeviceId devic
  const auto*identity=dynamic_cast<const ImmutableVerifierPriorProducer*>(node->stage.get());
  if(!identity)throw std::invalid_argument("Immutable verifier prior needs a stage-owned snapshot identity");
  producerStage_=node->stage.get();producerIdentity_=identity->setupIdentity_;
- for(const auto&r:regions_)std::visit([&](const auto&b){if(!b.tensor||b.buffer>=BufferId::_COUNT||!r.bytes||r.bytes%4||b.byteOffset%4||b.byteOffset>b.tensor->size_bytes()||r.bytes>b.tensor->size_bytes()-b.byteOffset)throw std::invalid_argument("Immutable verifier prior exceeds its admitted native region");},r.binding);
+ for(const auto&r:regions_)std::visit([&](const auto&b){if(!b.tensor||!isValidBufferId(b.buffer)||!r.bytes||r.bytes%4||b.byteOffset%4||b.byteOffset>b.tensor->size_bytes()||r.bytes>b.tensor->size_bytes()-b.byteOffset)throw std::invalid_argument("Immutable verifier prior exceeds its admitted native region");},r.binding);
 }
 ImmutableVerifierPrior::ImmutableVerifierPrior(ImmutableVerifierPrior&&other)noexcept:graph_(other.graph_),device_(other.device_),producer_(std::move(other.producer_)),producerStage_(other.producerStage_),producerIdentity_(std::move(other.producerIdentity_)),regions_(std::move(other.regions_)){other.graph_=nullptr;}
 const std::string&ImmutableVerifierPrior::snapshotProducer()const{if(!graph_||producerIdentity_.expired())throw std::logic_error("Immutable verifier prior capability was consumed or its snapshot was retired");requireFor(*graph_,device_);return producer_;}

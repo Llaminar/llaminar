@@ -13,6 +13,7 @@
 #include "PooledImmutableDirectedChannelGeometry.h"
 #include "PooledImmutableParticipantLocalGraph.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <algorithm>
 #include <set>
 #include <type_traits>
@@ -25,7 +26,7 @@ size_t roleIndex(PooledFreeWireRole role){const auto i=static_cast<unsigned>(rol
 /** @return Whether this action travels owner→coordinator, without observing live state. */
 bool reverse(PooledFreeWireRole role){(void)roleIndex(role);return role==PooledFreeWireRole::Availability || role==PooledFreeWireRole::Grants || role==PooledFreeWireRole::Receipt;}
 /** @return Original root for one named role, never a view or independently allocated packet. */
-std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==BufferId::QFN_POOLED_COORDINATOR_FRAME || id==BufferId::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;}
+std::shared_ptr<TensorBase> root(const PooledImmutableNativeRoots& roots,BufferId id){return id==qwen4exp::QFN_POOLED_COORDINATOR_FRAME || id==qwen4exp::QFN_POOLED_OWNER_FRAME?roots.frame:roots.native;}
 /** @brief Retain one exact original named native input. */
 void operand(PooledNativeOperandSpans& out,PooledNativeOperand role,const PooledImmutableNativeRoots& roots,PooledPinWireSpan span){
     if(!span.bytes)return;const auto value=root(roots,span.buffer);
@@ -42,28 +43,28 @@ size_t PooledImmutableFreeEdge::maximumDecisionBytes()const noexcept{return Pool
 PooledPinWireSpan PooledImmutableFreeEdge::source(PooledFreeWireRole role)const {
     (void)roleIndex(role);const auto& c=original_.coordinator().parameters();const auto& o=original_.owner().parameters();
     switch(role){
-    case PooledFreeWireRole::Availability:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::Availability)};
-    case PooledFreeWireRole::Plan:return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_headers+size_t{coordinate()}*sizeof(n::FreePlanHeader),sizeof(n::FreePlanHeader)};
-    case PooledFreeWireRole::Decisions:return {BufferId::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,size_t{c.policy.maximumUnique()}*sizeof(p::AllocationDecision)};
+    case PooledFreeWireRole::Availability:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::Availability)};
+    case PooledFreeWireRole::Plan:return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_headers+size_t{coordinate()}*sizeof(n::FreePlanHeader),sizeof(n::FreePlanHeader)};
+    case PooledFreeWireRole::Decisions:return {qwen4exp::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,size_t{c.policy.maximumUnique()}*sizeof(p::AllocationDecision)};
     case PooledFreeWireRole::Grants:return original_.replySource();
-    case PooledFreeWireRole::Receipt:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::FreeAllocationReceipt)};
-    case PooledFreeWireRole::Frontier:return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier,PooledImmutableDirectedMessageGeometry::fromPlan(original_.owner()).freeReceipts()};
+    case PooledFreeWireRole::Receipt:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(p::FreeAllocationReceipt)};
+    case PooledFreeWireRole::Frontier:return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier,PooledImmutableDirectedMessageGeometry::fromPlan(original_.owner()).freeReceipts()};
     }
     throw std::invalid_argument("Unknown original free source");
 }
 PooledPinWireSpan PooledImmutableFreeEdge::destination(PooledFreeWireRole role)const {
     (void)roleIndex(role);const auto& c=original_.coordinator().parameters();const auto& o=original_.owner().parameters();
     switch(role){
-    case PooledFreeWireRole::Availability:return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier+size_t{coordinate()}*sizeof(n::Availability),sizeof(n::Availability)};
-    case PooledFreeWireRole::Plan:return {BufferId::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::FreePlanHeader)};
-    case PooledFreeWireRole::Decisions:return {BufferId::QFN_POOLED_OWNER_FRAME,o.frame.commands,maximumDecisionBytes()};
+    case PooledFreeWireRole::Availability:return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier+size_t{coordinate()}*sizeof(n::Availability),sizeof(n::Availability)};
+    case PooledFreeWireRole::Plan:return {qwen4exp::QFN_POOLED_OWNER_NATIVE,o.native.header,sizeof(n::FreePlanHeader)};
+    case PooledFreeWireRole::Decisions:return {qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.commands,maximumDecisionBytes()};
     case PooledFreeWireRole::Grants:return original_.replyDestination();
-    case PooledFreeWireRole::Receipt:return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier+size_t{coordinate()}*sizeof(p::FreeAllocationReceipt),sizeof(p::FreeAllocationReceipt)};
-    case PooledFreeWireRole::Frontier:return {BufferId::QFN_POOLED_OWNER_FRAME,o.frame.free_headers,size_t{o.owner.participants()}*sizeof(p::FreeAllocationReceipt)};
+    case PooledFreeWireRole::Receipt:return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.ingress_frontier+size_t{coordinate()}*sizeof(p::FreeAllocationReceipt),sizeof(p::FreeAllocationReceipt)};
+    case PooledFreeWireRole::Frontier:return {qwen4exp::QFN_POOLED_OWNER_FRAME,o.frame.free_headers,size_t{o.owner.participants()}*sizeof(p::FreeAllocationReceipt)};
     }
     throw std::invalid_argument("Unknown original free destination");
 }
-PooledPinWireSpan PooledImmutableFreeEdge::decisionSlice()const noexcept{const auto& c=original_.coordinator().parameters();return {BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice)};}
+PooledPinWireSpan PooledImmutableFreeEdge::decisionSlice()const noexcept{const auto& c=original_.coordinator().parameters();return {qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_slices+size_t{coordinate()}*sizeof(n::DirectedSlice),sizeof(n::DirectedSlice)};}
 size_t PooledImmutableFreeEdge::forwardChannelMaximum()const noexcept{return PooledImmutableDirectedChannelGeometry::fromPlans(original_.coordinator(),original_.owner()).forwardMaximum();}
 size_t PooledImmutableFreeEdge::reverseChannelMaximum()const noexcept{return PooledImmutableDirectedChannelGeometry::fromPlans(original_.coordinator(),original_.owner()).reverseMaximum();}
 uint64_t PooledImmutableFreeEdge::messageKey(PooledFreeWireRole role)const{(void)roleIndex(role);return ((original_.identity()^(16+static_cast<unsigned>(role)))*1099511628211ULL)|1;}
@@ -112,7 +113,7 @@ PooledNativeOperandSpans PooledImmutableCapturedFreeWave::ownerInputs(n::OwnerAc
 }
 PooledNativeOperandSpans PooledImmutableCapturedFreeWave::coordinatorInputs(n::CoordinatorAction action)const {
     requireCurrent();const auto& p=pin_->forward()->coordinatorStorage()->plan().parameters();const auto roots=pin_->forward()->coordinatorStorage()->roots();PooledNativeOperandSpans result{};
-    if(action==n::CoordinatorAction::PlanFree)operand(result,PooledNativeOperand::Frontier,roots,{BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_frontier,size_t{p.policy.participants()}*sizeof(n::Availability)});
+    if(action==n::CoordinatorAction::PlanFree)operand(result,PooledNativeOperand::Frontier,roots,{qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_frontier,size_t{p.policy.participants()}*sizeof(n::Availability)});
     else if(action==n::CoordinatorAction::CompleteFree)operand(result,PooledNativeOperand::Frontier,roots,declaration_.source(PooledFreeWireRole::Frontier));
     else if(action==n::CoordinatorAction::AcquireFree && declaration_.hasPayload()){operand(result,PooledNativeOperand::Records,roots,declaration_.destination(PooledFreeWireRole::Grants));operand(result,PooledNativeOperand::RecordBytes,roots,*declaration_.incomingGrantCount());}
     else throw std::invalid_argument("Free wave cannot supply another coordinator phase");return result;
@@ -177,7 +178,7 @@ public:
         if(producer)c.addInput(span.buffer,"INT8");else c.addPreallocatedInOut(span.buffer,"INT8");
         // Decisions read a distinct original source descriptor or publish a
         // distinct owner count; neither Tensor authority is hidden by payload.
-        if(role_==q::PooledFreeWireRole::Decisions){const auto id=producer?BufferId::QFN_POOLED_COORDINATOR_NATIVE:BufferId::QFN_POOLED_OWNER_NATIVE;
+        if(role_==q::PooledFreeWireRole::Decisions){const auto id=producer?qwen4exp::QFN_POOLED_COORDINATOR_NATIVE:qwen4exp::QFN_POOLED_OWNER_NATIVE;
             if(producer)c.addInput(id,"INT8");else c.addPreallocatedInOut(id,"INT8");}
         return c;
     }
@@ -188,8 +189,8 @@ private:
     void requireDeclarations()const {
         if(!arena_ || !edge_)throw std::logic_error("Free endpoint lost original owners");edge_->requireCurrent();(void)edge_->binding(role_,endpoint_);
         const bool own=reverseFree(role_)==(endpoint_==CapturedTransferEndpoint::Producer);const auto roots=own?edge_->pin()->forward()->ownerStorage()->roots():edge_->pin()->forward()->coordinatorStorage()->roots();
-        const auto native=own?BufferId::QFN_POOLED_OWNER_NATIVE:BufferId::QFN_POOLED_COORDINATOR_NATIVE;
-        const auto frame=own?BufferId::QFN_POOLED_OWNER_FRAME:BufferId::QFN_POOLED_COORDINATOR_FRAME;
+        const auto native=own?qwen4exp::QFN_POOLED_OWNER_NATIVE:qwen4exp::QFN_POOLED_COORDINATOR_NATIVE;
+        const auto frame=own?qwen4exp::QFN_POOLED_OWNER_FRAME:qwen4exp::QFN_POOLED_COORDINATOR_FRAME;
         const auto span=endpoint_==CapturedTransferEndpoint::Producer?edge_->declaration().source(role_):edge_->declaration().destination(role_);
         if(arena_->getTensor(native)!=roots.native.get() || (span.buffer==frame && arena_->getTensor(frame)!=roots.frame.get()))throw std::logic_error("Free endpoint arena replaced original native/frame authority");
     }
@@ -279,7 +280,7 @@ void requirePooledMixedFreeCompletion(const ComputeGraph& graph,const PooledImmu
     const auto depends=[&](const std::string& consumer,const std::string& producer){const auto* c=node(consumer);node(producer);if(std::find(c->dependencies.begin(),c->dependencies.end(),producer)==c->dependencies.end())throw std::invalid_argument("Mixed Free lost actual original send/read/phase dependency");};
     const auto owner=[&](const std::string& name,n::OwnerAction action){const auto* stage=dynamic_cast<const PooledImmutableNativePhaseStage*>(node(name)->stage.get());const auto* actual=stage?std::get_if<PooledImmutableNativePhaseStage::Owner>(&stage->phase()):nullptr;const auto expected=local->ownerOperands(action);if(!actual || actual->action!=action || actual->storage!=local->ownerStorage() || actual->operands.declarationIdentity()!=expected.declarationIdentity())throw std::invalid_argument("Mixed Free replaced original local owner phase/inputs");};
     const auto coordinator=[&](const std::string& name,n::CoordinatorAction action,q::PooledImmutableCoordinatorOperands expected){const auto* stage=dynamic_cast<const PooledImmutableNativePhaseStage*>(node(name)->stage.get());const auto* actual=stage?std::get_if<PooledImmutableNativePhaseStage::Coordinator>(&stage->phase()):nullptr;if(!actual || actual->action!=action || actual->storage!=storage || actual->operands.declarationIdentity()!=expected.declarationIdentity())throw std::invalid_argument("Mixed Free replaced original coordinator phase/inputs");};
-    const auto full=[&](n::CoordinatorAction action){q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,storage->plan().parameters().native.ingress_frontier,count*(action==n::CoordinatorAction::PlanFree?sizeof(n::Availability):sizeof(n::p::FreeAllocationReceipt))};return q::PooledImmutableCoordinatorOperands(action,storage->plan(),{},std::move(spans));};
+    const auto full=[&](n::CoordinatorAction action){q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,storage->plan().parameters().native.ingress_frontier,count*(action==n::CoordinatorAction::PlanFree?sizeof(n::Availability):sizeof(n::p::FreeAllocationReceipt))};return q::PooledImmutableCoordinatorOperands(action,storage->plan(),{},std::move(spans));};
     owner(original.localAvailability,n::OwnerAction::Availability);owner(original.localAccept,n::OwnerAction::AcceptFree);owner(original.localExecute,n::OwnerAction::ExecuteFree);owner(original.localReceipt,n::OwnerAction::FreeReceipt);owner(original.localAcquire,n::OwnerAction::AcquireFree);
     coordinator(original.planned,n::CoordinatorAction::PlanFree,full(n::CoordinatorAction::PlanFree));coordinator(original.completed,n::CoordinatorAction::CompleteFree,full(n::CoordinatorAction::CompleteFree));
     depends(original.localAvailability,original.previous->coordinator.last);depends(original.localExecute,original.localAccept);
@@ -359,7 +360,7 @@ PooledImmutableMixedFreeCompletion appendPooledFreeCoordinatorMembers(ComputeGra
     }
     freeNames(graph,allNames);
     struct Node{std::string name;std::unique_ptr<IComputeStage> stage;};std::vector<Node> nodes;
-    const auto full=[&](n::CoordinatorAction action){q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,plan.parameters().native.ingress_frontier,owners.size()*(action==n::CoordinatorAction::PlanFree?sizeof(n::Availability):sizeof(n::p::FreeAllocationReceipt))};return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,storage,q::PooledImmutableCoordinatorOperands(action,plan,{},std::move(spans))});};
+    const auto full=[&](n::CoordinatorAction action){q::PooledNativeOperandSpans spans{};spans[static_cast<unsigned>(q::PooledNativeOperand::Frontier)]=q::PooledNativeTensorSpan{storage->roots().native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,plan.parameters().native.ingress_frontier,owners.size()*(action==n::CoordinatorAction::PlanFree?sizeof(n::Availability):sizeof(n::p::FreeAllocationReceipt))};return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,storage,q::PooledImmutableCoordinatorOperands(action,plan,{},std::move(spans))});};
     const auto localOwner=[&](n::OwnerAction action){return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Owner{action,local->ownerStorage(),local->ownerOperands(action)});};
     const auto localCoordinator=[&](n::CoordinatorAction action){return std::make_unique<PooledImmutableNativePhaseStage>(arena,code,PooledImmutableNativePhaseStage::Coordinator{action,storage,local->coordinatorOperands(action)});};
     const auto transfer=[&](size_t i,q::PooledFreeWireRole role,CapturedTransferEndpoint endpoint){return std::make_unique<PooledFreeTransferStage>(arena,remote[i],role,endpoint);};

@@ -8,6 +8,8 @@
  */
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 
+#include "DeepSeekV4BufferId.h"
+
 #include "DeepSeekV4DrafterContextLayout.h"
 #include "DeepSeekV4DrafterWeightPlan.h"
 #include "DeepSeekV4DSparkCPUExactProjectionStage.h"
@@ -40,12 +42,12 @@ std::array<GraphArenaStorageEntry, 3> makeDSparkCommittedContextWorkspace(
     const auto root = [&](BufferId id, int width, BufferRole role) -> GraphArenaStorageEntry {
         require(std::size_t(m.window()) <= std::numeric_limits<std::size_t>::max() / sizeof(float) / std::size_t(width),
                 "context workspace extent overflows allocator geometry");
-        return {id, {.name = bufferIdName(id), .role = role, .shape = {std::size_t(m.window()), std::size_t(width)},
+        return {id, {.name = deepseek4::bufferIdName(id), .role = role, .shape = {std::size_t(m.window()), std::size_t(width)},
                      .tensor_type = BufferTensorType::FP32, .device = device}};
     };
-    return {root(BufferId::DSPARK_CONTEXT_CAPTURE, m.captureWidth(), BufferRole::INOUT),
-            root(BufferId::DSPARK_CONTEXT_PROJECTED, m.hidden(), BufferRole::SCRATCH),
-            root(BufferId::DSPARK_CONTEXT_LATENT, m.kvFormat().headDim, BufferRole::SCRATCH)};
+    return {root(deepseek4::DSPARK_CONTEXT_CAPTURE, m.captureWidth(), BufferRole::INOUT),
+            root(deepseek4::DSPARK_CONTEXT_PROJECTED, m.hidden(), BufferRole::SCRATCH),
+            root(deepseek4::DSPARK_CONTEXT_LATENT, m.kvFormat().headDim, BufferRole::SCRATCH)};
 }
 
 std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const std::optional<std::string> &predecessor,
@@ -66,7 +68,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
         return t && !t->is_view() && t->transferStorageOwner() == t && t->raw_data() && t->home_device() == device;
     };
     const auto checkIntView = [&](IntBinding b, std::size_t bytes, std::size_t alignment) {
-        return resident(b.tensor) && b.buffer < BufferId::_COUNT && b.tensor->native_type() == TensorType::INT32 &&
+        return resident(b.tensor) && isValidBufferId(b.buffer) && b.tensor->native_type() == TensorType::INT32 &&
             b.byteOffset % alignment == 0 && b.byteOffset <= b.tensor->size_bytes() &&
             bytes <= b.tensor->size_bytes() - b.byteOffset;
     };
@@ -78,7 +80,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
             require(roles[i].first != roles[j].first && roles[i].second != roles[j].second,
                     "context capture, scratch, position and ring roots may not alias");
     const auto checkMatrix = [&](FloatBinding b, int width) {
-        require(resident(b.tensor) && b.buffer < BufferId::_COUNT && b.tensor->native_type() == TensorType::FP32 && b.byteOffset == 0 &&
+        require(resident(b.tensor) && isValidBufferId(b.buffer) && b.tensor->native_type() == TensorType::FP32 && b.byteOffset == 0 &&
                 b.tensor->shape().size() == 2 && b.tensor->shape()[0] >= static_cast<std::size_t>(liveRows) &&
                 b.tensor->shape()[1] == static_cast<std::size_t>(width), "pipeline GEMM must read complete root rows");
     };

@@ -45,7 +45,7 @@ void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
         .activeRequests = w + 3, .frontier = cache->deviceSequenceCachedTokenCountPtr(), .remainingOutputs = w + 4,
         .anchor = static_cast<const std::int32_t *>(arena.getDevicePtr(B::MTP_CONDITION_TOKEN, d)),
         .leadingOutputAlreadyEmitted = w + 5, .stopIds = nullptr, .stopCount = 0, .confidence = nullptr, .price = {},
-        .targetInputRows = w + 6, .input = {static_cast<const std::int32_t *>(arena.getDevicePtr(B::DSPARK_PROPOSALS, d)),
+        .targetInputRows = w + 6, .input = {static_cast<const std::int32_t *>(arena.getDevicePtr(deepseek4::DSPARK_PROPOSALS, d)),
             w + 7, w + 10, 3}, .exactWidthPredicates = reinterpret_cast<std::uint32_t *>(w + 13)}, stream);
     ASSERT_TRUE(select->endCapture());
     const std::array steps{GPUOrderedTimelineStep{.name = "native Markov proposals", .capture = native.get()},
@@ -96,14 +96,14 @@ void replayWholeCUDADraft(DeviceGraphOrchestrator &original, BufferArena &arena,
         const std::vector<float> initQ(q.size(), -3.f);
         ASSERT_TRUE(cache->importModelStateFrontier(0, frontier, stream));
         ASSERT_TRUE(upload(B::MTP_CONDITION_TOKEN, &anchor, sizeof(anchor)));
-        ASSERT_TRUE(upload(B::DSPARK_RING, ring.data(), ring.size()));
-        ASSERT_TRUE(upload(B::DSPARK_SUPPORT, initSupport.data(), initSupport.size()*sizeof(initSupport[0])));
-        ASSERT_TRUE(upload(B::DSPARK_PROBABILITY, initQ.data(), initQ.size()*sizeof(initQ[0])));
+        ASSERT_TRUE(upload(deepseek4::DSPARK_RING, ring.data(), ring.size()));
+        ASSERT_TRUE(upload(deepseek4::DSPARK_SUPPORT, initSupport.data(), initSupport.size()*sizeof(initSupport[0])));
+        ASSERT_TRUE(upload(deepseek4::DSPARK_PROBABILITY, initQ.data(), initQ.size()*sizeof(initQ[0])));
         ASSERT_TRUE(parent->launch());
         std::array<std::int32_t, 10> selected{};
         ASSERT_TRUE(backend->deviceToHostOnStream(selected.data(), w + 6, sizeof(selected), d.ordinal, stream));
-        ASSERT_TRUE(observe(B::DSPARK_PROPOSALS, tokens) && observe(B::DSPARK_SUPPORT, support) &&
-            observe(B::DSPARK_PROBABILITY, q) && observe(B::DSPARK_CONFIDENCE, confidence) && observe(B::DSPARK_RING, after));
+        ASSERT_TRUE(observe(deepseek4::DSPARK_PROPOSALS, tokens) && observe(deepseek4::DSPARK_SUPPORT, support) &&
+            observe(deepseek4::DSPARK_PROBABILITY, q) && observe(deepseek4::DSPARK_CONFIDENCE, confidence) && observe(deepseek4::DSPARK_RING, after));
         std::int32_t observedFrontier = -1;
         ASSERT_TRUE(backend->deviceToHostOnStream(&observedFrontier, cache->deviceSequenceCachedTokenCountPtr(),
             sizeof(observedFrontier), d.ordinal, stream));

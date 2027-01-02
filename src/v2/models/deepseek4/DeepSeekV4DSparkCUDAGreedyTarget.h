@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "DeepSeekV4BufferId.h"
 #include "backends/ExplicitGPUStream.h"
 #include "backends/GenerationPenaltyHistory.h"
 #include "backends/IBackend.h"
@@ -66,9 +67,9 @@ inline void recordDSparkCUDAArenaGreedyTargetDecision(IBackend &backend, DeviceI
     if (!device.is_cuda() || decision.width <= 0 || decision.vocab <= 0 || decision.targetInputTokens ||
         decision.receipt || decision.publicationCounts)
         throw std::invalid_argument("DeepSeek-V4 greedy target requires unbound verifier arena outputs");
-    const auto rows = arena.getCols(B::DSPARK_VERIFY_GREEDY_IDS);
-    if (rows < static_cast<std::size_t>(decision.width) || arena.getCols(B::DSPARK_VERIFY_GREEDY_VALUES) != rows ||
-        arena.getRows(B::DSPARK_VERIFY_GREEDY_IDS) != 2 || arena.getRows(B::DSPARK_VERIFY_GREEDY_VALUES) != 2 ||
+    const auto rows = arena.getCols(deepseek4::DSPARK_VERIFY_GREEDY_IDS);
+    if (rows < static_cast<std::size_t>(decision.width) || arena.getCols(deepseek4::DSPARK_VERIFY_GREEDY_VALUES) != rows ||
+        arena.getRows(deepseek4::DSPARK_VERIFY_GREEDY_IDS) != 2 || arena.getRows(deepseek4::DSPARK_VERIFY_GREEDY_VALUES) != 2 ||
         arena.getRows(B::ALL_POSITION_LOGITS) != rows || arena.getCols(B::MTP_VERIFIER_INPUT_TOKENS) != rows ||
         arena.getCols(B::ALL_POSITION_LOGITS) != static_cast<std::size_t>(decision.vocab))
         throw std::invalid_argument("DeepSeek-V4 greedy verifier arena does not cover the exact target shape");
@@ -76,11 +77,11 @@ inline void recordDSparkCUDAArenaGreedyTargetDecision(IBackend &backend, DeviceI
         arena.requireAccountedGPUActivationRoot(id, device);
         return arena.getDevicePtr(id, device);
     };
-    auto *ids = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_GREEDY_IDS));
-    auto *scores = static_cast<float *>(root(B::DSPARK_VERIFY_GREEDY_VALUES));
+    auto *ids = static_cast<std::int32_t *>(root(deepseek4::DSPARK_VERIFY_GREEDY_IDS));
+    auto *scores = static_cast<float *>(root(deepseek4::DSPARK_VERIFY_GREEDY_VALUES));
     decision.targetInputTokens = static_cast<const std::int32_t *>(root(B::MTP_VERIFIER_INPUT_TOKENS));
-    decision.receipt = static_cast<DSparkGenerationDecision *>(root(B::DSPARK_VERIFY_DECISION_RECEIPT));
-    decision.publicationCounts = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_ACCEPTED_COUNTS));
+    decision.receipt = static_cast<DSparkGenerationDecision *>(root(deepseek4::DSPARK_VERIFY_DECISION_RECEIPT));
+    decision.publicationCounts = static_cast<std::int32_t *>(root(deepseek4::DSPARK_VERIFY_ACCEPTED_COUNTS));
     recordDSparkCUDAGreedyTargetDecision(backend, device,
         {static_cast<const float *>(root(B::ALL_POSITION_LOGITS)), ids, scores, ids + rows, scores + rows, decision.width},
         decision, stream, penalties);

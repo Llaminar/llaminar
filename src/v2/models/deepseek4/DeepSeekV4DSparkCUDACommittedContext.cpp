@@ -8,6 +8,7 @@
  * target's sequence frontier, and no host code observes the live extent.
  */
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4CUDACommittedProjection.h"
 #include "DeepSeekV4DrafterContextLayout.h"
@@ -50,7 +51,6 @@ DeepSeekV4DrafterContextLayout ringLayout(const DeepSeekV4DrafterManifest &m)
 #ifdef HAVE_CUDA
 using G = DrafterGlobalWeight;
 using S = DrafterStageWeight;
-using B = BufferId;
 constexpr auto kQuant = GemmWorkspaceBuffers::QUANT_A;
 constexpr auto kScales = GemmWorkspaceBuffers::SCALES_A_BLOCKWISE;
 constexpr auto kPartials = GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS;
@@ -285,8 +285,8 @@ public:
     StageBufferContract bufferContract() const override
     {
         auto out = StageBufferContract::build();
-        if (serving_.window) out.addInOut(B::DSPARK_CONTEXT_CAPTURE, "FP32");
-        else out.addInput(B::DSPARK_CONTEXT_CAPTURE, "FP32");
+        if (serving_.window) out.addInOut(deepseek4::DSPARK_CONTEXT_CAPTURE, "FP32");
+        else out.addInput(deepseek4::DSPARK_CONTEXT_CAPTURE, "FP32");
         for (const auto &p : projections_) out.addWeight(p.gain);
         return out;
     }
@@ -372,8 +372,8 @@ GraphArenaStorageEntry DSparkCUDACommittedContext::declareRing(const DeepSeekV4D
 {
     const auto bytes = ringLayout(m).ringBytes();
     require(device.is_cuda() && device.is_valid() && bytes % sizeof(std::int32_t) == 0, "invalid CUDA ring extent");
-    constexpr auto id = BufferId::DSPARK_RING;
-    return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::INOUT, .shape = {1u, bytes / sizeof(std::int32_t)},
+    constexpr auto id = deepseek4::DSPARK_RING;
+    return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = BufferRole::INOUT, .shape = {1u, bytes / sizeof(std::int32_t)},
         .tensor_type = BufferTensorType::INT32, .device = device}};
 }
 
@@ -398,7 +398,7 @@ std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeServingPieceStage
     const auto &m = owner->manifest();
     require(bucketRows > 0 && bucketRows <= m.contextLimit() && rings.size() == m.stages(), "invalid serving piece bucket or drafter rings");
     for (auto *ring : rings) require(ring != nullptr, "serving piece drafter ring is null");
-    auto *capture = dynamic_cast<TensorBase *>(arena.getTensor(B::DSPARK_CONTEXT_CAPTURE));
+    auto *capture = dynamic_cast<TensorBase *>(arena.getTensor(deepseek4::DSPARK_CONTEXT_CAPTURE));
     const std::size_t captureBytes = static_cast<std::size_t>(m.window()) * m.captureWidth() * sizeof(float);
     require(capture && capture->native_type() == TensorType::FP32 && capture->transferStorageOwner() == capture && !capture->is_view() &&
         capture->gpu_data_ptr() && capture->current_device() == device && capture->size_bytes() >= captureBytes &&
@@ -429,7 +429,7 @@ std::unique_ptr<IComputeStage> DSparkCUDACommittedContext::makeServingDecodeStag
     require(maxRows > 0 && maxRows <= m.window() && maxRows <= m.contextLimit() && rings.size() == m.stages(),
         "invalid serving decode rows or drafter rings");
     for (auto *ring : rings) require(ring != nullptr, "serving decode drafter ring is null");
-    auto *capture = dynamic_cast<TensorBase *>(arena.getTensor(B::DSPARK_CONTEXT_CAPTURE));
+    auto *capture = dynamic_cast<TensorBase *>(arena.getTensor(deepseek4::DSPARK_CONTEXT_CAPTURE));
     const std::size_t captureBytes = static_cast<std::size_t>(m.window()) * m.captureWidth() * sizeof(float);
     require(capture && capture->native_type() == TensorType::FP32 && capture->transferStorageOwner() == capture && !capture->is_view() &&
         capture->gpu_data_ptr() && capture->current_device() == device && capture->size_bytes() >= captureBytes &&

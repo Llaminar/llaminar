@@ -270,7 +270,7 @@ namespace llaminar2
         TensorBase *embeddingDestination(TensorBase *ordinary_trunk) const;
         BufferId embeddingBufferId() const noexcept
         {
-            return config_.usesResidualTrunk() ? BufferId::QFN_EMBEDDING_ROWS : BufferId::HIDDEN_STATE;
+            return config_.usesResidualTrunk() ? BufferId::EMBEDDING_ROWS : BufferId::HIDDEN_STATE;
         }
 
         bool addQKNorms(

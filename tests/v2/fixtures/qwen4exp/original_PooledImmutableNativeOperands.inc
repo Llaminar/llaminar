@@ -35,7 +35,7 @@ void requireSpanDeclarations(const PooledNativeOperandSpans& spans,const PooledN
         if(!spans[i])continue;
         const auto& s=*spans[i];const auto& r=schema[i];
         if(!s.root || s.root->is_view() || s.root->transferStorageOwner()!=s.root.get() ||
-            s.buffer>=BufferId::_COUNT || s.bytes!=r.bytes || !r.alignment || s.offset%r.alignment ||
+            !isValidBufferId(s.buffer) || s.bytes!=r.bytes || !r.alignment || s.offset%r.alignment ||
             s.offset>s.root->size_bytes() || s.bytes>s.root->size_bytes()-s.offset ||
             (s.root->native_type()!=TensorType::INT8 && s.root->native_type()!=TensorType::INT32))
             throw std::invalid_argument("Pooled native operand requires its canonical exact type/role/extent");

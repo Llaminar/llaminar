@@ -23,6 +23,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace
 {
@@ -88,7 +89,7 @@ TEST(DeepSeekV4TopologyAdmission, GraphBuilderAuthenticatesResidentAndGenericRoo
     ASSERT_TRUE(builder.validateCoreActivationRoots(live));
     for (auto retired : residentRetiredRoots)
         EXPECT_FALSE(builder.validateCoreActivationRoots([&](BufferId id) { return live(id) || id == retired; }));
-    for (auto required : {BufferId::DSV4_Q, BufferId::DSV4_ATTN, BufferId::ATTN_PROJ,
+    for (auto required : {deepseek4::DSV4_Q, deepseek4::DSV4_ATTN, BufferId::ATTN_PROJ,
                           BufferId::MOE_GATE_SCRATCH, BufferId::MOE_SHARED_EXPERT_OUTPUT})
         EXPECT_FALSE(builder.validateCoreActivationRoots([&](BufferId id) { return live(id) && id != required; }));
 

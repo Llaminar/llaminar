@@ -8,6 +8,7 @@
  * to its completion join.
  */
 #include "DeepSeekV4VerifierBankPublicationStage.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
@@ -39,13 +40,13 @@ struct OriginalSlot
     TensorType type;
 };
 constexpr std::array kOriginalSlots{
-    OriginalSlot{&Layer::ring, BufferId::DSV4_RAW_RING, TensorType::INT32},
-    OriginalSlot{&Layer::compPool, BufferId::DSV4_COMP_POOL, TensorType::INT32},
-    OriginalSlot{&Layer::idxPool, BufferId::DSV4_IDX_POOL, TensorType::INT32},
-    OriginalSlot{&Layer::compKV, BufferId::DSV4_COMP_RING_KV, TensorType::FP32},
-    OriginalSlot{&Layer::compScore, BufferId::DSV4_COMP_RING_SCORE, TensorType::FP32},
-    OriginalSlot{&Layer::idxKV, BufferId::DSV4_IDX_RING_KV, TensorType::FP32},
-    OriginalSlot{&Layer::idxScore, BufferId::DSV4_IDX_RING_SCORE, TensorType::FP32},
+    OriginalSlot{&Layer::ring, deepseek4::DSV4_RAW_RING, TensorType::INT32},
+    OriginalSlot{&Layer::compPool, deepseek4::DSV4_COMP_POOL, TensorType::INT32},
+    OriginalSlot{&Layer::idxPool, deepseek4::DSV4_IDX_POOL, TensorType::INT32},
+    OriginalSlot{&Layer::compKV, deepseek4::DSV4_COMP_RING_KV, TensorType::FP32},
+    OriginalSlot{&Layer::compScore, deepseek4::DSV4_COMP_RING_SCORE, TensorType::FP32},
+    OriginalSlot{&Layer::idxKV, deepseek4::DSV4_IDX_RING_KV, TensorType::FP32},
+    OriginalSlot{&Layer::idxScore, deepseek4::DSV4_IDX_RING_SCORE, TensorType::FP32},
 };
 static_assert(kOriginalSlots.size() == static_cast<std::size_t>(Kind::Count));
 

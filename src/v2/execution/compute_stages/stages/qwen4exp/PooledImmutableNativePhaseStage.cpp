@@ -8,6 +8,7 @@
  */
 #include "PooledImmutableNativePhaseStage.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include <array>
 #include "kernels/qwen4exp/PooledImmutableNativeAliasPolicy.h"
 #include <type_traits>
@@ -16,8 +17,8 @@ namespace llaminar2 {
 namespace {
 using Roots=qwen4exp::PooledImmutableNativeRoots;
 /** @return Canonical roles are disjoint even when an owner and coordinator share one device. */
-std::array<BufferId,3> roles(bool owner){return owner?std::array{BufferId::QFN_POOLED_OWNER_CACHE,BufferId::QFN_POOLED_OWNER_FRAME,BufferId::QFN_POOLED_OWNER_NATIVE}:
-    std::array{BufferId::QFN_POOLED_COORDINATOR_POLICY,BufferId::QFN_POOLED_COORDINATOR_FRAME,BufferId::QFN_POOLED_COORDINATOR_NATIVE};}
+std::array<BufferId,3> roles(bool owner){return owner?std::array{qwen4exp::QFN_POOLED_OWNER_CACHE,qwen4exp::QFN_POOLED_OWNER_FRAME,qwen4exp::QFN_POOLED_OWNER_NATIVE}:
+    std::array{qwen4exp::QFN_POOLED_COORDINATOR_POLICY,qwen4exp::QFN_POOLED_COORDINATOR_FRAME,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE};}
 /** @return Exact original root ordering. */
 std::array<std::shared_ptr<TensorBase>,3> tensors(const Roots& roots){return {roots.cache,roots.frame,roots.native};}
 /** @brief Validate every role before registering any root, without partial replacement. */
@@ -104,11 +105,11 @@ bool PooledImmutableNativePhaseStage::supportsBackend(ComputeBackendType backend
 StageBufferContract PooledImmutableNativePhaseStage::bufferContract()const{
     requireDeclarations();auto contract=StageBufferContract::build();const auto ids=roles(std::holds_alternative<Owner>(phase_));const auto values=tensors(roots());
     for(std::size_t i=0;i<values.size();++i)if(values[i])contract.addPreallocatedInOut(ids[i],"INT8");
-    std::array<bool,static_cast<std::size_t>(BufferId::_COUNT)> declared{};
-    for(std::size_t i=0;i<values.size();++i)if(values[i])declared[static_cast<std::size_t>(ids[i])]=true;
-    for(const auto& span:inputs())if(span && !declared[static_cast<std::size_t>(span->buffer)]){
-        contract.addInput(span->buffer,span->root->native_type()==TensorType::INT8?"INT8":"INT32");declared[static_cast<std::size_t>(span->buffer)]=true;
-    }return contract;
+    std::array<bool,kCoreBufferCount+qwen4exp::kModelBufferCount> declared{};
+    for(std::size_t i=0;i<values.size();++i)if(values[i]){const auto slot=bufferIdSlotIndex(ids[i]);if(slot<declared.size())declared[slot]=true;}
+    for(const auto& span:inputs())if(span){const auto slot=bufferIdSlotIndex(span->buffer);if(slot<declared.size() && !declared[slot]){
+        contract.addInput(span->buffer,span->root->native_type()==TensorType::INT8?"INT8":"INT32");declared[slot]=true;
+    }}return contract;
 }
 StageDumpInfo PooledImmutableNativePhaseStage::buildDumpInfoImpl()const{StageDumpInfo result;result.addScalarInt("native_phase_kind",phase_.index());
     std::visit([&](const auto& value){result.addScalarInt("native_phase_action",static_cast<unsigned>(value.action));},phase_);return result;}

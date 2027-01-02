@@ -3,6 +3,7 @@
  * @brief Bind original immutable draft matrices and serial PMA operands to the resident CUDA Q/KV program.
  */
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
@@ -203,9 +204,9 @@ public:
     /** @return Explicit read and publication boundaries of the fused program. */
     StageBufferContract bufferContract() const override
     {
-        auto out = StageBufferContract::build().addInput(B::DSPARK_TRUNK, "FP32").addInput(B::DSPARK_POSITIONS, "INT32");
-        for (auto id : {B::DSPARK_HC_MIX, B::DSPARK_HC_POST, B::DSPARK_HC_COMB, B::DSPARK_NORMALIZED, B::DSPARK_QUERY_RANK,
-                 B::DSPARK_QUERY, B::DSPARK_KV}) out.addOutput(id, "FP32");
+        auto out = StageBufferContract::build().addInput(deepseek4::DSPARK_TRUNK, "FP32").addInput(deepseek4::DSPARK_POSITIONS, "INT32");
+        for (auto id : {deepseek4::DSPARK_HC_MIX, deepseek4::DSPARK_HC_POST, deepseek4::DSPARK_HC_COMB, deepseek4::DSPARK_NORMALIZED, deepseek4::DSPARK_QUERY_RANK,
+                 deepseek4::DSPARK_QUERY, deepseek4::DSPARK_KV}) out.addOutput(id, "FP32");
         for (auto *g : {&w_.mix, &w_.scale, &w_.base, &w_.norm, &w_.queryNorm, &w_.kvNorm}) out.addWeight(g);
         return out;
     }
@@ -259,12 +260,12 @@ std::array<GraphArenaStorageEntry, 5> DSparkCUDAQKVWave::declareActivations(cons
     verify(device.is_cuda() && device.is_valid() && maxRequests > 0, "activation declaration needs an admitted CUDA participant");
     const auto &g = m.block();
     const auto shape = [&](B id, int cols) -> GraphArenaStorageEntry {
-        return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
+        return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = BufferRole::SCRATCH,
             .shape = {static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests), static_cast<std::size_t>(cols)},
             .tensor_type = BufferTensorType::FP32, .device = device}};
     };
-    return {shape(B::DSPARK_HC_MIX, g.hcMix), shape(B::DSPARK_HC_POST, g.hc), shape(B::DSPARK_HC_COMB, g.hc * g.hc),
-        shape(B::DSPARK_NORMALIZED, m.hidden()), shape(B::DSPARK_QUERY_RANK, g.queryRank)};
+    return {shape(deepseek4::DSPARK_HC_MIX, g.hcMix), shape(deepseek4::DSPARK_HC_POST, g.hc), shape(deepseek4::DSPARK_HC_COMB, g.hc * g.hc),
+        shape(deepseek4::DSPARK_NORMALIZED, m.hidden()), shape(deepseek4::DSPARK_QUERY_RANK, g.queryRank)};
 }
 
 WorkspaceRequirements DSparkCUDAQKVWave::quoteWorkspace(const DeepSeekV4DrafterManifest &m, std::size_t layer, int maxRequests)

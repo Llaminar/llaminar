@@ -19,6 +19,7 @@
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "execution/compute_stages/stages/qwen4exp/PooledImmutableNativePhaseStage.h"
 #include "models/GraphTypes.h"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 #include "utils/PerfStatsCollector.h"
 #include "execution/local_execution/graph/IGraphCaptureAuxiliaryBranch.h"
 #include "execution/moe/MoEExpertOverlayExecutionPlan.h"
@@ -761,7 +762,7 @@ PooledImmutableLookupGraphEndpoints PooledImmutableRetainedParticipants::appendP
     begin[static_cast<unsigned>(PooledNativeOperand::Ids)]=std::move(ids);
     if(count)begin[static_cast<unsigned>(PooledNativeOperand::OriginalCount)]=std::move(*count);
     begin[static_cast<unsigned>(PooledNativeOperand::Admission)]=PooledNativeTensorSpan{
-        storage->roots().native,BufferId::QFN_POOLED_SOURCE_NATIVE,
+        storage->roots().native,qwen4exp::QFN_POOLED_SOURCE_NATIVE,
         declared.offsets.protocol+offsetof(ImmutableLookupDeviceState,admissionGeneration),sizeof(std::uint64_t)};
     auto endpoints=appendPooledImmutableDirectedLookupGraph(graph,arena,state_->boundary,state_->transport,std::move(code),
         {expanded,pooled_native::OriginalIdWidth::UInt64},std::move(begin),control,std::move(output),identity,outputIdentity);
@@ -817,8 +818,11 @@ void PooledImmutableRetainedParticipants::prepareOriginalOwners(){
         }
         const auto declared=std::find_if(state_->programs.begin(),state_->programs.end(),[&](const auto& program){return pooledStorageOwnerGeometry(program).coordinate==edge.coordinate;});
         if(declared==state_->programs.end())throw std::logic_error("Recurring original owner lost its admitted source program");
+        ArenaConfig owner_arena_config;
+        owner_arena_config.model_private_buffer_count=qwen4exp::kModelBufferCount;
+        owner_arena_config.model_buffer_names.assign(qwen4exp::kModelBufferNames.begin(),qwen4exp::kModelBufferNames.end());
         State::Owner owner{.original=permit,.coordinate=edge.coordinate,.program=*declared,
-            .arena=std::make_shared<BufferArena>(),.graph=std::make_shared<ComputeGraph>(),.code=std::move(code)};
+            .arena=std::make_shared<BufferArena>(owner_arena_config),.graph=std::make_shared<ComputeGraph>(),.code=std::move(code)};
         if(state_->transport->readerGeometry() && std::any_of(state_->transport->readerGeometry()->consumers().begin(),state_->transport->readerGeometry()->consumers().end(),
             [&](const auto& reader){return reader.device==permit.device();}))owner.disposition=State::ExecutionDisposition::EmbeddedParent;
         if (state_->executionPolicy && PooledImmutableParticipantExecutionPolicy::declaresExpertOwner(*state_->executionPolicy,permit) &&

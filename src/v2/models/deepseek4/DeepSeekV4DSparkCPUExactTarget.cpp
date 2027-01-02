@@ -5,6 +5,7 @@
 #include "DeepSeekV4DSparkCPUExactTarget.h"
 
 #include "DeepSeekV4AuxiliaryState.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4Graph.h"
@@ -14,6 +15,7 @@
 #include "tensors/TensorClasses.h"
 
 #include <stdexcept>
+#include <vector>
 
 namespace llaminar2::deepseek4
 {
@@ -28,7 +30,7 @@ void require(bool valid, const char *why)
 /** @brief One arena physical root declaration, reused verbatim by PMA quoting and preparation. */
 GraphArenaStorageEntry operand(BufferId role, DeviceId device, std::size_t rows, std::size_t columns, BufferTensorType type)
 {
-    return {role, {.name = bufferIdName(role), .role = BufferRole::INOUT, .shape = {rows, columns},
+    return {role, {.name = deepseek4::bufferIdName(role), .role = BufferRole::INOUT, .shape = {rows, columns},
                    .tensor_type = type, .device = device}};
 }
 
@@ -47,7 +49,7 @@ void requireOriginalBanks(const BufferArena &arena, const DeepSeekV4AuxiliarySta
             state.archiveGeometry().layers[l].ratio == pending.bankLayout().ratio(l), "foreign cache layer order or compressor ratio");
         for (const auto &bank : {layer->ring, layer->compPool, layer->idxPool, layer->compKV,
                  layer->compScore, layer->idxKV, layer->idxScore})
-            require(!bank.tensor || (bank.buffer < BufferId::_COUNT && arena.getTensor(bank.buffer) == bank.tensor),
+            require(!bank.tensor || (isValidBufferId(bank.buffer) && arena.getTensor(bank.buffer) == bank.tensor),
                 "committed cache bank is not in the original target arena");
     }
 }
@@ -73,17 +75,20 @@ DSparkCPUExactTargetStorage::DSparkCPUExactTargetStorage(const DeepSeekV4Drafter
 void DSparkCPUExactTargetStorage::requireMaterialized(const BufferArena &arena) const
 {
     require(arena.isAllocated(), "arena has not materialized its admitted physical roots");
-    std::array<const TensorBase *, static_cast<std::size_t>(BufferId::_COUNT)> owners{};
-    std::size_t seen = 0;
+    std::vector<const TensorBase *> owners(kCoreBufferCount + deepseek4::kModelBufferCount, nullptr);
     const auto check = [&](const GraphArenaStorageEntry &entry) {
+        const std::size_t slot = bufferIdSlotIndex(entry.id);
         const auto *root = dynamic_cast<const TensorBase *>(arena.getTensor(entry.id));
         const auto type = entry.descriptor.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32;
-        require(root && root->transferStorageOwner() == root && !root->is_view() && !root->isMapped() && root->raw_data() &&
-            root->home_device() == entry.descriptor.device && root->native_type() == type && root->shape() == entry.descriptor.shape,
+        require(slot < owners.size() && root && root->transferStorageOwner() == root && !root->is_view() && !root->isMapped() &&
+            root->raw_data() && root->home_device() == entry.descriptor.device && root->native_type() == type &&
+            root->shape() == entry.descriptor.shape,
             "verifier root does not match the admitted native shape and owner");
-        for (std::size_t i = 0; i < seen; ++i)
-            require(owners[i] != root && owners[i]->raw_data() != root->raw_data(), "verifier physical roots may not alias");
-        owners[seen++] = root;
+        require(owners[slot] == nullptr, "verifier physical roots may not alias");
+        for (const TensorBase *other : owners)
+            require(!other || (other != root && other->raw_data() != root->raw_data()),
+                "verifier physical roots may not alias");
+        owners[slot] = root;
     };
     for (const auto &entry : operands_) check(entry);
     for (const auto &entry : pending_->entries()) check(entry);

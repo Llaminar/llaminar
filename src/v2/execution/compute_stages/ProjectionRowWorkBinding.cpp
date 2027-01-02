@@ -48,7 +48,7 @@ ProjectionRowWorkBinding::ProjectionRowWorkBinding(ProjectionRowWorkDeclaration 
     name<<"projection_original_rows_"<<device_.to_string();
     for(const auto &source:sources) {
         if(!source.tensor||source.tensor->native_type()!=TensorType::INT32||
-           static_cast<std::size_t>(source.buffer)>=static_cast<std::size_t>(BufferId::_COUNT)||
+           !isValidBufferId(source.buffer)||
            source.frontierByteOffset%sizeof(std::int32_t)||source.liveByteOffset%sizeof(std::int32_t)||
            source.frontierByteOffset==source.liveByteOffset||
            source.frontierByteOffset>source.tensor->size_bytes()||sizeof(std::int32_t)>source.tensor->size_bytes()-source.frontierByteOffset||

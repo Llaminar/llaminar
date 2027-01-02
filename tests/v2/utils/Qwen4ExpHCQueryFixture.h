@@ -23,6 +23,7 @@
 #include <array>
 #include <deque>
 #include <stdexcept>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test
 {
 /** @brief The three main composition sites, with both block-weight roles explicit. */
@@ -39,10 +40,10 @@ struct HCQueryActivations final
           inject({static_cast<size_t>(rows),4}), blockGain({128})
     {
         buffers.current_hidden=&trunk; buffers.normalized=&mixed; buffers.attn_proj=&block;
-        buffers.extensions[BufferId::QFN_HC_NORMALIZED]=&normalized;
-        buffers.extensions[BufferId::QFN_HC_DOWN]=&down;
-        buffers.extensions[BufferId::QFN_HC_READ_LOGITS]=&logits;
-        buffers.extensions[BufferId::QFN_HC_WRITE_LOGITS]=&inject;
+        buffers.extensions[qwen4exp::QFN_HC_NORMALIZED]=&normalized;
+        buffers.extensions[qwen4exp::QFN_HC_DOWN]=&down;
+        buffers.extensions[qwen4exp::QFN_HC_READ_LOGITS]=&logits;
+        buffers.extensions[qwen4exp::QFN_HC_WRITE_LOGITS]=&inject;
         std::fill_n(blockGain.mutable_data(),blockGain.numel(),1.0f);
     }
     FP32Tensor trunk,normalized,down,logits,mixed,block,inject,blockGain;

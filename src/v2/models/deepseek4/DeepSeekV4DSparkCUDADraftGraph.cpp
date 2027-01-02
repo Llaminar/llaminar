@@ -7,6 +7,7 @@
  * advances the committed frontier or observes the draft proposal on the host.
  */
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
 #include "DeepSeekV4DSparkCUDADraftLayer.h"
@@ -79,14 +80,14 @@ private:
 
 #ifdef HAVE_CUDA
 constexpr std::array kMegaBuffers{
-    B::DSPARK_POSITIONS, B::DSPARK_BLOCK_IDS, B::DSPARK_EMBEDDING, B::DSPARK_TRUNK,
-    B::DSPARK_HC_MIX, B::DSPARK_HC_POST, B::DSPARK_HC_COMB, B::DSPARK_NORMALIZED,
-    B::DSPARK_QUERY_RANK, B::DSPARK_QUERY, B::DSPARK_KV, B::DSPARK_ATTN,
-    B::DSPARK_OUT_RANK, B::DSPARK_OUT, B::DSPARK_ROUTE_IDS, B::DSPARK_ROUTE_WEIGHTS,
-    B::DSPARK_ROUTED, B::DSPARK_SHARED, B::DSPARK_COMBINED, B::DSPARK_SHARED_GATE,
-    B::DSPARK_SHARED_UP, B::DSPARK_HEAD_MIX, B::DSPARK_HEAD_RAW, B::DSPARK_LOGITS,
-    B::DSPARK_MARKOV_W1, B::DSPARK_MARKOV_BIAS, B::DSPARK_CONF_INPUT, B::DSPARK_CONFIDENCE,
-    B::DSPARK_SUPPORT, B::DSPARK_PROPOSALS, B::DSPARK_PROBABILITY};
+    deepseek4::DSPARK_POSITIONS, deepseek4::DSPARK_BLOCK_IDS, deepseek4::DSPARK_EMBEDDING, deepseek4::DSPARK_TRUNK,
+    deepseek4::DSPARK_HC_MIX, deepseek4::DSPARK_HC_POST, deepseek4::DSPARK_HC_COMB, deepseek4::DSPARK_NORMALIZED,
+    deepseek4::DSPARK_QUERY_RANK, deepseek4::DSPARK_QUERY, deepseek4::DSPARK_KV, deepseek4::DSPARK_ATTN,
+    deepseek4::DSPARK_OUT_RANK, deepseek4::DSPARK_OUT, deepseek4::DSPARK_ROUTE_IDS, deepseek4::DSPARK_ROUTE_WEIGHTS,
+    deepseek4::DSPARK_ROUTED, deepseek4::DSPARK_SHARED, deepseek4::DSPARK_COMBINED, deepseek4::DSPARK_SHARED_GATE,
+    deepseek4::DSPARK_SHARED_UP, deepseek4::DSPARK_HEAD_MIX, deepseek4::DSPARK_HEAD_RAW, deepseek4::DSPARK_LOGITS,
+    deepseek4::DSPARK_MARKOV_W1, deepseek4::DSPARK_MARKOV_BIAS, deepseek4::DSPARK_CONF_INPUT, deepseek4::DSPARK_CONFIDENCE,
+    deepseek4::DSPARK_SUPPORT, deepseek4::DSPARK_PROPOSALS, deepseek4::DSPARK_PROBABILITY};
 
 enum MegaBufIdx : std::size_t
 {
@@ -693,7 +694,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         "invalid draft request count");
     const bool halves = owner->halves() && owner->halves()->hasDensePlanes();
     const bool splitExperts = owner->halves() && !owner->halves()->hasDensePlanes();
-    const auto stride = arena.getCols(B::DSPARK_SUPPORT);
+    const auto stride = arena.getCols(deepseek4::DSPARK_SUPPORT);
     verify(stride > 0 && stride <= static_cast<std::size_t>(g.vocab), "invalid support stride");
     const int vocabParticipants = (serving && halves) ? 2 : 1;
     for (const auto &[id, desc] : DSparkCUDADraftGraph::declareActivations(m, device, static_cast<int>(stride), requests, vocabParticipants, serving ? proposals : 0))
@@ -778,7 +779,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
                     try
                     {
                         const auto proj = ::llaminar2::cuda::prefill::prepareResidentBK64Projection(
-                            device, hd, static_cast<float *>(arena.getTensor(B::DSPARK_LOGITS)->gpu_data_ptr()));
+                            device, hd, static_cast<float *>(arena.getTensor(deepseek4::DSPARK_LOGITS)->gpu_data_ptr()));
                         megaAdmitted = proj.orderedReducer != 0 && proj.serial.count > 0;
                     }
                     catch (...)
@@ -820,13 +821,13 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
                     return false;
                 }
             };
-            auto *const qaDst = static_cast<float *>(arena.getTensor(B::DSPARK_QUERY_RANK)->gpu_data_ptr());
-            auto *const kvDst = static_cast<float *>(arena.getTensor(B::DSPARK_KV)->gpu_data_ptr());
-            auto *const qbDst = static_cast<float *>(arena.getTensor(B::DSPARK_QUERY)->gpu_data_ptr());
-            auto *const obDst = static_cast<float *>(arena.getTensor(B::DSPARK_OUT)->gpu_data_ptr());
-            auto *const sgDst = static_cast<float *>(arena.getTensor(B::DSPARK_SHARED_GATE)->gpu_data_ptr());
-            auto *const suDst = static_cast<float *>(arena.getTensor(B::DSPARK_SHARED_UP)->gpu_data_ptr());
-            auto *const sdDst = static_cast<float *>(arena.getTensor(B::DSPARK_SHARED)->gpu_data_ptr());
+            auto *const qaDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_QUERY_RANK)->gpu_data_ptr());
+            auto *const kvDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_KV)->gpu_data_ptr());
+            auto *const qbDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_QUERY)->gpu_data_ptr());
+            auto *const obDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_OUT)->gpu_data_ptr());
+            auto *const sgDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_SHARED_GATE)->gpu_data_ptr());
+            auto *const suDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_SHARED_UP)->gpu_data_ptr());
+            auto *const sdDst = static_cast<float *>(arena.getTensor(deepseek4::DSPARK_SHARED)->gpu_data_ptr());
             for (std::size_t layer = 0; layer < m.stages() && megaAdmitted; ++layer)
             {
                 megaAdmitted = isAligned16(owner->stage(layer, S::AttentionOutputA).tensor->gpu_data_ptr()) &&
@@ -914,15 +915,15 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
     const auto w = [&](G role) -> TensorBase & { return *owner->global(role).tensor; };
     const auto gain = [&](G role) { return ImmutableWeightBinding(w(role)); };
     const int rows = m.blockSize() * requests, hidden = m.hidden();
-    const auto trunk = f(B::DSPARK_TRUNK);
+    const auto trunk = f(deepseek4::DSPARK_TRUNK);
     if (halves)
         for (auto &[name, stage] : DSparkCUDADraftLayer::makeCompletion(owner, arena, split, "dspark.draft", requests)) append(name, std::move(stage));
-    const auto norm = f(B::DSPARK_NORMALIZED);
+    const auto norm = f(deepseek4::DSPARK_NORMALIZED);
     if (!halves) // makeCompletion() has the head read of a split drafter.
     {
         // The head uses only HC logits. Give it the exact whole-width view of the
         // first M*HC cells, separate from the per-layer, wider mixer publication.
-        const auto mixes = f(B::DSPARK_HEAD_MIX);
+        const auto mixes = f(deepseek4::DSPARK_HEAD_MIX);
         append("dspark.head.mix", std::make_unique<Ops>(Ops::Params{
             .device_id = device, .rows = {rows, std::nullopt},
             .operation = Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(w(G::HCHeadFn)), trunk, mixes}}));
@@ -931,7 +932,7 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
             .operation = Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = true, .normEps = m.normEps(), .hcEps = g.hcEps,
                 .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = mixes,
                 .scale = gain(G::HCHeadScale), .base = gain(G::HCHeadBase), .gain = gain(G::OutputNorm),
-                .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
+                .mixed = f(deepseek4::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
     }
     std::optional<DSparkCUDAMarkovStage::ServingEndpoints> endpoints;
     if (serving) endpoints.emplace(DSparkCUDAMarkovStage::ServingEndpoints{serving->anchor, serving->proposals, requests});
@@ -942,8 +943,8 @@ ComputeGraph DSparkCUDADraftGraph::buildGreedyGraph(std::shared_ptr<const DeepSe
         return graph;
     }
     append("dspark.head.target_lm", std::make_unique<DraftVocabularyStage>(GEMMStage::Params{
-        .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(B::DSPARK_LOGITS).tensor,
-        .m = requests > 1 ? rows : proposals, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
+        .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(deepseek4::DSPARK_LOGITS).tensor,
+        .m = requests > 1 ? rows : proposals, .n = g.vocab, .k = hidden, .a_buffer_id = deepseek4::DSPARK_NORMALIZED, .c_buffer_id = deepseek4::DSPARK_LOGITS,
         .prefill_projection_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands,
         .prepared_ref = head->prepared, .prepared_store = &store}, owner, head->tensor_owner));
     append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena, proposals, endpoints));

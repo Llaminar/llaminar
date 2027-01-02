@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 using Stage=QwenSparseAttentionStage;
@@ -28,7 +29,7 @@ QwenSparseTransactionPriorBinding freezePrior(INT32Tensor& prior,INT32Tensor& tr
     auto* observed=reinterpret_cast<qwen4exp::QwenSparsePriorTraffic*>(traffic.raw_mutable_data())+request;
     qwen4exp::cpuQwenSparseSnapshotPrior({reinterpret_cast<const qwen4exp::QwenSparseReplay*>(replay),
         accepted,record,observed,capacity,context});
-    return {Int(prior,BufferId::QFN_QSA_TRANSACTION_PRIOR,offset)};
+    return {Int(prior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR,offset)};
 }
 
 }
@@ -56,10 +57,10 @@ TEST(QwenSparseRetainedPublication, CompactCPUOriginsPreserveRequestHolesAndOrig
         const auto originalPrior=freezePrior(prior,priorTraffic,state+r*3,partial.data()+r*4*width,r,capacity,32);
         stages.push_back(std::make_unique<Stage>(Stage::Params{.device_id=DeviceId::cpu(),
             .rowCapacity=capacity,.tokenCapacity=32,.replay=originalPrior.storage,
-            .operation=Stage::RetainCandidates{Float(source,BufferId::QFN_QSA_RAW_KEY,offset),
-                Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS,offset),
-                Int(observed,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES,r*sizeof(std::uint64_t)),
-                Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),r,requests,
+            .operation=Stage::RetainCandidates{Float(source,qwen4exp::QFN_QSA_RAW_KEY,offset),
+                Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS,offset),
+                Int(observed,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES,r*sizeof(std::uint64_t)),
+                Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS,r*4*width*sizeof(float)),r,requests,
                 RequestRowOrigins::nativeWords(origins.data()),originalPrior}}));
         ASSERT_TRUE(stages.back()->hasVerifierStateCapture());
         ASSERT_TRUE(stages.back()->requiresVerifierStateCaptureForPublication());
@@ -82,7 +83,7 @@ TEST(QwenSparseRetainedPublication, CompactCPUOriginsPreserveRequestHolesAndOrig
     EXPECT_EQ(std::memcmp(partial.data()+8*width,original.data()+8*width,4*width*sizeof(float)),0);
     // No pool or native-KV storage is present in this operation's typed operands.
     for(auto &stage:stages)for(const auto &input:stage->bufferContract().inputs)
-        EXPECT_NE(input.id,BufferId::QFN_QSA_POOLED_KEYS);
+        EXPECT_NE(input.id,qwen4exp::QFN_QSA_POOLED_KEYS);
 }
 
 TEST(QwenSparseRetainedPublication, CPUPlanNamesExactWritesAndRejectsMalformedAcceptanceBeforeMutation)
@@ -97,8 +98,8 @@ TEST(QwenSparseRetainedPublication, CPUPlanNamesExactWritesAndRejectsMalformedAc
     const auto originalPrior=freezePrior(prior,priorTraffic,state,partial.data(),0,4,32);
     Stage stage({.device_id=DeviceId::cpu(),.rowCapacity=4,.tokenCapacity=32,
         .replay=originalPrior.storage,.operation=Stage::RetainCandidates{
-            Float(source,BufferId::QFN_QSA_RAW_KEY),Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),
-            Int(observed,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES),Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),
+            Float(source,qwen4exp::QFN_QSA_RAW_KEY),Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS),
+            Int(observed,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES),Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS),
             0,1,RequestRowOrigins::fixedStride(19,4),originalPrior}});
     ASSERT_TRUE(stage.execute(&context));
     const auto invalid=stage.planCPUVerifierStateRestoreRow(23);
@@ -133,10 +134,10 @@ TEST(QwenSparseRetainedPublication, CPUBatchedPublicationValidatesEveryRetainedR
             partial.data()+request*4*width,request,capacity,32);
         owners.push_back(std::make_unique<Stage>(Stage::Params{.device_id=DeviceId::cpu(),.rowCapacity=capacity,
             .tokenCapacity=32,.replay=originalPrior.storage,
-            .operation=Stage::RetainCandidates{Float(source,BufferId::QFN_QSA_RAW_KEY,offset),
-                Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS,offset),
-                Int(observed,BufferId::QFN_QSA_CANDIDATE_COPY_BYTES,request*sizeof(std::uint64_t)),
-                Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS,request*4*width*sizeof(float)),request,requests,
+            .operation=Stage::RetainCandidates{Float(source,qwen4exp::QFN_QSA_RAW_KEY,offset),
+                Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS,offset),
+                Int(observed,qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES,request*sizeof(std::uint64_t)),
+                Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS,request*4*width*sizeof(float)),request,requests,
                 RequestRowOrigins::nativeWords(origin.data()),originalPrior}}));
         ASSERT_TRUE(owners.back()->execute(&context));stages.push_back(owners.back().get());
     }
@@ -168,12 +169,12 @@ TEST(QwenSparseRetainedPublication, RejectsBorrowingAttentionObservationCounterR
     INT32Tensor replay({3}),counter({2}),prior({388});
     const auto params=[&](BufferId role) {
         return Stage::Params{.device_id=DeviceId::cpu(),.rowCapacity=4,.tokenCapacity=32,
-            .replay=Int(prior,BufferId::QFN_QSA_TRANSACTION_PRIOR),.operation=Stage::RetainCandidates{
-                Float(source,BufferId::QFN_QSA_RAW_KEY),Float(retained,BufferId::QFN_QSA_CANDIDATE_RAW_KEYS),
-                Int(counter,role),Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),
+            .replay=Int(prior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR),.operation=Stage::RetainCandidates{
+                Float(source,qwen4exp::QFN_QSA_RAW_KEY),Float(retained,qwen4exp::QFN_QSA_CANDIDATE_RAW_KEYS),
+                Int(counter,role),Float(partial,qwen4exp::QFN_QSA_PARTIAL_KEYS),
                 0,1,RequestRowOrigins::fixedStride(0,4),
-                {Int(prior,BufferId::QFN_QSA_TRANSACTION_PRIOR)}}};
+                {Int(prior,qwen4exp::QFN_QSA_TRANSACTION_PRIOR)}}};
     };
-    EXPECT_THROW(Stage(params(BufferId::QFN_QSA_OBSERVATIONS)),std::invalid_argument);
-    EXPECT_NO_THROW(Stage(params(BufferId::QFN_QSA_CANDIDATE_COPY_BYTES)));
+    EXPECT_THROW(Stage(params(qwen4exp::QFN_QSA_OBSERVATIONS)),std::invalid_argument);
+    EXPECT_NO_THROW(Stage(params(qwen4exp::QFN_QSA_CANDIDATE_COPY_BYTES)));
 }

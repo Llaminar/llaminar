@@ -9,6 +9,7 @@
 #include "Qwen4ExpSparseAttentionBuilder.h"
 #include "../GEMMStage.h"
 #include "../../../../models/GraphTypes.h"
+#include "../../../../models/qwen4exp/Qwen4ExpBufferId.h"
 #include "../../../local_execution/graph/ComputeGraph.h"
 #include "../../../local_execution/graph/GraphComposer.h"
 #include "../../../local_execution/graph/IGraphBuilder.h"
@@ -323,7 +324,7 @@ std::vector<std::string> Qwen4ExpSparseAttentionBuilder::appendRequests(ComputeG
             !b.replayReady.empty() && (!c.device.is_gpu() || !b.rowParametersReady.empty()),
             "QSA request requires an admitted independent cache slot and exact metadata producers");
         require(b.query.tensor==first.query.tensor && b.query.buffer==first.query.buffer && b.query.byteOffset==firstRow*512*sizeof(float) &&
-            b.rawKey.tensor==first.rawKey.tensor && b.rawKey.buffer==BufferId::QFN_QSA_RAW_KEY && b.rawKey.byteOffset==firstRow*128*sizeof(float),
+            b.rawKey.tensor==first.rawKey.tensor && b.rawKey.buffer==qwen4exp::QFN_QSA_RAW_KEY && b.rawKey.byteOffset==firstRow*128*sizeof(float),
             "QSA flat split GEMMs require exact shared projection output slices");
         require((p.publication==Qwen4ExpSparsePublication::DeferredVerifierAcceptance)==b.retained.has_value(),
             "QSA retained transaction bank must match its declared acceptance lifetime");

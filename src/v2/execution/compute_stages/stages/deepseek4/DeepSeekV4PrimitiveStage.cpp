@@ -8,6 +8,7 @@
  * ordinary admitted arena views.
  */
 #include "DeepSeekV4PrimitiveStage.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 #include "../PooledKVBlockForward.h"
 #include "../../../../kernels/KernelFactory.h"
 #include "../../../../tensors/Tensors.h"
@@ -52,7 +53,7 @@ void DeepSeekV4PrimitiveStage::add(ArenaBinding<Type> binding, std::size_t rows,
 {
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
     require(binding.tensor && binding.tensor->native_type() == Type, "arena operand has the wrong native scalar type");
-    require(binding.buffer < BufferId::_COUNT, "arena operand requires a canonical BufferId");
+    require(isValidBufferId(binding.buffer), "arena operand requires a canonical BufferId");
     require(rows > 0 && columns > 0 && rows <= std::numeric_limits<std::size_t>::max() / columns / 4,
             "operand geometry is empty or overflows bytes");
     const auto bytes = rows * columns * 4;
@@ -256,7 +257,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
                 const auto scratch = *a.splitDecodePartial;
                 require(device().is_cuda() && rows == 1 && !params_.rows.liveRows,
                         "split sparse attention requires a fixed single CUDA decode row");
-                require(scratch.buffer == BufferId::DSV4_ATTN_PARTIAL && scratch.tensor != a.output.tensor,
+                require(scratch.buffer == deepseek4::DSV4_ATTN_PARTIAL && scratch.tensor != a.output.tensor,
                         "split sparse attention requires its own admitted scratch root");
                 add(scratch, 1, deepseek4::deepSeekV4SparseAttentionPartialElements(sz(a.heads), sz(a.format.headDim)),
                     Access::Output, "split_decode_partial");

@@ -75,7 +75,7 @@ namespace llaminar2
         }
         if (!params_.arena_rows) return;
         const auto &count = *params_.arena_rows;
-        if (!count.owner || count.buffer >= BufferId::_COUNT ||
+        if (!count.owner || !isValidBufferId(count.buffer) ||
             count.owner->transferStorageOwner() != count.owner || count.owner->is_view() ||
             count.owner->native_type() != TensorType::INT32 ||
             count.byte_offset % alignof(std::int32_t) ||

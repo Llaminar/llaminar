@@ -18,6 +18,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test {
 namespace {
@@ -67,12 +68,12 @@ public:
 };
 /** @return Canonical single-request declaration over the original first two scalar words. */
 ProjectionRowWorkDeclaration singleDeclaration(const TensorBase &source) {
-    return {8,8192,2051,{{&source,BufferId::QFN_QSA_REPLAY,0,sizeof(std::int32_t)}}};
+    return {8,8192,2051,{{&source,qwen4exp::QFN_QSA_REPLAY,0,sizeof(std::int32_t)}}};
 }
 /** @return Arbitrary independent owners, forcing the immutable address-table layout. */
 ProjectionRowWorkDeclaration separateDeclaration(const TensorBase &first,const TensorBase &second) {
-    return {8,8192,2051,{{&first,BufferId::QFN_QSA_REPLAY,0,sizeof(std::int32_t)},
-        {&second,BufferId::QFN_QSA_TRANSACTION_PRIOR,0,sizeof(std::int32_t)}}};
+    return {8,8192,2051,{{&first,qwen4exp::QFN_QSA_REPLAY,0,sizeof(std::int32_t)},
+        {&second,qwen4exp::QFN_QSA_TRANSACTION_PRIOR,0,sizeof(std::int32_t)}}};
 }
 } // namespace
 
@@ -84,7 +85,7 @@ TEST(ProjectionRowWorkBinding, PackedOriginalAndRetainedHeadersNeedNoTableBOM) {
         ProjectionRowWorkDeclaration declaration{8,8192,2051,{}};
         for(int request=0;request<3;++request) {
             words[request*stride]=request==0?512:2048;words[request*stride+1]=request==0?0:6;
-            declaration.sources.push_back({&source,BufferId::QFN_QSA_REPLAY,
+            declaration.sources.push_back({&source,qwen4exp::QFN_QSA_REPLAY,
                 std::size_t(request*stride)*4,std::size_t(request*stride+1)*4});
         }
         ProjectionRowWorkBinding binding(declaration,DeviceId::cpu(),24);
@@ -219,7 +220,7 @@ TEST(ProjectionRowWorkBinding, SourceAndPolicyIdentityChangesButMutableWordsDoNo
         auto changed=declaration;
         if(mutation==0)changed.firstRequiredLogicalRow++;
         if(mutation==1)changed.sourceCapacity++;
-        if(mutation==2)changed.sources[0].buffer=BufferId::QFN_QSA_TRANSACTION_PRIOR;
+        if(mutation==2)changed.sources[0].buffer=qwen4exp::QFN_QSA_TRANSACTION_PRIOR;
         if(mutation==3){changed.sources[0].frontierByteOffset=8;changed.sources[0].liveByteOffset=12;}
         EXPECT_NE(ProjectionRowWorkBinding(changed,DeviceId::cpu(),8).signature(),identity);
     }

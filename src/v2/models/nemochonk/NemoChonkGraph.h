@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include "NemoChonkBufferId.h"
 #include "../common/ParticipantGraphCore.h"
 #include "../../execution/local_execution/graph/IGraphBuilder.h"
 
@@ -114,6 +115,19 @@ namespace llaminar2
             return {
                 .main_state = MTPSidecarMainStatePolicy::Preserved,
                 .shifted_row = MTPShiftedRowPublicationPolicy::TargetVerifierAuthoritative,
+            };
+        }
+
+        uint32_t modelPrivateBufferCount() const noexcept override { return nemochonk::kModelBufferCount; }
+        std::span<const char *const> modelPrivateBufferNames() const noexcept override { return nemochonk::kModelBufferNames; }
+        std::vector<BufferId> resetZeroExtensionBufferIds() const override
+        {
+            return {
+                nemochonk::NEMOCHONK_GDP_CONV_STATE,
+                nemochonk::NEMOCHONK_GDP_RECURRENCE_STATE,
+                nemochonk::NEMOCHONK_MQA_K_CACHE,
+                nemochonk::NEMOCHONK_MQA_V_CACHE,
+                nemochonk::NEMOCHONK_IDX_K_CACHE,
             };
         }
 

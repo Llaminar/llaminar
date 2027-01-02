@@ -17,6 +17,7 @@
 
 #include "../common/MoERoutedFFNService.h"
 #include "../common/ParticipantGraphCore.h"
+#include "DeepSeekV4BufferId.h"
 #include "DeepSeekV4BufferLayout.h"
 #include "../../execution/compute_stages/StageValueBindings.h"
 #include "../../execution/local_execution/graph/IGraphBuilder.h"
@@ -75,6 +76,8 @@ public:
     // =========================================================================
 
     std::string architectureName() const override { return "deepseek4"; }
+    uint32_t modelPrivateBufferCount() const noexcept override { return deepseek4::kModelBufferCount; }
+    std::span<const char *const> modelPrivateBufferNames() const noexcept override { return deepseek4::kModelBufferNames; }
     GraphSchema getSchema() const override;
     bool validateCoreActivationRoots(const std::function<bool(BufferId)> &has_root) const override;
     GraphResolverConfig getResolverConfig(int seq_len) const override;

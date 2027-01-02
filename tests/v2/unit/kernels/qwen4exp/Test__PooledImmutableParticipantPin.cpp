@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <type_traits>
 #include "PooledNativeAliasGuards.inc"
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 namespace llaminar2::test {
 namespace {
 namespace q=qwen4exp;namespace n=q::pooled_native;namespace a=q::adaptive_lookup;namespace p=a::pooled;
@@ -131,7 +132,7 @@ TEST(PooledImmutableParticipantPin, NativeAndCrossRankTransportPrerequisitesStay
             q::PooledImmutableOwnerNativePlan::fromGeometry(physical,geometry,0,701,17));
         EXPECT_FALSE(edge.capturedChannelTransport());EXPECT_THROW(edge.channelMemory(),std::invalid_argument);
         if(!edge.remote()){
-            ASSERT_TRUE(edge.incomingCount());EXPECT_EQ(edge.incomingCount()->buffer,BufferId::QFN_POOLED_COORDINATOR_NATIVE);
+            ASSERT_TRUE(edge.incomingCount());EXPECT_EQ(edge.incomingCount()->buffer,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE);
             EXPECT_EQ(edge.incomingCount()->offset,edge.commandSlice().offset+8);EXPECT_EQ(edge.invocationSource(),edge.invocationDestination());
         }
     }
@@ -196,9 +197,9 @@ TEST(PooledImmutableParticipantPin, ProductionOwnerAliasGuardChecksIngressAction
     const auto physical=declared(capacities,std::vector<PhysicalMemoryAllocatorIdentity>{{0,DeviceId::rocm(2)}},coordinator);const auto geometry=policy(physical);
     const auto owner=q::PooledImmutableOwnerNativePlan::fromGeometry(physical,geometry,0,701,17);const auto& p=owner.parameters();AliasRoots storage;const auto roots=storage.roots(owner);
     q::PooledNativeOperandSpans original{};
-    span(original,q::PooledNativeOperand::Invocation,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);
-    span(original,q::PooledNativeOperand::Records,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::OwnerCommand));
-    span(original,q::PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);
+    span(original,q::PooledNativeOperand::Invocation,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);
+    span(original,q::PooledNativeOperand::Records,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::OwnerCommand));
+    span(original,q::PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);
     q::PooledImmutableOwnerOperands inputs(n::OwnerAction::Pin,owner,original);
     EXPECT_NO_THROW(q::alias_candidate::ownerAliases(n::OwnerAction::Pin,inputs,roots,owner));
     EXPECT_THROW(q::alias_original::ownerAliases(inputs,roots,owner.parameters()),std::invalid_argument);
@@ -217,8 +218,8 @@ TEST(PooledImmutableParticipantPin, ProductionOwnerAliasGuardChecksIngressAction
         q::PooledImmutableOwnerOperands forged(n::OwnerAction::Pin,owner,changed);
         EXPECT_THROW(q::alias_candidate::ownerAliases(n::OwnerAction::Pin,forged,roots,owner),std::invalid_argument)<<defect;
     }
-    q::PooledNativeOperandSpans frontier{};span(frontier,q::PooledNativeOperand::Invocation,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);
-    span(frontier,q::PooledNativeOperand::Frontier,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,p.frame.pin_headers,sizeof(p::PinHeader));
+    q::PooledNativeOperandSpans frontier{};span(frontier,q::PooledNativeOperand::Invocation,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);
+    span(frontier,q::PooledNativeOperand::Frontier,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,p.frame.pin_headers,sizeof(p::PinHeader));
     q::PooledImmutableOwnerOperands acquire(n::OwnerAction::AcquirePins,owner,frontier);
     EXPECT_NO_THROW(q::alias_candidate::ownerAliases(n::OwnerAction::AcquirePins,acquire,roots,owner));
 }
@@ -229,8 +230,8 @@ TEST(PooledImmutableParticipantPin, ProductionCoordinatorAliasGuardChecksSharedB
     const auto physical=declared(capacities,std::vector<PhysicalMemoryAllocatorIdentity>{{0,DeviceId::rocm(2)},{0,DeviceId::rocm(3)},{0,DeviceId::rocm(4)},{0,DeviceId::rocm(5)}},coordinator);const auto geometry=policy(physical);
     const auto plan=q::PooledImmutableCoordinatorNativePlan::fromGeometry(physical,geometry,701,17);const auto& p=plan.parameters();AliasRoots storage;const auto roots=storage.roots(plan);
     q::PooledNativeOperandSpans original{};
-    span(original,q::PooledNativeOperand::Records,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.pin_commands,p.native.reply_capacity*sizeof(p::Grant));
-    span(original,q::PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_count,8);
+    span(original,q::PooledNativeOperand::Records,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.pin_commands,p.native.reply_capacity*sizeof(p::Grant));
+    span(original,q::PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_count,8);
     q::PooledImmutableCoordinatorOperands inputs(n::CoordinatorAction::AcquirePins,plan,{},original);
     EXPECT_NO_THROW(q::alias_candidate::coordinatorAliases(n::CoordinatorAction::AcquirePins,inputs,roots,plan));
     EXPECT_THROW(q::alias_original::coordinatorAliases(inputs,roots),std::invalid_argument);
@@ -245,7 +246,7 @@ TEST(PooledImmutableParticipantPin, ProductionCoordinatorAliasGuardChecksSharedB
         q::PooledImmutableCoordinatorOperands forged(n::CoordinatorAction::AcquirePins,plan,{},changed);
         EXPECT_THROW(q::alias_candidate::coordinatorAliases(n::CoordinatorAction::AcquirePins,forged,roots,plan),std::invalid_argument)<<defect;
     }
-    q::PooledNativeOperandSpans frontier{};span(frontier,q::PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_frontier,capacities.size()*sizeof(p::PinHeader));
+    q::PooledNativeOperandSpans frontier{};span(frontier,q::PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_frontier,capacities.size()*sizeof(p::PinHeader));
     q::PooledImmutableCoordinatorOperands seal(n::CoordinatorAction::SealPins,plan,{},frontier);
     EXPECT_NO_THROW(q::alias_candidate::coordinatorAliases(n::CoordinatorAction::SealPins,seal,roots,plan));
     frontier[static_cast<size_t>(q::PooledNativeOperand::Frontier)]->offset+=8;
@@ -382,7 +383,7 @@ TEST(PooledImmutableParticipantPin, FreeWaveGeometryRetainsOriginalBanksAndExact
         EXPECT_EQ(edge.source(q::PooledFreeWireRole::Plan).bytes,48u);
         EXPECT_EQ(edge.destination(q::PooledFreeWireRole::Plan).offset,o.native.header);
         EXPECT_EQ(edge.source(q::PooledFreeWireRole::Decisions).offset,c.frame.decisions);
-        EXPECT_EQ(edge.source(q::PooledFreeWireRole::Decisions).buffer,BufferId::QFN_POOLED_COORDINATOR_FRAME);
+        EXPECT_EQ(edge.source(q::PooledFreeWireRole::Decisions).buffer,qwen4exp::QFN_POOLED_COORDINATOR_FRAME);
         EXPECT_EQ(edge.decisionSlice().offset,c.native.free_slices+i*sizeof(n::DirectedSlice));
         EXPECT_EQ(edge.decisionSlice().bytes,16u);
         EXPECT_EQ(edge.destination(q::PooledFreeWireRole::Decisions).offset,o.frame.commands);
@@ -412,7 +413,7 @@ TEST(PooledImmutableParticipantPin, FreeWaveGeometryRetainsOriginalBanksAndExact
 TEST(PooledImmutableParticipantPin, FreeWaveProductionGuardChecksTransportedHeaderCountRootAndGeneration)
 {
     const PhysicalMemoryAllocatorIdentity coordinator{0,DeviceId::cuda(7)};const auto physical=declared(std::array{3u,0u},std::vector<PhysicalMemoryAllocatorIdentity>{{0,DeviceId::rocm(2)},{0,DeviceId::rocm(3)}},coordinator);const auto geometry=policy(physical);const auto owner=q::PooledImmutableOwnerNativePlan::fromGeometry(physical,geometry,0,701,17);const auto& p=owner.parameters();AliasRoots storage;const auto roots=storage.roots(owner);
-    q::PooledNativeOperandSpans spans{};span(spans,q::PooledNativeOperand::Invocation,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);span(spans,q::PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.header,48);span(spans,q::PooledNativeOperand::Records,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::AllocationDecision));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);
+    q::PooledNativeOperandSpans spans{};span(spans,q::PooledNativeOperand::Invocation,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);span(spans,q::PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.header,48);span(spans,q::PooledNativeOperand::Records,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::AllocationDecision));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);
     const auto operands=[&](auto inputs){return q::PooledImmutableOwnerOperands(n::OwnerAction::AcceptFree,owner,std::move(inputs),n::SourceCondition::Always,n::RecordLayout::TransportedAllocationPrefix);};
     const auto original=operands(spans);
         EXPECT_NO_THROW(q::alias_candidate::ownerAliases(n::OwnerAction::AcceptFree,original,roots,owner));
@@ -425,7 +426,7 @@ TEST(PooledImmutableParticipantPin, FreeWaveProductionGuardChecksTransportedHead
         if(defect==1)changed[static_cast<size_t>(q::PooledNativeOperand::RecordBytes)]->offset=p.native.progress+offsetof(n::OwnerProgress,reply_bytes);
         if(defect==2)changed[static_cast<size_t>(q::PooledNativeOperand::Records)]->offset+=8;
         if(defect==3)changed[static_cast<size_t>(q::PooledNativeOperand::Records)]->offset=p.frame.accepted_plan;
-        if(defect==4){const auto foreign=storage.root(p.native.bytes);for(auto& input:changed)if(input && input->buffer==BufferId::QFN_POOLED_OWNER_NATIVE)input->root=foreign;}
+        if(defect==4){const auto foreign=storage.root(p.native.bytes);for(auto& input:changed)if(input && input->buffer==qwen4exp::QFN_POOLED_OWNER_NATIVE)input->root=foreign;}
         const auto forged=operands(changed);
         EXPECT_THROW(q::alias_candidate::ownerAliases(n::OwnerAction::AcceptFree,forged,roots,owner),std::invalid_argument)<<defect;
     }
@@ -466,8 +467,8 @@ TEST(PooledImmutableParticipantPin, FreeWaveProductionCoordinatorGuardChecksEver
     const auto physical=declared(std::array{3u,0u},std::vector<PhysicalMemoryAllocatorIdentity>{{0,DeviceId::rocm(2)},{0,DeviceId::rocm(3)}},coordinator);const auto geometry=policy(physical);const auto plan=q::PooledImmutableCoordinatorNativePlan::fromGeometry(physical,geometry,701,17);const auto& p=plan.parameters();AliasRoots storage;const auto roots=storage.roots(plan);
     for(const auto action:{n::CoordinatorAction::PlanFree,n::CoordinatorAction::CompleteFree,n::CoordinatorAction::AcquireFree}){
         q::PooledNativeOperandSpans spans{};
-        if(action==n::CoordinatorAction::AcquireFree){span(spans,q::PooledNativeOperand::Records,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.pin_commands,p.native.reply_capacity*sizeof(p::Grant));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_count,8);}
-        else span(spans,q::PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_frontier,p.policy.participants()*40);
+        if(action==n::CoordinatorAction::AcquireFree){span(spans,q::PooledNativeOperand::Records,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.pin_commands,p.native.reply_capacity*sizeof(p::Grant));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_count,8);}
+        else span(spans,q::PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,p.native.ingress_frontier,p.policy.participants()*40);
         const auto make=[&](auto inputs){return q::PooledImmutableCoordinatorOperands(action,plan,{},std::move(inputs));};const auto inputs=make(spans);
         EXPECT_NO_THROW(q::alias_candidate::coordinatorAliases(action,inputs,roots,plan));
         EXPECT_THROW(q::alias_original::coordinatorAliases(inputs,roots),std::invalid_argument);
@@ -486,8 +487,8 @@ TEST(PooledImmutableParticipantPin, FreeWaveActualArgumentAssemblerKeepsTranspor
     const PhysicalMemoryAllocatorIdentity coordinator{0,DeviceId::cuda(7)};
     for(uint32_t capacity:{0u,3u}){
         const auto physical=declared(std::array{capacity},std::vector<PhysicalMemoryAllocatorIdentity>{{0,DeviceId::rocm(2)}},coordinator);const auto geometry=policy(physical);const auto owner=q::PooledImmutableOwnerNativePlan::fromGeometry(physical,geometry,0,701,17);const auto& p=owner.parameters();AliasRoots storage;const auto roots=storage.roots(owner);q::PooledNativeOperandSpans spans{};
-        span(spans,q::PooledNativeOperand::Invocation,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);span(spans,q::PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.header,48);
-        if(capacity){span(spans,q::PooledNativeOperand::Records,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::AllocationDecision));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);}
+        span(spans,q::PooledNativeOperand::Invocation,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);span(spans,q::PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.header,48);
+        if(capacity){span(spans,q::PooledNativeOperand::Records,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::AllocationDecision));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);}
         const auto actual=q::arguments_candidate::ownerNativeInputs(spans,n::OwnerAction::AcceptFree,n::SourceCondition::Always,n::RecordLayout::TransportedAllocationPrefix);
         EXPECT_EQ(actual.record_layout,n::RecordLayout::TransportedAllocationPrefix);EXPECT_EQ(actual.record_origin,0u);EXPECT_EQ(actual.record_capacity,0u);EXPECT_EQ(actual.allocation_slice,nullptr);
         EXPECT_EQ(actual.records,capacity?static_cast<const std::byte*>(roots.frame->raw_data())+p.frame.commands:nullptr);EXPECT_EQ(actual.record_bytes,capacity?reinterpret_cast<const uint64_t*>(static_cast<const std::byte*>(roots.native->raw_data())+p.native.ingress+48):nullptr);
@@ -497,9 +498,9 @@ TEST(PooledImmutableParticipantPin, FreeWaveActualArgumentAssemblerKeepsTranspor
             // directed coordinates for this new counted transport mode.
             const auto original=q::arguments_original::ownerNativeInputs(spans,n::OwnerAction::AcceptFree,n::SourceCondition::Always,n::RecordLayout::TransportedAllocationPrefix);EXPECT_NE(original.record_capacity,0u);
             const auto coordinatorPlan=q::PooledImmutableCoordinatorNativePlan::fromGeometry(physical,geometry,701,17);const auto coordinatorRoots=storage.roots(coordinatorPlan);const auto& c=coordinatorPlan.parameters();auto directedSpans=spans;directedSpans[static_cast<size_t>(q::PooledNativeOperand::RecordBytes)].reset();
-            span(directedSpans,q::PooledNativeOperand::Frontier,coordinatorRoots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_headers,48);
-            span(directedSpans,q::PooledNativeOperand::Records,coordinatorRoots.frame,BufferId::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,p.owner.maximumUnique()*sizeof(p::AllocationDecision));
-            span(directedSpans,q::PooledNativeOperand::AllocationSlice,coordinatorRoots.native,BufferId::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_slices,16);
+            span(directedSpans,q::PooledNativeOperand::Frontier,coordinatorRoots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_headers,48);
+            span(directedSpans,q::PooledNativeOperand::Records,coordinatorRoots.frame,qwen4exp::QFN_POOLED_COORDINATOR_FRAME,c.frame.decisions,p.owner.maximumUnique()*sizeof(p::AllocationDecision));
+            span(directedSpans,q::PooledNativeOperand::AllocationSlice,coordinatorRoots.native,qwen4exp::QFN_POOLED_COORDINATOR_NATIVE,c.native.free_slices,16);
             const q::PooledImmutableOwnerOperands declaredDirected(n::OwnerAction::AcceptFree,owner,directedSpans,n::SourceCondition::Always,n::RecordLayout::DirectedAllocationBank);
             const auto directed=q::arguments_candidate::ownerNativeInputs(declaredDirected.spans(),n::OwnerAction::AcceptFree,n::SourceCondition::Always,n::RecordLayout::DirectedAllocationBank);EXPECT_EQ(directed.record_origin,c.frame.decisions);EXPECT_EQ(directed.record_capacity,p.owner.maximumUnique()*sizeof(p::AllocationDecision));EXPECT_NE(directed.allocation_slice,nullptr);
         }
@@ -536,7 +537,7 @@ TEST(PooledImmutableParticipantPin, VictimWaveGeometryPreservesOriginalSuffixAnd
 TEST(PooledImmutableParticipantPin, VictimWaveActualGuardAndAssemblerKeepOriginalCountHeaderAndC0)
 {
     const PhysicalMemoryAllocatorIdentity coordinator{0,DeviceId::cuda(7)};for(uint32_t capacity:{0u,3u}){const auto physical=declared(std::array{capacity},std::vector<PhysicalMemoryAllocatorIdentity>{{0,DeviceId::rocm(2)}},coordinator);const auto geometry=policy(physical);const auto owner=q::PooledImmutableOwnerNativePlan::fromGeometry(physical,geometry,0,701,17);const auto& p=owner.parameters();AliasRoots storage;const auto roots=storage.roots(owner);q::PooledNativeOperandSpans spans{};
-        span(spans,q::PooledNativeOperand::Invocation,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);span(spans,q::PooledNativeOperand::Frontier,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.header,48);if(capacity){span(spans,q::PooledNativeOperand::Records,roots.frame,BufferId::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::AllocationDecision));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,BufferId::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);}
+        span(spans,q::PooledNativeOperand::Invocation,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress,48);span(spans,q::PooledNativeOperand::Frontier,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.header,48);if(capacity){span(spans,q::PooledNativeOperand::Records,roots.frame,qwen4exp::QFN_POOLED_OWNER_FRAME,p.frame.commands,p.native.reply_capacity*sizeof(p::AllocationDecision));span(spans,q::PooledNativeOperand::RecordBytes,roots.native,qwen4exp::QFN_POOLED_OWNER_NATIVE,p.native.ingress+48,8);}
         const q::PooledImmutableOwnerOperands inputs(n::OwnerAction::AcceptVictim,owner,spans,n::SourceCondition::Always,n::RecordLayout::TransportedAllocationPrefix);
     EXPECT_NO_THROW(q::alias_candidate::ownerAliases(n::OwnerAction::AcceptVictim,inputs,roots,owner));
     EXPECT_THROW(q::alias_original::ownerAliases(inputs,roots,owner.parameters()),std::invalid_argument);const auto actual=q::arguments_candidate::ownerNativeInputs(spans,n::OwnerAction::AcceptVictim,n::SourceCondition::Always,n::RecordLayout::TransportedAllocationPrefix);

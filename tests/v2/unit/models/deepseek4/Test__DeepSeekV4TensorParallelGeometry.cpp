@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 using namespace llaminar2;
 
@@ -152,7 +153,7 @@ TEST(DeepSeekV4TensorParallelGeometry, TerminalTrunkBorrowFitsEachReleaseTP2Quer
     const auto model = releaseGeometry();
     const auto tp = DeepSeekV4TensorParallelGeometry::partition(model, 2);
     using Borrow = DeepSeekV4TerminalTrunkBorrow;
-    EXPECT_EQ(Borrow::owner, BufferId::DSV4_Q);
+    EXPECT_EQ(Borrow::owner, deepseek4::DSV4_Q);
     const auto words = Borrow::words(4, 4096);
     for (const size_t rows : {64u, 2560u, 4096u})
         for (int rank = 0; rank < tp.participants(); ++rank)

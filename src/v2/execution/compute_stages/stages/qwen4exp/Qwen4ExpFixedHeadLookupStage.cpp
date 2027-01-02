@@ -24,7 +24,7 @@ std::array<TensorBase *,7> roots(const Qwen4ExpFixedHeadLookupStage::Frame &f) {
 }
 /** @brief Validate exact typed subview extent without resolving cold device pointers. */
 template<TensorType Type> void binding(Qwen4ExpArenaBinding<Type> b,std::size_t bytes,std::size_t alignment) {
-    require(b.tensor && b.buffer<BufferId::_COUNT && b.tensor->native_type()==Type &&
+    require(b.tensor && isValidBufferId(b.buffer) && b.tensor->native_type()==Type &&
         b.tensor->transferStorageOwner()==b.tensor && !b.tensor->is_view() &&
         b.byteOffset%alignment==0 && b.byteOffset<=b.tensor->size_bytes() && bytes<=b.tensor->size_bytes()-b.byteOffset,
         "Fixed-head lookup requires exact canonical typed arena subviews");

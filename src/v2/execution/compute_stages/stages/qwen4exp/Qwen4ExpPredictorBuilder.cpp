@@ -14,6 +14,7 @@
 #include "../../ComputeStageFactory.h"
 #include "../../../../memory/BufferArena.h"
 #include "../../../../models/GraphTypes.h"
+#include "../../../../models/qwen4exp/Qwen4ExpBufferId.h"
 #include "../../../../tensors/TensorClasses.h"
 #include "../../../../execution/local_execution/graph/ComputeGraph.h"
 #include <cmath>
@@ -132,7 +133,7 @@ ActivationBuffers Qwen4ExpPredictorBuilder::activationBuffers(BufferArena &arena
         {BufferId::GATE_PROJ,BufferId::MTP_GATE_PROJ},{BufferId::UP_PROJ,BufferId::MTP_UP_PROJ},{BufferId::FFN_OUTPUT,BufferId::MTP_FFN_OUTPUT}};
     if(output.k_full_prefill)result.K_full_prefill=require(output.k_full_prefill,BufferId::MTP_K_FULL_PREFILL);
     if(output.v_full_prefill)result.V_full_prefill=require(output.v_full_prefill,BufferId::MTP_V_FULL_PREFILL);
-    for (const auto id:{BufferId::QFN_HC_NORMALIZED,BufferId::QFN_HC_DOWN,BufferId::QFN_HC_READ_LOGITS,BufferId::QFN_HC_WRITE_LOGITS})
+    for (const auto id:{qwen4exp::QFN_HC_NORMALIZED,qwen4exp::QFN_HC_DOWN,qwen4exp::QFN_HC_READ_LOGITS,qwen4exp::QFN_HC_WRITE_LOGITS})
         result.extensions.emplace(id,buffer(arena,id,device).tensor);
     if (!kv_only) {
         (void)require(output.hidden,BufferId::MTP_HIDDEN);
@@ -263,11 +264,11 @@ std::string Qwen4ExpPredictorBuilder::appendHeadRead(ComputeGraph &graph,BufferA
     if (head.inject || !head.down || !head.up || head.down->identity.layer!=c.layer.source().sourceLayer() ||
         head.up->identity.layer!=c.layer.source().sourceLayer())
         throw std::invalid_argument("Dense0 terminal HC head requires its dedicated immutable source48 read-only weights");
-    const auto down=buffer(arena,BufferId::QFN_HC_DOWN,c.device);
+    const auto down=buffer(arena,qwen4exp::QFN_HC_DOWN,c.device);
     return Qwen4ExpHyperconnectionBuilder::appendFinalRead(graph,hcContext(c),
         {norm,Qwen4ExpPreparedProjection(*head.down,store,c.device),Qwen4ExpPreparedProjection(*head.up,store,c.device)},
-        {buffer(arena,BufferId::MTP_HIDDEN,c.device),buffer(arena,BufferId::QFN_HC_NORMALIZED,c.device),
-         down,down,buffer(arena,BufferId::QFN_HC_READ_LOGITS,c.device),buffer(arena,BufferId::MTP_NORM_EMBEDDING,c.device)},
+        {buffer(arena,BufferId::MTP_HIDDEN,c.device),buffer(arena,qwen4exp::QFN_HC_NORMALIZED,c.device),
+         down,down,buffer(arena,qwen4exp::QFN_HC_READ_LOGITS,c.device),buffer(arena,BufferId::MTP_NORM_EMBEDDING,c.device)},
         {trunk_ready});
 }
 } // namespace llaminar2

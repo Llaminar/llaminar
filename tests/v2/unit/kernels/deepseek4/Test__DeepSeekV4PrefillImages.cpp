@@ -33,6 +33,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::deepseek4
 {
@@ -41,22 +42,22 @@ namespace llaminar2::deepseek4
 TEST(DeepSeekV4PrefillImages, ColdFusedWoRetainsSparseWrite)
 {
     using B = BufferId;
-    auto region = StageBufferContract::build().addOutput(B::DSV4_Q).addOutput(B::K_PROJ);
+    auto region = StageBufferContract::build().addOutput(deepseek4::DSV4_Q).addOutput(B::K_PROJ);
     GraphArenaDependencyTracker external;
     (void)external.observeStage(region);
     appendResidentAttentionStage(region, external, StageBufferContract::build()
-        .addInput(B::DSV4_Q).addInput(B::K_PROJ).addInput(B::DSV4_RAW_RING)
-        .addOutput(B::DSV4_ATTN, "FP32"));
+        .addInput(deepseek4::DSV4_Q).addInput(B::K_PROJ).addInput(deepseek4::DSV4_RAW_RING)
+        .addOutput(deepseek4::DSV4_ATTN, "FP32"));
     appendResidentAttentionStage(region, external, StageBufferContract::build()
-        .addInput(B::DSV4_ATTN).addInput(B::K_PROJ).addPreallocatedOutput(B::DSV4_RAW_RING)
-        .addOutput(B::DSV4_OA).addOutput(B::ATTN_PROJ));
+        .addInput(deepseek4::DSV4_ATTN).addInput(B::K_PROJ).addPreallocatedOutput(deepseek4::DSV4_RAW_RING)
+        .addOutput(deepseek4::DSV4_OA).addOutput(B::ATTN_PROJ));
     const auto reads = region.allArenaReads();
     ASSERT_EQ(reads.size(), 1u);
-    EXPECT_EQ(reads.front().id, B::DSV4_RAW_RING);
+    EXPECT_EQ(reads.front().id, deepseek4::DSV4_RAW_RING);
     const auto writes = region.writesRequiringPrepare();
     ASSERT_EQ(writes.size(), 5u);
-    EXPECT_EQ(std::count_if(writes.begin(), writes.end(), [](const auto &w) { return w.id == B::DSV4_ATTN; }), 1);
-    EXPECT_EQ(writes[2].id, B::DSV4_ATTN);
+    EXPECT_EQ(std::count_if(writes.begin(), writes.end(), [](const auto &w) { return w.id == deepseek4::DSV4_ATTN; }), 1);
+    EXPECT_EQ(writes[2].id, deepseek4::DSV4_ATTN);
     EXPECT_EQ(writes[2].access, BufferAccess::WRITE);
     EXPECT_STREQ(writes[2].dtype, "FP32"); // Storage type, not the internal tile encoding.
 }
@@ -144,7 +145,7 @@ TEST(DeepSeekV4PrefillImages, ColdCohortSignaturePrecedesSlotLease)
     float bank[2][96]{}, weights[3]{};
     std::int32_t owners[3]{};
     const PriorFFN prior{
-        {4, 32, {block, B::ATTN_PROJ}, {post, B::DSV4_HC_POST}, {comb, B::DSV4_HC_COMB},
+        {4, 32, {block, B::ATTN_PROJ}, {post, deepseek4::DSV4_HC_POST}, {comb, deepseek4::DSV4_HC_COMB},
             {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}, std::nullopt,
         CohortRouteSource{.tp = nullptr, .participant = 0, .root = 0, .channel = CohortRouteChannel::PeerPush,
             .exchange = {}, .rows = 1, .width = 32, .topK = 3, .slots = &slots,
@@ -239,8 +240,8 @@ TEST(DeepSeekV4PrefillImages, MappedPriorFFN)
         StageRows owner{rows, std::nullopt};
         if (rows > 1) owner.liveRows = NativeIntInput{device, counts, 1};
         const RowExtent expected{rows, rows > 1 ? counts : nullptr};
-        Stage::HCWrite write{copies, width, {sum, B::ATTN_PROJ}, {post, B::DSV4_HC_POST},
-            {comb, B::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}};
+        Stage::HCWrite write{copies, width, {sum, B::ATTN_PROJ}, {post, deepseek4::DSV4_HC_POST},
+            {comb, deepseek4::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}};
         const auto hc = [&] {
             return std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = owner, .operation = write});
         };
@@ -312,8 +313,8 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
         if (counted) owner.liveRows = NativeIntInput{device, &count, 1};
         const auto write = [&] {
             return std::make_unique<Stage>(Stage::Params{.device_id = device, .rows = owner,
-                .operation = Stage::HCWrite{copies, width, {sum, B::ATTN_PROJ}, {post, B::DSV4_HC_POST},
-                    {comb, B::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}});
+                .operation = Stage::HCWrite{copies, width, {sum, B::ATTN_PROJ}, {post, deepseek4::DSV4_HC_POST},
+                    {comb, deepseek4::DSV4_HC_COMB}, {trunk, B::HIDDEN_STATE}, {trunk, B::HIDDEN_STATE}}});
         };
         ComputeGraph graph;
         GraphComposer composer(graph);
@@ -350,23 +351,23 @@ TEST(DeepSeekV4PrefillImages, TerminalHeadRegion)
             p.input = &trunk; p.output = &selected; p.seq_len = rows; p.d_model = stride;
             p.device_id = device; p.request_sequence_length_device = &count;
             p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
-            p.input_buffer_id = B::HIDDEN_STATE; p.output_buffer_id = B::DSV4_Q;
+            p.input_buffer_id = B::HIDDEN_STATE; p.output_buffer_id = deepseek4::DSV4_Q;
             p.output_layout = HiddenStateRowSelectStage::Params::OutputLayout::BorrowedWordPrefix;
             source = composer.add({"select", std::make_unique<HiddenStateRowSelectStage>(p), device, {prior}});
         }
         auto &input = compact ? selected : trunk;
-        const auto id = compact ? B::DSV4_Q : B::HIDDEN_STATE;
+        const auto id = compact ? deepseek4::DSV4_Q : B::HIDDEN_STATE;
         GEMMStage::Params p;
         p.device_id = device; p.A = &input; p.B = &fn; p.C = &mixes;
         p.m = compact ? 1 : rows; p.n = copies; p.k = stride;
-        p.a_buffer_id = id; p.c_buffer_id = B::DSV4_HC_MIXES;
+        p.a_buffer_id = id; p.c_buffer_id = deepseek4::DSV4_HC_MIXES;
         p.prepared_ref = PreparedWeightRef{{97}, 1, PreparedWeightKind::CudaInt8PackedGemm, device};
         p.prepared_store = &store;
         if (counted && !compact && mixer != Mixer::MissingCount) p.prefill_live_rows = range;
         if (p.m > 1 && mixer != Mixer::ForeignArithmetic)
             p.prefill_projection_arithmetic = PrefillProjectionArithmetic::MInvariantFixedOrder;
         const auto mix = composer.add({"mix", std::make_unique<GEMMStage>(p), device, {source}});
-        Stage::HCRead read{copies, width, true, 1e-6f, 1e-6f, 1e-6f, 20, {input, id}, {mixes, B::DSV4_HC_MIXES},
+        Stage::HCRead read{copies, width, true, 1e-6f, 1e-6f, 1e-6f, 20, {input, id}, {mixes, deepseek4::DSV4_HC_MIXES},
             ImmutableWeightBinding(scale), ImmutableWeightBinding(base), ImmutableWeightBinding(gain), std::nullopt,
             {output, compact ? B::LM_HEAD_INPUT_ROW : B::NORMALIZED}, std::nullopt, std::nullopt};
         const auto head = composer.add({"head", std::make_unique<Stage>(Stage::Params{.device_id = device,
@@ -728,9 +729,9 @@ TEST(DeepSeekV4PrefillImages, CompressorCaptureIdentifiesIndexerStorage)
             .operation = Stage::CompressorStore{
                 CompressorGeometry{4, width, 16, CompressedStream::Indexer, 0, storage},
                 IntInput{IntBinding{positions, BufferId::REQUEST_POSITION_IDS}},
-                FloatBinding{kv, BufferId::DSV4_IDX_KV}, FloatBinding{score, BufferId::DSV4_IDX_SCORE},
-                ImmutableWeightBinding{ape}, FloatBinding{ringKV, BufferId::DSV4_IDX_RING_KV},
-                FloatBinding{ringScore, BufferId::DSV4_IDX_RING_SCORE}}});
+                FloatBinding{kv, deepseek4::DSV4_IDX_KV}, FloatBinding{score, deepseek4::DSV4_IDX_SCORE},
+                ImmutableWeightBinding{ape}, FloatBinding{ringKV, deepseek4::DSV4_IDX_RING_KV},
+                FloatBinding{ringScore, deepseek4::DSV4_IDX_RING_SCORE}}});
         return stage.graphCaptureVariantSignature();
     };
     const auto original = signature(IndexerStorage::MXFP4);

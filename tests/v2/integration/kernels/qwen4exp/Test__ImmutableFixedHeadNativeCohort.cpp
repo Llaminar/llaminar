@@ -53,6 +53,7 @@
 #include <vector>
 #include <thread>
 #include <unistd.h>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 using namespace llaminar2;
 using namespace llaminar2::qwen4exp;
@@ -235,13 +236,13 @@ std::vector<Role> roles(int capacity,int degree) {
     require(packet%4==0,"Native source packet must have exact INT32 backing");
     return {{BufferId::PREFILL_CHUNK_GEOMETRY,1,1,"INT32"},
         {BufferId::MTP_GENERATION_CONTROL,1,sampling_math::kDeviceGenerationControlCount,"INT32"},
-        {BufferId::QFN_NGRAM_ROW_IDS,static_cast<std::size_t>(capacity),32,"INT32"},
-        {BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER,1,2,"INT32"},
-        {BufferId::QFN_NGRAM_SHARD_HEADERS,static_cast<std::size_t>(degree),2,"INT32"},
-        {BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS,1,1,"INT32"},
-        {BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,1,packet/4,"INT32"},
-        {BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE,1,packet*degree/4,"INT32"},
-        {BufferId::QFN_PLE_EMBEDDING,static_cast<std::size_t>(capacity),16*NativeFile::width,"FP32"}};
+        {qwen4exp::QFN_NGRAM_ROW_IDS,static_cast<std::size_t>(capacity),32,"INT32"},
+        {qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER,1,2,"INT32"},
+        {qwen4exp::QFN_NGRAM_SHARD_HEADERS,static_cast<std::size_t>(degree),2,"INT32"},
+        {qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS,1,1,"INT32"},
+        {qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,1,packet/4,"INT32"},
+        {qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE,1,packet*degree/4,"INT32"},
+        {qwen4exp::QFN_PLE_EMBEDDING,static_cast<std::size_t>(capacity),16*NativeFile::width,"FP32"}};
 }
 /** @brief Price the same registered component roles. @param capacity Physical token rows. @param degree Actual native cohort degree. @return Exact backing bytes, never communication extent. */
 std::size_t arenaBytes(int capacity,int degree){std::size_t bytes=0;for(const auto &r:roles(capacity,degree))bytes+=r.rows*r.columns*4;return bytes;}
@@ -328,9 +329,9 @@ void proveOnOriginalRank(const std::vector<DeviceId> &devices,HostFailureInjecti
                 for(const auto &r:roles(capacity,degree))require(arena.registerBuffer(r.id,r.rows,r.columns,r.type,device),"Register component role");require(arena.allocate(),"Allocate component arena");
                 SetupStreamRetirement setupRetirement(worker,*tp,stream,observations[participant]);
                 for(const auto &r:roles(capacity,degree)){auto *t=arena.getTensor(r.id);std::memset(t->raw_mutable_data(),0,t->size_bytes());
-                    if(r.id==BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE)std::memset(t->raw_mutable_data(),0xa7,t->size_bytes());
-                    if(r.id==BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE)std::memset(t->raw_mutable_data(),0x6d,t->size_bytes());
-                    if(r.id==BufferId::QFN_PLE_EMBEDDING)std::fill_n(static_cast<float *>(t->raw_mutable_data()),t->numel(),-12345.F);
+                    if(r.id==qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE)std::memset(t->raw_mutable_data(),0xa7,t->size_bytes());
+                    if(r.id==qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE)std::memset(t->raw_mutable_data(),0x6d,t->size_bytes());
+                    if(r.id==qwen4exp::QFN_PLE_EMBEDDING)std::fill_n(static_cast<float *>(t->raw_mutable_data()),t->numel(),-12345.F);
                     TransferEngine::prepareDeviceInput(t,device,stream);TransferEngine::requireDeviceInput(t,device,stream);
                     if(injection==HostFailureInjection::DuringArenaUpload && capacity==1 && r.id==BufferId::PREFILL_CHUNK_GEOMETRY) {
                         // Both first H2D enqueues have real owners before the
@@ -346,9 +347,9 @@ void proveOnOriginalRank(const std::vector<DeviceId> &devices,HostFailureInjecti
                     }
                 }
                 const auto tensor=[&](BufferId id){return arena.getSharedTensor(id).get();};
-                auto *count=tensor(BufferId::PREFILL_CHUNK_GEOMETRY),*ids=tensor(BufferId::QFN_NGRAM_ROW_IDS),*header=tensor(BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER),
-                    *headers=tensor(BufferId::QFN_NGRAM_SHARD_HEADERS),*transport=tensor(BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS),
-                    *packet=tensor(BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE),*gathered=tensor(BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE),*output=tensor(BufferId::QFN_PLE_EMBEDDING),*control=tensor(BufferId::MTP_GENERATION_CONTROL);
+                auto *count=tensor(BufferId::PREFILL_CHUNK_GEOMETRY),*ids=tensor(qwen4exp::QFN_NGRAM_ROW_IDS),*header=tensor(qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER),
+                    *headers=tensor(qwen4exp::QFN_NGRAM_SHARD_HEADERS),*transport=tensor(qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS),
+                    *packet=tensor(qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE),*gathered=tensor(qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE),*output=tensor(qwen4exp::QFN_PLE_EMBEDDING),*control=tensor(BufferId::MTP_GENERATION_CONTROL);
                 const auto binding=DeviceGenerationControlBinding::admit(arena,device,0);
                 const auto headerReceipt=DeviceGenerationCollectiveReceipt::fixedHead(binding,DeviceGenerationCollectiveReceiptKind::FixedHeadHeader,capacity,16/degree,NativeFile::rowBytes);
                 const auto payloadReceipt=DeviceGenerationCollectiveReceipt::fixedHead(binding,DeviceGenerationCollectiveReceiptKind::FixedHeadPayload,capacity,16/degree,NativeFile::rowBytes);
@@ -374,10 +375,10 @@ void proveOnOriginalRank(const std::vector<DeviceId> &devices,HostFailureInjecti
                     args.transportRows!=args.tokenRows.countOwner(),"Transport extent replaced the original logical request authority");
                 std::vector<std::unique_ptr<IComputeStage>> nodes;
                 nodes.push_back(std::make_unique<KernelNode>(device,KernelNode::Op::Local,*kernels,args,"validate_local",std::vector{ids,count,control},std::vector{header,transport,control}));
-                nodes.push_back(std::make_unique<NativeAllGatherStage>(NativeAllGatherStage::Params{.device_id=device,.tp_ctx=tp.get(),.local_input=header,.rank_major_output=headers,.bytes_per_participant=sizeof(FixedHeadValidationHeader),.participant=participant,.stage_name="fixed_header_allgather",.input_buffer_id=BufferId::QFN_NGRAM_SHARD_LOCAL_HEADER,.output_buffer_id=BufferId::QFN_NGRAM_SHARD_HEADERS,.arena_rows=NativeAllGatherStage::ArenaRows{transport,BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS,0,1,sizeof(FixedHeadValidationHeader)},.payload_receipt=headerReceipt}));
+                nodes.push_back(std::make_unique<NativeAllGatherStage>(NativeAllGatherStage::Params{.device_id=device,.tp_ctx=tp.get(),.local_input=header,.rank_major_output=headers,.bytes_per_participant=sizeof(FixedHeadValidationHeader),.participant=participant,.stage_name="fixed_header_allgather",.input_buffer_id=qwen4exp::QFN_NGRAM_SHARD_LOCAL_HEADER,.output_buffer_id=qwen4exp::QFN_NGRAM_SHARD_HEADERS,.arena_rows=NativeAllGatherStage::ArenaRows{transport,qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS,0,1,sizeof(FixedHeadValidationHeader)},.payload_receipt=headerReceipt}));
                 nodes.push_back(std::make_unique<KernelNode>(device,KernelNode::Op::Consensus,*kernels,args,"consensus",std::vector{headers,count,control},std::vector{transport,control}));
                 nodes.push_back(std::make_unique<KernelNode>(device,KernelNode::Op::Pack,*kernels,args,"pack_native",std::vector{ids,count,control,transport},std::vector{packet,control}));
-                nodes.push_back(std::make_unique<NativeAllGatherStage>(NativeAllGatherStage::Params{.device_id=device,.tp_ctx=tp.get(),.local_input=packet,.rank_major_output=gathered,.bytes_per_participant=packetBytes,.participant=participant,.stage_name="fixed_payload_allgather",.input_buffer_id=BufferId::QFN_NGRAM_SHARD_LOCAL_NATIVE,.output_buffer_id=BufferId::QFN_NGRAM_SHARD_GATHERED_NATIVE,.arena_rows=NativeAllGatherStage::ArenaRows{transport,BufferId::QFN_NGRAM_SHARD_TRANSPORT_ROWS,0,capacity,static_cast<std::size_t>(frozen.heads())*NativeFile::rowBytes},.payload_receipt=payloadReceipt}));
+                nodes.push_back(std::make_unique<NativeAllGatherStage>(NativeAllGatherStage::Params{.device_id=device,.tp_ctx=tp.get(),.local_input=packet,.rank_major_output=gathered,.bytes_per_participant=packetBytes,.participant=participant,.stage_name="fixed_payload_allgather",.input_buffer_id=qwen4exp::QFN_NGRAM_SHARD_LOCAL_NATIVE,.output_buffer_id=qwen4exp::QFN_NGRAM_SHARD_GATHERED_NATIVE,.arena_rows=NativeAllGatherStage::ArenaRows{transport,qwen4exp::QFN_NGRAM_SHARD_TRANSPORT_ROWS,0,capacity,static_cast<std::size_t>(frozen.heads())*NativeFile::rowBytes},.payload_receipt=payloadReceipt}));
                 nodes.push_back(std::make_unique<KernelNode>(device,KernelNode::Op::Decode,*kernels,args,"decode",std::vector{ids,count,control,header,headers,transport,packet,gathered},std::vector{output,control}));
                 std::vector<GraphCaptureDependencyLedger::StagePlan> plans;
                 const std::array<std::vector<TensorBase *>,6> inputs{std::vector{ids,count,control},std::vector{header,transport,control},std::vector{headers,count,control},std::vector{ids,count,control,transport},std::vector{packet,transport,control},std::vector{ids,count,control,header,headers,transport,packet,gathered}};

@@ -31,6 +31,7 @@
 #include <array>
 #include <set>
 #include <limits>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 
 namespace llaminar2::test
 {
@@ -386,7 +387,7 @@ TEST(Qwen4ExpBufferLayout, Phase33EstimatorAndAllocatorAdaptersAgree)
     const auto profile=ModelMemoryProfile::fromGGUF(directory);
     ASSERT_TRUE(profile.flash_next.has_value());
     const auto inventory=qwen4ExpBufferDeclarations();
-    const auto spec=std::find_if(inventory.begin(),inventory.end(),[](const auto& d){return d.id==BufferId::QFN_QSA_PARTIALS;});
+    const auto spec=std::find_if(inventory.begin(),inventory.end(),[](const auto& d){return d.id==qwen4exp::QFN_QSA_PARTIALS;});
     ASSERT_NE(spec,inventory.end());
     for(const auto [flat,retained]:{std::pair{1,0},std::pair{1,16},std::pair{512,16}}) {
         SCOPED_TRACE(flat);

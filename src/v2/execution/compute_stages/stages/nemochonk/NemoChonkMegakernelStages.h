@@ -18,6 +18,7 @@
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #include "kernels/nemochonk/NemoChonkMegakernelABI.h"
 #include "loaders/PreparedWeightStore.h"
+#include "models/nemochonk/NemoChonkBufferId.h"
 #include "tensors/Tensors.h"
 
 #include <cstdint>
@@ -228,7 +229,7 @@ namespace llaminar2
             NemoChonkPrevEpilogueParams prev_epilogue{};
 
             TensorBase *streams = nullptr;
-            BufferId streams_buffer_id = BufferId::NEMOCHONK_STREAMS;
+            BufferId streams_buffer_id = nemochonk::NEMOCHONK_STREAMS;
             TensorBase *shortcut_out = nullptr;
             TensorBase *mixer_out = nullptr;
             TensorBase *scratch = nullptr;
@@ -371,11 +372,11 @@ namespace llaminar2
             PreparedWeightStore *prepared_store = nullptr;
 
             TensorBase *streams = nullptr;
-            BufferId streams_buffer_id = BufferId::NEMOCHONK_STREAMS;
+            BufferId streams_buffer_id = nemochonk::NEMOCHONK_STREAMS;
             TensorBase *attn_out = nullptr;
             TensorBase *shortcut_in = nullptr;
             TensorBase *output_buf = nullptr;
-            BufferId output_buf_id = BufferId::NEMOCHONK_MOE_FUSED_AR;
+            BufferId output_buf_id = nemochonk::NEMOCHONK_MOE_FUSED_AR;
             TensorBase *scratch = nullptr;
             /// Zeroed 16-word cooperative grid barrier owned by this stage, bound by NemoChonkStageResidency (GPU only).
             std::shared_ptr<TensorBase> grid_barrier;
@@ -492,7 +493,7 @@ namespace llaminar2
             NemoChonkPrevEpilogueParams prev_epilogue{};
 
             TensorBase *streams = nullptr;
-            BufferId streams_buffer_id = BufferId::NEMOCHONK_STREAMS;
+            BufferId streams_buffer_id = nemochonk::NEMOCHONK_STREAMS;
             TensorBase *embd_in = nullptr;
             BufferId embd_buffer_id = BufferId::MTP_EMBEDDING;
             TensorBase *hidden_in = nullptr;

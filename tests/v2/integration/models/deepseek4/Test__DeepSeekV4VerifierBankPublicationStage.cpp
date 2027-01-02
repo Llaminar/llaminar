@@ -23,6 +23,7 @@
 #include <array>
 #include <cstring>
 #include <vector>
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 namespace llaminar2::test
 {
@@ -65,9 +66,9 @@ void verifyPublication(DeviceId device)
     constexpr int maxRows = 13;
     const DeepSeekV4VerifierWorkspace workspace(archive, {device, maxRows, 4, 128, 8});
     const auto &layout = workspace.bankLayout();
-    constexpr auto controlId = BufferId::DSPARK_POSITIONS;
-    constexpr std::array originalIds{BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_POOL, BufferId::DSV4_IDX_POOL,
-        BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV, BufferId::DSV4_IDX_RING_SCORE};
+    constexpr auto controlId = deepseek4::DSPARK_POSITIONS;
+    constexpr std::array originalIds{deepseek4::DSV4_RAW_RING, deepseek4::DSV4_COMP_POOL, deepseek4::DSV4_IDX_POOL,
+        deepseek4::DSV4_COMP_RING_KV, deepseek4::DSV4_COMP_RING_SCORE, deepseek4::DSV4_IDX_RING_KV, deepseek4::DSV4_IDX_RING_SCORE};
     constexpr std::array fields{&Layer::ring, &Layer::compPool, &Layer::idxPool, &Layer::compKV, &Layer::compScore, &Layer::idxKV, &Layer::idxScore};
     const auto kind = [](std::size_t b) { return static_cast<Kind>(b); };
     std::array<std::size_t, count> originalWords{};
@@ -88,10 +89,10 @@ void verifyPublication(DeviceId device)
     {
         ASSERT_GT(originalWords[b], 0u);
         const auto id = originalIds[b];
-        roots.push_back({id, {.name = bufferIdName(id), .role = BufferRole::INOUT, .shape = {1, originalWords[b]},
+        roots.push_back({id, {.name = deepseek4::bufferIdName(id), .role = BufferRole::INOUT, .shape = {1, originalWords[b]},
             .tensor_type = b < 3 ? BufferTensorType::INT32 : BufferTensorType::FP32, .device = device}});
     }
-    roots.push_back({controlId, {.name = bufferIdName(controlId), .role = BufferRole::INPUT, .shape = {1, 3},
+    roots.push_back({controlId, {.name = deepseek4::bufferIdName(controlId), .role = BufferRole::INPUT, .shape = {1, 3},
         .tensor_type = BufferTensorType::INT32, .device = device}});
     constexpr std::size_t MiB = 1u << 20;
     const PhysicalMemoryResource cpuFixture{.world_rank = 0, .device = device,

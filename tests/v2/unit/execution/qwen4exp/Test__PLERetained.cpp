@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include "models/qwen4exp/Qwen4ExpBufferId.h"
 using namespace llaminar2;
 namespace {
 using Stage=Qwen4ExpPLERetainedStage;using Int=Qwen4ExpIntBinding;using Float=Qwen4ExpFloatBinding;
@@ -39,12 +40,12 @@ struct Fixture {
  }
  /** @brief Exact subview identities match the production interleaved history geometry. */
  Stage::Params params(int r,Stage::Operation op){return {.device_id=DeviceId::cpu(),.operation=op,.requests=R,.requestIndex=r,.rowCapacity=M,.channels=C,
-  .liveCounts=Int(live,BufferId::QFN_QSA_SELECTED_COUNT),.transactionLiveCounts=Int(transaction,BufferId::QFN_PLE_TRANSACTION_LIVE),
-  .acceptedTokens=Int(history,BufferId::QFN_PLE_TOKEN_HISTORY,r*16),.priorTokens=Int(history,BufferId::QFN_PLE_TOKEN_HISTORY,r*16+8),
-  .retainedTokens=Int(retainedTokens,BufferId::QFN_PLE_RETAINED_TOKENS,r*M*4),.tokens=Int(tokens,BufferId::REQUEST_TOKEN_IDS,r*M*4),
-  .acceptedConvolution=Float(convolution,BufferId::QFN_PLE_CONV_HISTORY,r*18*C*4),.priorConvolution=Float(convolution,BufferId::QFN_PLE_CONV_HISTORY,(r*18+9)*C*4),
-  .normalized=Float(normalized,BufferId::QFN_PLE_NORMALIZED,r*M*C*4),.retainedNormalized=Float(retainedNormalized,BufferId::QFN_PLE_RETAINED_NORMALIZED,r*M*C*4),
-  .copiedBytes=Int(bytes,BufferId::QFN_PLE_TRANSACTION_COPY_BYTES,(r*2+(op==Stage::Operation::RetainCandidates))*8),.verifierOrigins=RequestRowOrigins::nativeWords(origins.data())};}
+  .liveCounts=Int(live,qwen4exp::QFN_QSA_SELECTED_COUNT),.transactionLiveCounts=Int(transaction,qwen4exp::QFN_PLE_TRANSACTION_LIVE),
+  .acceptedTokens=Int(history,qwen4exp::QFN_PLE_TOKEN_HISTORY,r*16),.priorTokens=Int(history,qwen4exp::QFN_PLE_TOKEN_HISTORY,r*16+8),
+  .retainedTokens=Int(retainedTokens,qwen4exp::QFN_PLE_RETAINED_TOKENS,r*M*4),.tokens=Int(tokens,BufferId::REQUEST_TOKEN_IDS,r*M*4),
+  .acceptedConvolution=Float(convolution,qwen4exp::QFN_PLE_CONV_HISTORY,r*18*C*4),.priorConvolution=Float(convolution,qwen4exp::QFN_PLE_CONV_HISTORY,(r*18+9)*C*4),
+  .normalized=Float(normalized,qwen4exp::QFN_PLE_NORMALIZED,r*M*C*4),.retainedNormalized=Float(retainedNormalized,qwen4exp::QFN_PLE_RETAINED_NORMALIZED,r*M*C*4),
+  .copiedBytes=Int(bytes,qwen4exp::QFN_PLE_TRANSACTION_COPY_BYTES,(r*2+(op==Stage::Operation::RetainCandidates))*8),.verifierOrigins=RequestRowOrigins::nativeWords(origins.data())};}
  /** @brief The snapshot edge is complete for all requests before any verifier work. */
  void begin(){for(auto&s:snapshots)ASSERT_TRUE(s->execute(&context));for(auto&s:retainers)ASSERT_TRUE(s->execute(&context));}
  /** @brief Plan every request before invoking any live mutation hook. */
@@ -132,9 +133,9 @@ TEST(PLERetained, ColdWriteOnlyRootsUseOrdinaryPreparation) {
  Fixture f;
  for(auto*stage:{f.snapshots[0].get(),f.retainers[0].get()}) {
   const auto c=stage->bufferContract();ASSERT_FALSE(c.outputs.empty());
-  for(const auto&output:c.outputs)EXPECT_TRUE(output.prepare_write_storage)<<bufferIdName(output.id);
+  for(const auto&output:c.outputs)EXPECT_TRUE(output.prepare_write_storage)<<qwen4exp::bufferIdName(output.id);
   EXPECT_EQ(c.writesRequiringPrepare().size(),c.outputs.size());
-  for(const auto&inout:c.inouts)EXPECT_FALSE(inout.prepare_write_storage)<<bufferIdName(inout.id);
+  for(const auto&inout:c.inouts)EXPECT_FALSE(inout.prepare_write_storage)<<qwen4exp::bufferIdName(inout.id);
  }
 }
 
@@ -142,8 +143,8 @@ TEST(PLERetained, ColdWriteOnlyRootsUseOrdinaryPreparation) {
 TEST(PLERetained, OuterPublicationExposesExactRetainedInputFrontier) {
  Fixture f;
  auto p=f.params(0,Stage::Operation::RetainCandidates);
- p.priorTokens.buffer=BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY;
- p.priorConvolution.buffer=BufferId::QFN_PLE_PRIOR_CONV_HISTORY;
+ p.priorTokens.buffer=qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY;
+ p.priorConvolution.buffer=qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY;
  Stage retained(p);
  MTPSpeculativeStatePublicationStage::Params publication;
  publication.device_id=DeviceId::cpu();
@@ -152,8 +153,8 @@ TEST(PLERetained, OuterPublicationExposesExactRetainedInputFrontier) {
  publication.verifier_state_stages={&retained,&retained};
  MTPSpeculativeStatePublicationStage outer(std::move(publication));
  const auto contract=outer.bufferContract();
- const std::array expected{BufferId::QFN_PLE_TRANSACTION_LIVE,BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY,
-  BufferId::QFN_PLE_PRIOR_CONV_HISTORY,BufferId::QFN_PLE_RETAINED_TOKENS,BufferId::QFN_PLE_RETAINED_NORMALIZED};
+ const std::array expected{qwen4exp::QFN_PLE_TRANSACTION_LIVE,qwen4exp::QFN_PLE_PRIOR_TOKEN_HISTORY,
+  qwen4exp::QFN_PLE_PRIOR_CONV_HISTORY,qwen4exp::QFN_PLE_RETAINED_TOKENS,qwen4exp::QFN_PLE_RETAINED_NORMALIZED};
  ASSERT_EQ(contract.inputs.size(),expected.size());
  GraphArenaDependencyTracker frontier;
  const auto external=frontier.observeStage(contract);

@@ -3,6 +3,7 @@
  * @brief Connect original packed-context storage and one native draft attention invocation.
  */
 #include "DeepSeekV4DSparkCUDABlockAttention.h"
+#include "DeepSeekV4BufferId.h"
 
 #include "DeepSeekV4DSparkCUDADraftIngress.h"
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
@@ -107,9 +108,9 @@ public:
     /** @return Positions, projected rows and committed context all precede the disjoint result. */
     StageBufferContract bufferContract() const override
     {
-        auto out = StageBufferContract::build().addInput(B::DSPARK_QUERY, "FP32").addInput(B::DSPARK_KV, "FP32")
-            .addInput(B::DSPARK_POSITIONS, "INT32").addWeight(&sink_).addOutput(B::DSPARK_ATTN, "FP32");
-        if (!seats_) out.addInput(B::DSPARK_RING, "INT32"); // The rings of the seats belong to the serving session.
+        auto out = StageBufferContract::build().addInput(deepseek4::DSPARK_QUERY, "FP32").addInput(deepseek4::DSPARK_KV, "FP32")
+            .addInput(deepseek4::DSPARK_POSITIONS, "INT32").addWeight(&sink_).addOutput(deepseek4::DSPARK_ATTN, "FP32");
+        if (!seats_) out.addInput(deepseek4::DSPARK_RING, "INT32"); // The rings of the seats belong to the serving session.
         return out;
     }
     /** @return Capture identity of the prepared manifest, precise layer interval and original physical roots. */
@@ -162,12 +163,12 @@ std::array<GraphArenaStorageEntry, 3> DSparkCUDABlockAttention::declareActivatio
     verify(device.is_cuda() && device.is_valid() && maxRequests > 0 && shardDivisor > 0, "activation declaration requires an admitted CUDA participant");
     const auto rows = static_cast<std::size_t>(m.blockSize()) * static_cast<std::size_t>(maxRequests);
     const auto root = [&](B id, int width) -> GraphArenaStorageEntry {
-        return {id, {.name = std::string(bufferIdName(id)), .role = BufferRole::SCRATCH,
+        return {id, {.name = std::string(deepseek4::bufferIdName(id)), .role = BufferRole::SCRATCH,
             .shape = {rows, static_cast<std::size_t>(width)}, .tensor_type = BufferTensorType::FP32, .device = device}};
     };
     const int queryCols = m.block().queryWidth / shardDivisor;
-    return {root(B::DSPARK_QUERY, queryCols), root(B::DSPARK_KV, m.kvFormat().headDim),
-        root(B::DSPARK_ATTN, queryCols)};
+    return {root(deepseek4::DSPARK_QUERY, queryCols), root(deepseek4::DSPARK_KV, m.kvFormat().headDim),
+        root(deepseek4::DSPARK_ATTN, queryCols)};
 }
 
 std::unique_ptr<IComputeStage> DSparkCUDABlockAttention::makeStage(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,

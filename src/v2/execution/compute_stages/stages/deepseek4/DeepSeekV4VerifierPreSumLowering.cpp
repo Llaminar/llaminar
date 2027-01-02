@@ -6,6 +6,7 @@
  * bank stage seals its own intervals. This stage only orders them, admits the joined program and records it.
  */
 #include "DeepSeekV4VerifierPreSumLowering.h"
+#include "models/deepseek4/DeepSeekV4BufferId.h"
 
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PostAttentionLowering.h"
@@ -63,7 +64,7 @@ namespace
             {
                 requireRegion(decodeRows_->savedRoots.empty() == (decodeRows_->seats || decodeRows_->layer != 0u) && decodeRows_->tableOffset + decodeRows_->tableBytes <= decodeRows_->replaced->size_bytes() &&
                     (decodeRows_->layer + 1u) * sizeof(VerifierUndoLayer) <= decodeRows_->tableBytes, "the first layer saves the replaced state of all layers");
-                contract_.addPreallocatedInOut(BufferId::DSPARK_VERIFY_DECODE_ROWS, "INT32");
+                contract_.addPreallocatedInOut(deepseek4::DSPARK_VERIFY_DECODE_ROWS, "INT32");
                 // The save reads the committed state of every layer. The grid of this layer names its own part already.
                 for (const auto &[id, tensor] : decodeRows_->savedRoots)
                     if (std::ranges::none_of(contract_.inouts, [&](const auto &known) { return known.id == id; }))

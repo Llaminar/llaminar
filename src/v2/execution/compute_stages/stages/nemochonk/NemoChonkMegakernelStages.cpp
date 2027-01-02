@@ -580,10 +580,10 @@ namespace llaminar2
         auto c = StageBufferContract::build();
         if (params_.prev_epilogue.kind != nemochonk::PrevEpilogueKind::None)
             c.addInput(params_.prev_epilogue.prev_ar_buf_id, "FP32");
-        c.addPreallocatedOutput(BufferId::NEMOCHONK_STREAMS, "FP32");
-        c.addPreallocatedOutput(BufferId::NEMOCHONK_MIXER_OUT, "FP32");
+        c.addPreallocatedOutput(nemochonk::NEMOCHONK_STREAMS, "FP32");
+        c.addPreallocatedOutput(nemochonk::NEMOCHONK_MIXER_OUT, "FP32");
         if (params_.has_moe_shortcut)
-            c.addPreallocatedOutput(BufferId::NEMOCHONK_SHORTCUT, "FP32");
+            c.addPreallocatedOutput(nemochonk::NEMOCHONK_SHORTCUT, "FP32");
         return c;
     }
 
@@ -740,9 +740,9 @@ namespace llaminar2
         else
             c.addPreallocatedOutput(params_.streams_buffer_id, "FP32");
         if (!params_.kv_cache_only)
-            c.addPreallocatedOutput(BufferId::NEMOCHONK_MIXER_OUT, "FP32");
+            c.addPreallocatedOutput(nemochonk::NEMOCHONK_MIXER_OUT, "FP32");
         if (params_.has_moe_shortcut)
-            c.addPreallocatedOutput(BufferId::NEMOCHONK_SHORTCUT, "FP32");
+            c.addPreallocatedOutput(nemochonk::NEMOCHONK_SHORTCUT, "FP32");
         return c;
     }
 
@@ -940,10 +940,10 @@ namespace llaminar2
     StageBufferContract NemoChonkFFNMoEMegakernelStage::bufferContract() const
     {
         auto c = StageBufferContract::build();
-        c.addInput(BufferId::NEMOCHONK_MIXER_OUT, "FP32");
+        c.addInput(nemochonk::NEMOCHONK_MIXER_OUT, "FP32");
         c.addInput(params_.streams_buffer_id, "FP32");
         if (params_.is_moe && params_.shortcut_in)
-            c.addInput(BufferId::NEMOCHONK_SHORTCUT, "FP32");
+            c.addInput(nemochonk::NEMOCHONK_SHORTCUT, "FP32");
         c.addPreallocatedOutput(params_.output_buf_id, "FP32");
         c.addPreallocatedOutput(params_.streams_buffer_id, "FP32");
         return c;

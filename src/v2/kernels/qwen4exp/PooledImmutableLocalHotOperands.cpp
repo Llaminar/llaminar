@@ -29,7 +29,7 @@ void declaration(const PooledNativeTensorSpan& span, std::size_t bytes,
                  std::size_t alignment, TensorType type)
 {
     if (!span.root || span.root->is_view() || span.root->transferStorageOwner() != span.root.get() ||
-        span.buffer >= BufferId::_COUNT || span.root->native_type() != type || span.bytes != bytes ||
+        !isValidBufferId(span.buffer) || span.root->native_type() != type || span.bytes != bytes ||
         !bytes || span.offset % alignment || span.offset > span.root->size_bytes() ||
         bytes > span.root->size_bytes() - span.offset)
         throw std::invalid_argument("Local hot phase requires its original exact type/role/extent");
