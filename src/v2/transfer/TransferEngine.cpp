@@ -3410,9 +3410,8 @@ namespace llaminar2
             capacity > (inbox.sizeBytes() - sizeof(MappedTransferServiceDoorbell)) / record_bytes ||
             (!mappedTransferServiceIsCaptured(run) &&
              run != MappedTransferServiceRun::FinitePass) ||
-            (mappedTransferServiceIsCaptured(run) != (wake != nullptr)) ||
-            (wake && (!wake->isBound() || wake->device() != device ||
-                      !wake->contains(0u, sizeof(std::uint64_t)))))
+            !wake || !wake->isBound() || wake->device() != device ||
+            !wake->contains(0u, sizeof(std::uint64_t)))
             throw std::invalid_argument("Mapped transfer service has invalid physical inbox, cursor, wake-state or stream ownership");
         auto *backend = resolveBackend(device);
         if (!backend || backend != inbox.backendFor(device) ||
@@ -3422,7 +3421,7 @@ namespace llaminar2
                     device, capacity * sizeof(MappedTransferProgressCommand))),
                 static_cast<MappedTransferServiceCursor *>(cursors.mutableDeviceData()),
                 capacity, maximum_bytes,
-                wake ? static_cast<const std::uint64_t *>(wake->deviceData()) : nullptr,
+                static_cast<const std::uint64_t *>(wake->deviceData()),
                 run, device.gpu_ordinal(), stream))
             throw std::runtime_error("Mapped transfer service launch rejected by the exact backend");
     }

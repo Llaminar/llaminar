@@ -18,6 +18,7 @@
 #include "backends/DeviceId.h"
 #include "execution/local_execution/graph/IGraphCaptureAuxiliaryBranch.h"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -425,6 +426,10 @@ namespace llaminar2
         std::shared_ptr<MappedHostTransferRegion> service_inbox_;
         /** Sole GPU-owned claimant/cursor authority shared by all graph branches. */
         std::shared_ptr<DeviceTransferBuffer> service_cursors_;
+        /** Whether an inference graph with a service branch runs. Starts as InferenceComplete. */
+        std::shared_ptr<DeviceTransferBuffer> service_wake_;
+        /** Earliest next finite pass. While inference runs each pass leaves at once, so they must stay rare. */
+        std::chrono::steady_clock::time_point next_idle_service_{};
         /** At most one independently queued finite idle pass is outstanding. */
         enum class IdleServiceSubmission : std::uint8_t { Quiescent, InFlight };
         IdleServiceSubmission idle_service_ = IdleServiceSubmission::Quiescent;

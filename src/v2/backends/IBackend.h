@@ -4845,7 +4845,7 @@ namespace llaminar2
 
         /**
          * @brief Record one graph-owned wake-state transition.
-         * @param wake Persistent private device word belonging to exactly one graph.
+         * @param wake Persistent device word of one transfer epoch, shared by its graphs and finite passes.
          * @param value Typed root arm or terminal release state.
          * @param device_id Exact GPU ordinal.
          * @param stream Non-null primary capture stream.
@@ -4867,7 +4867,7 @@ namespace llaminar2
          * @param cursors Persistent device claimant/cursor array.
          * @param capacity Physical concurrency bound, not topology slot count.
          * @param maximum_bytes Admission bound for every immutable command.
-         * @param wake Graph-private lifetime word for CapturedInterval.
+         * @param wake Device word of the epoch, required for every lifetime.
          * @param run Captured interval or independently queued finite pass.
          * @param device_id Exact GPU ordinal.
          * @param stream Non-null prepared worker stream.

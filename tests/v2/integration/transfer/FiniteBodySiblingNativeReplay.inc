@@ -49,7 +49,7 @@ void replayNativeFiniteBody(DeviceId device,std::size_t liveBytes){
             // Exactly one persistent worker CTA holds a processor until the
             // original main terminal. The parent must admit cooperative grids
             // against this budget rather than the unoccupied device.
-            EXPECT_EQ(factory.co_residency.reserved_processors, kMappedTransferCapturedServiceBlocks);
+            EXPECT_EQ(factory.co_residency.reserved_processors, kMappedTransferServiceBlocks);
         }
         else
         {

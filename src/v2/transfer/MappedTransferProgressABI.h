@@ -105,7 +105,7 @@ namespace llaminar2
     }
 
 
-    /** Device-owned lifetime of one graph-bounded CUDA transfer service. */
+    /** Device word of one epoch: does an inference graph that carries a transfer service run right now? */
     enum class MappedTransferWakeState : std::uint64_t
     {
         InferenceActive = 0u, ///< Root opened the service interval.
@@ -127,10 +127,16 @@ namespace llaminar2
          * Like CapturedInterval, but retire as soon as no published command is outstanding.
          * A resident kernel delays every kernel launched beside it, which a short decode
          * graph with hundreds of launches pays for every token. Work published after the
-         * retirement is served by finite passes or by the next graph.
+         * retirement is served by the next graph, or by a finite pass when none runs.
          */
         CapturedWhileOutstanding,
-        FinitePass, ///< Visit the currently published inbox once and return.
+        /**
+         * Visit the published inbox once, and only while no inference graph runs. The pass leaves
+         * within one copy quantum after a graph starts, and the service of that graph resumes at
+         * the same byte. A pass that stayed would hold a processor beside that service, and every
+         * cooperative inference kernel would wait until the whole inbox is copied.
+         */
+        FinitePass,
     };
 
     /** @return Whether a graph owns the service and a lifetime word bounds it. */
@@ -140,8 +146,8 @@ namespace llaminar2
                run == MappedTransferServiceRun::CapturedWhileOutstanding;
     }
 
-    /** @brief Exact permanent CTA extent of the CUDA service paired with a retained inference graph. */
-    inline constexpr unsigned kMappedTransferCapturedServiceBlocks = 1u;
+    /** @brief Exact CTA extent of every CUDA service launch. Inference graphs leave this many processors free. */
+    inline constexpr unsigned kMappedTransferServiceBlocks = 1u;
 
     /**
      * @brief Device-only claimant and generation ledger for one bounded inbox.

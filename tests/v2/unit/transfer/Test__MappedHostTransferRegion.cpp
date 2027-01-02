@@ -584,9 +584,9 @@ TEST_F(Test__MappedHostTransferRegion, ResumableServiceUsesExactBindingsWithoutB
             inbox->deviceAlias(device, capacity * sizeof(MappedTransferProgressCommand)));
         engine_.enqueueMappedTransferWakeState(
             *wake, MappedTransferWakeState::InferenceComplete, stream);
-        engine_.enqueueMappedTransferService(*inbox, *cursors, 4099u, nullptr,
+        engine_.enqueueMappedTransferService(*inbox, *cursors, 4099u, wake.get(),
             MappedTransferServiceRun::FinitePass, stream);
-        EXPECT_EQ(spy.service_wake, nullptr);
+        EXPECT_EQ(spy.service_wake, wake->deviceData()); // A finite pass must see when inference starts.
         EXPECT_EQ(spy.service_run, MappedTransferServiceRun::FinitePass);
         EXPECT_EQ(spy.service_initializations, 1u);
         EXPECT_EQ(spy.service_transitions, 2u);
@@ -623,21 +623,22 @@ TEST_F(Test__MappedHostTransferRegion, ResumableServiceRejectsIncompleteOrContra
         static_cast<MappedTransferWakeState>(7u), stream), std::invalid_argument);
     for (const auto *bad : {static_cast<const DeviceTransferBuffer *>(nullptr),
                            static_cast<const DeviceTransferBuffer *>(foreign.get())})
-        EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, bad,
-            MappedTransferServiceRun::CapturedInterval, stream), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
-        MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
+        for (const auto run : {MappedTransferServiceRun::CapturedInterval,
+                               MappedTransferServiceRun::CapturedWhileOutstanding,
+                               MappedTransferServiceRun::FinitePass})
+            EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, bad,
+                run, stream), std::invalid_argument);
     EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
         MappedTransferServiceRun::CapturedInterval, nullptr), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *oversized, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *oversized, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*unbelled, *page_cursors, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*unbelled, *page_cursors, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *odd, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *odd, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::invalid_argument);
     EXPECT_EQ(cuda_->service_calls, 0u);
     cuda_->progress_calls_succeed = false;
-    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, nullptr,
+    EXPECT_THROW(engine_.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
         MappedTransferServiceRun::FinitePass, stream), std::runtime_error);
     EXPECT_EQ(cuda_->service_calls, 1u); // One failure, no retry through another mechanism.
 }

@@ -2569,8 +2569,8 @@ namespace llaminar2
             size_t capacity, DeviceId device, void *stream) const;
 
         /**
-         * @brief Record a graph-private wake-state transition.
-         * @param wake Word in the memory of the executing GPU, retained by one graph cache.
+         * @brief Record when an inference graph starts or ends.
+         * @param wake Word in the memory of the executing GPU, retained by one transfer epoch.
          * @param value InferenceActive at the root or InferenceComplete at the terminal.
          * @param stream Exact capture stream of that GPU.
          * @throws std::invalid_argument for incomplete ownership or invalid state.
@@ -2584,8 +2584,8 @@ namespace llaminar2
          * @param inbox Mapped slab of mappedTransferServiceInboxBytes(): commands, completion records, doorbell.
          * @param cursors Device-only array whose extent defines physical capacity.
          * @param maximum_bytes Immutable admitted extent limit per command.
-         * @param wake Private graph lifetime word, required only for
-         *        CapturedInterval.
+         * @param wake Word of the epoch. A captured worker leaves when its graph has ended, a finite
+         *        pass leaves when a graph runs, so both never share the processor left free for them.
          * @param run Explicit captured-interval or finite-pass lifetime.
          * @param stream Exact prepared auxiliary or idle execution stream.
          * @throws std::invalid_argument for mismatched endpoint, bounds or lifetime.

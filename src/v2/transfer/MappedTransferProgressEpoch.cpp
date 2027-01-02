@@ -42,8 +42,9 @@ namespace llaminar2
     /**
      * @brief One cache-owned CUDA service interval with a fork/close/join DAG.
      *
-     * The root opens a private device-visible lifetime word, the worker services
-     * every physical inbox until Close, and the terminal closes the interval.
+     * The root marks inference as running in the epoch's device word, the worker services
+     * every physical inbox until Close, and the terminal marks it as complete.
+     * Graphs of one epoch never overlap, so they share the word with finite passes.
      * Exactly one CTA remains co-resident so incremental CPU preparation cannot
      * strand later batches, while the former four-CTA inference tax is avoided.
      * Epoch storage outlives every captured pointer because the branch retains
@@ -61,7 +62,6 @@ namespace llaminar2
             context.submitAndWait([&]
             {
                 TransferEngine transfers;
-                wake_ = transfers.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device());
                 // All source fragments are cold, graph-only recordings. They
                 // share one setup stream and consume no runtime queue at replay.
                 void *stream = context.getOrCreateAuxiliaryStream(
@@ -81,18 +81,18 @@ namespace llaminar2
                     if (index == 0u)
                     {
                         transfers.enqueueMappedTransferWakeState(
-                            *wake_, MappedTransferWakeState::InferenceActive, stream);
+                            *epoch_->service_wake_, MappedTransferWakeState::InferenceActive, stream);
                     }
                     else if (index == 1u)
                     {
                         transfers.enqueueMappedTransferService(*epoch_->service_inbox_,
-                            *epoch_->service_cursors_, epoch_->maximumBytes(), wake_.get(),
+                            *epoch_->service_cursors_, epoch_->maximumBytes(), epoch_->service_wake_.get(),
                             run, stream);
                     }
                     else
                     {
                         transfers.enqueueMappedTransferWakeState(
-                            *wake_, MappedTransferWakeState::InferenceComplete, stream);
+                            *epoch_->service_wake_, MappedTransferWakeState::InferenceComplete, stream);
                     }
                     capture.finish();
                 }
@@ -105,7 +105,6 @@ namespace llaminar2
             epoch_->context_->submitAndWait([&]
             {
                 for (auto &fragment : fragments_) fragment.reset();
-                wake_.reset();
             });
         }
         /** @copydoc IGraphCaptureAuxiliaryBranch::authorityIdentity */
@@ -148,7 +147,6 @@ namespace llaminar2
         /** One cold attachment replaces paired, cross-thread capture flags/events. */
         enum class AttachmentState { Prepared, Attached };
         std::shared_ptr<MappedTransferProgressEpoch> epoch_;
-        std::shared_ptr<DeviceTransferBuffer> wake_; ///< Written by Open before the worker can read it.
         std::array<std::unique_ptr<IGPUGraphCapture>, 3> fragments_;
         AttachmentState state_ = AttachmentState::Prepared;
     };
@@ -159,7 +157,7 @@ namespace llaminar2
             throw std::invalid_argument("A mapped transfer graph branch requires a captured service lifetime");
         if (!config_.device.is_cuda()) return {};
         return {.authority_identity = this, .device = device(),
-            .co_residency = NativeCoResidencyReservation::reserveProcessors(kMappedTransferCapturedServiceBlocks),
+            .co_residency = NativeCoResidencyReservation::reserveProcessors(kMappedTransferServiceBlocks),
             .create = [epoch = shared_from_this(), run]
             { return std::make_unique<CapturedBranch>(epoch, run); }};
     }
@@ -599,6 +597,7 @@ namespace llaminar2
                             lane.stream = nullptr;
                         }
                         service_cursors_.reset();
+                        service_wake_.reset();
                         service_inbox_.reset();
                     });
             }
@@ -670,6 +669,9 @@ namespace llaminar2
                 service_inbox_ = transfers.allocateMappedHostRegion(mappedTransferServiceInboxBytes(capacity), devices);
                 service_cursors_ = transfers.allocateMappedTransferServiceCursors(
                     capacity, config_.device, executionStream());
+                service_wake_ = transfers.allocateDeviceTransferBuffer(sizeof(std::uint64_t), config_.device);
+                transfers.enqueueMappedTransferWakeState(
+                    *service_wake_, MappedTransferWakeState::InferenceComplete, executionStream());
                 auto *const setup_event = execution_lanes_.front().terminal_event;
                 if (!context_->recordEventChecked(setup_event, executionStream()))
                     throw std::runtime_error("Mapped transfer service setup event publication failed");
@@ -1459,15 +1461,17 @@ namespace llaminar2
                         throw std::runtime_error("Mapped transfer idle completion query failed");
                     if (ready) idle_service_ = IdleServiceSubmission::Quiescent;
                 }
-                if (idle_service_ == IdleServiceSubmission::Quiescent &&
+                const auto now = std::chrono::steady_clock::now();
+                if (idle_service_ == IdleServiceSubmission::Quiescent && now >= next_idle_service_ &&
                     std::any_of(execution_lanes_.begin(), execution_lanes_.end(),
                         [](const ExecutionLaneRuntime &lane) { return lane.busy(); }))
                 {
                     transfer_engine.enqueueMappedTransferService(*service_inbox_, *service_cursors_,
-                        maximumBytes(), nullptr,
+                        maximumBytes(), service_wake_.get(),
                         MappedTransferServiceRun::FinitePass,
                         executionStream());
                     idle_service_ = IdleServiceSubmission::InFlight;
+                    next_idle_service_ = now + std::chrono::milliseconds(1);
                     if (!context_->recordEventChecked(execution_lanes_.front().terminal_event, executionStream()))
                         throw std::runtime_error("Mapped transfer idle terminal publication failed");
                 }

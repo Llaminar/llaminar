@@ -25,7 +25,7 @@ namespace llaminar2
     }
 
     /**
-     * @brief Publish one branch's lifetime, ordered in its captured graph.
+     * @brief Publish whether inference runs, ordered in its captured graph.
      *
      * Only kernels of the same GPU exchange this word, so it lives in device memory.
      */
@@ -36,12 +36,17 @@ namespace llaminar2
             .store(static_cast<std::uint64_t>(value), ::cuda::memory_order_release);
     }
 
-    /** @return Whether the primary graph has closed the interval of this worker. @param wake Its device word. */
-    __device__ __forceinline__ bool mappedTransferIntervalClosed(const std::uint64_t *wake)
+    /**
+     * @return Whether this worker must leave: a graph-owned one when its graph has ended, a finite one when a graph runs.
+     * @param wake Device word of the epoch.
+     * @param captured Whether a graph owns the worker.
+     */
+    __device__ __forceinline__ bool mappedTransferMustLeave(const std::uint64_t *wake, bool captured)
     {
-        return (::cuda::atomic_ref<const std::uint64_t, ::cuda::thread_scope_device>(*wake)
-                    .load(::cuda::memory_order_acquire) &
-                static_cast<std::uint64_t>(MappedTransferWakeState::InferenceComplete)) != 0u;
+        const auto state = ::cuda::atomic_ref<const std::uint64_t, ::cuda::thread_scope_device>(*wake)
+                               .load(::cuda::memory_order_acquire);
+        const bool complete = (state & static_cast<std::uint64_t>(MappedTransferWakeState::InferenceComplete)) != 0u;
+        return complete == captured;
     }
 
     /**
@@ -52,7 +57,7 @@ namespace llaminar2
      * @param cursors Device-only locks and partial byte positions shared by workers.
      * @param capacity Bounded physical inbox count, unrelated to model layer count.
      * @param maximum_bytes Admission-time extent limit for every command.
-     * @param wake Private graph lifetime word; absent for a finite pass.
+     * @param wake Device word of the epoch, telling whether an inference graph runs.
      * @param run Typed lifetime; no mode waits for another worker's lock.
      *
      * Every copying thread system-fences before releasing its claim or publishing
@@ -98,7 +103,7 @@ namespace llaminar2
             bool observed_work = false;
             if (threadIdx.x == 0u)
             {
-                closed = captured && mappedTransferIntervalClosed(wake);
+                closed = mappedTransferMustLeave(wake, captured);
                 visit = 1u;
                 if (captured)
                 {
@@ -129,8 +134,7 @@ namespace llaminar2
             {
                 if (threadIdx.x == 0u)
                 {
-                    closed = captured &&
-                        mappedTransferIntervalClosed(wake);
+                    closed = mappedTransferMustLeave(wake, captured);
                     admitted = 0u;
                     if (!closed)
                     {
@@ -202,8 +206,7 @@ namespace llaminar2
                     if (threadIdx.x == 0u)
                     {
                         position += count;
-                        closed = captured &&
-                        mappedTransferIntervalClosed(wake);
+                        closed = mappedTransferMustLeave(wake, captured);
                     }
                     __syncthreads();
                     if (closed)
