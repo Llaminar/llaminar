@@ -71,12 +71,13 @@ llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf -
   --moe-continuation-dense-policy tensor-parallel --moe-residency-maintenance off
 ```
 
-Two CUDA participants with two CPU expert shards (tested text configuration). `benchmark`, `oneshot` and `serve`
-run on this placement. `serve` takes the same options plus `--parallel N`, at most 8
-([#172](https://github.com/Llaminar/llaminar/issues/172)). With CPU experts the GPUs plan, sample and commit each step, and the
-host launches it. So far `serve` on this placement has been checked only on the first six layers of the model: its greedy
-tokens for 1 to 8 requests equal those of the one-request path, with movement off and dynamic. The complete model and the
-speed have not been measured.
+Two CUDA participants with two CPU expert shards (tested text configuration). `benchmark` and `serve` run
+on this placement; `oneshot` and a drafter are refused. `serve` takes the same options plus `--parallel N`, at most 8, and no
+`--mmproj` ([#172](https://github.com/Llaminar/llaminar/issues/172)). With CPU experts the GPUs plan, sample and commit each step,
+and the host launches it. On the first six layers the greedy tokens of 1 to 8 requests equal those of the one-request path, with
+movement off and dynamic. The complete model starts with `--parallel 8 -c 16384`, and eight requests together get the answers
+that each gets alone (movement off). Its speed is not measured. If a card or a rank fails, the server process ends within about
+two seconds, and its clients lose their connection.
 
 ```bash
 llaminar2 benchmark -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf \

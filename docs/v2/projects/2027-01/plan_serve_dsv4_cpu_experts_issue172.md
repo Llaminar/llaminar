@@ -5,8 +5,8 @@
 - **Baseline:** `master` at `e8fa8551d`. The facts below were read there; nothing of this plan is built or run
 - **Order:** after step 1a of #171, which brings this placement back within the kernel limit
 - **Branch and PR:** `feat/dsv4-serve-cpu-experts`, own PR on top of #173. Worktree `~/llaminar-172`, once step 1a has left it
-- **Status:** A, B and C are implemented. Checked on the first six layers with real weights, two H100 and two CPU sockets. The
-  complete model and the speed are open, see [Result](#result). The tables below describe the state before the change
+- **Status:** A, B and C are implemented and checked on two H100 and two CPU sockets: on the first six layers in detail, and
+  the complete model with movement off. Its speed is open, see [Result](#result). The tables below describe the state before the change
 
 ## Goal
 
@@ -78,18 +78,39 @@ Open the session for this placement last, because decode alone cannot answer a r
 |---|---|
 | 1 to 8 requests together, one cancelled, and a new session, against each request alone: tokens and logits | 0 of 51 requests differ, movement off and dynamic (placements 1 to 32) |
 | Tokens of the session against the one-request path | identical for 8 prompts of 1 to 700 tokens, 48 tokens each |
-| `serve` over HTTP, dynamic movement: 8 requests at once, a client that leaves, cached prefixes | all answers equal those given alone |
-| A refused body, or a card that does not launch (small test model) | the session ends at once, the other card is released, and the abort for the other ranks is called once |
-| A failure while real CPU ranks wait | open |
+| `serve` over HTTP on six layers, dynamic movement: 8 requests at once, a client that leaves, cached prefixes | all answers equal those given alone |
+| Complete model of 43 layers, `--parallel 8 -c 16384`, movement off, over HTTP | starts, and 8 requests at once get the answers they get alone, in three rounds |
+| A card that does not launch, with two real ranks | the process ends after 1.6 s (card 1) and 2.0 s (card 0) |
+| The rank with the other CPU experts is killed | the process ends after 1.8 s |
 | Logits of the session against the one-request path | not compared |
-| Complete model of 43 layers, `--parallel` 1, 4 and 8 | open |
+| Complete model with dynamic movement, or with other context lengths | open |
 | Speed at `--parallel 1` against `benchmark` | open. It decides whether one host turn for each step is good enough |
+
+**Kernels of each body.** The limit is 32 + 8 for each layer, 376 for 43 layers. No body depends on its number of rows.
+
+| Body | Card | For each layer | Besides, movement off / dynamic | 43 layers, off / dynamic |
+|---|---|---:|---:|---:|
+| 1 to 8 decode rows | 0 | 8 | 9 / 12 | 353 / 356 |
+| 1 to 8 decode rows | 1 | 6 | 8 / 11 | 266 / 269 |
+| Prompt pieces of 1 to 4,096 rows | 0 | 8 | 10 / 13 | 354 / 357 |
+| Prompt pieces of 1 to 4,096 rows | 1 | 7 | 9 / 12 | 310 / 313 |
+
+A session checks the eight for every single layer when it starts, so a few layers fail whenever the complete model would.
+
+**What a failure costs.** It always ends the server. A failing card first releases the other one: the sums between the cards, and the
+host's wait for the next CPU ticket. Without that the wait took its deadline of 30 s. Then the open command is aborted, and that ends
+all ranks. A fault that no rank notices still ends at a deadline: 30 s for a ticket, 60 s for a turn.
 
 **What the plan did not foresee**
 
 - **A prompt piece of one row needs its own body.** Its arithmetic is that of a prefill, not of a decode.
-- **The kernel limit holds,** but only because the hand-over kernel of #173 also takes decode rows, and because history and output
-  of the attention share one launch. That joined kernel has no replay of its own yet; it is covered by the runs above.
+- **Eight kernels for each layer leave no room.** The hand-over kernel of #173 also takes decode rows, and history and output of the
+  attention share one launch. From six rows on a layer has more than 32 routes, and the CPU return and the route publication of the
+  second card then took three kernels instead of one. Six layers hid that and 43 did not start. Both have a form for 64 routes now.
 - **Planning has side effects.** The host loop first planned once more behind the last step of a window. That lost staged rows, and
   with few pages suspended requests waited for ever. `next()` now leaves a complete window alone, and the rule tests check it.
 - **Movement runs between windows,** not between the steps of one.
+- **Ctrl-C gives exit code 1.** The server ends in order, but `mpirun` returns 1 for every interrupted run, on all placements.
+
+**Replay on the slice:** `V2_Integration_CUDA_DeepSeekV4ServingCPUExpertsReplay_{off,dynamic}` exist when CMake gets
+`-DLLAMINAR_DSV4_SERVING_SLICE=<file>`; `scripts/deepseek4/slice_gguf_layers.py` writes the file.
