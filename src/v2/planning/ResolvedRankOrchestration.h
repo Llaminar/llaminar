@@ -168,6 +168,16 @@ namespace llaminar2
         [[nodiscard]] const std::vector<ResolvedMoEPipelineStage> &pipelineStages() const noexcept
         { return pipeline_stages_; }
 
+        /**
+         * @brief Say why `serve` cannot answer requests on this placement, before any weight is loaded.
+         *
+         * Applies the rules of the loaded server (GPUServingSelection.h) to the resolved plan. Automatic planning does not
+         * call it: one unservable proposal must not end the search.
+         * @param model Metadata from which this placement was resolved.
+         * @return Empty for every other command and for a placement that the server can use.
+         */
+        [[nodiscard]] std::string serveRefusal(const PlanningModelMetadata &model) const;
+
     private:
         /** @brief Only resolve() may seal a complete validated topology. */
         ResolvedRankOrchestration(

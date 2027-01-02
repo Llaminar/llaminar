@@ -1906,6 +1906,9 @@ bool OrchestrationRunner::buildExecutionPlan()
                 if (note->used) LOG_INFO("DeepSeek V4: " << note->text);
                 else LOG_WARN("DeepSeek V4: " << note->text);
             }
+            // The initialization vote ends every rank, so a refused server loads nothing anywhere.
+            if (const auto refusal = resolved.serveRefusal(*planning_model_metadata_); !refusal.empty())
+                return setError("Serving is refused: " + refusal);
             if (!resolved.pipelineStages().empty())
             {
                 // Movement storage is not the authority locus. Singleton
@@ -4020,6 +4023,7 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
         auto overlay_ctx = moe_expert_overlay_mpi_ctx_ ? moe_expert_overlay_mpi_ctx_ : mpi_ctx_;
         const auto &active_mtp = retainedMTPConfig();
         const bool retains_mtp_capacity = retainsMTPGraphCapacity(active_mtp);
+        const auto decode = MoEOverlayDecodeCapacity::of(plan_, active_mtp);
         return MoEOverlayParticipantGraphRunnerConfig{
                         .model_context = model_ctx_,
                         .ownership = ownership,
@@ -4059,27 +4063,18 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                             std::max(
                                 plan_.runtime.overlay_prefill_schedule
                                     .graph_row_capacity,
-                                retains_mtp_capacity
-                                    ? resolveMTPRetainedTargetQueryRows(
-                                          active_mtp)
-                                    : plan_.speculative_target_rows),
+                                decode.rows),
                         .prefill_graph_row_capacity = plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
                         .prefill_graph_row_shapes =
                             plan_.runtime.overlay_prefill_schedule.bucket_rows,
-                        .max_decode_activation_rows =
-                            retains_mtp_capacity
-                                ? resolveMTPRetainedTargetQueryRows(active_mtp)
-                                : plan_.speculative_target_rows,
+                        .max_decode_activation_rows = decode.rows,
                         .mtp_graph_family_policy =
                             retains_mtp_capacity
                                 ? MoEOverlayMTPGraphFamilyPolicy::
                                       RetainModelSidecars
                                 : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
-                        // A target-owned drafter runs on the continuation only; its followers see the verifier rows.
-                        .max_mtp_draft_depth = retains_mtp_capacity
-                            ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1,
-                        .max_request_count =
-                            std::max(1, plan_.runtime.batch_size),
+                        .max_mtp_draft_depth = decode.draft_depth,
+                        .max_request_count = decode.requests,
                         .cpu_joint_context=cpu_expert_shard_ctx_,
                     };
     }

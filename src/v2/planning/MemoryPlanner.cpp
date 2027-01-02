@@ -101,6 +101,7 @@
 #include <cmath>
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <set>
@@ -751,6 +752,8 @@ int fixedHeadParticipants(const ModelMemoryProfile &profile,const DevicePlanConf
  */
 std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
+    // The CPU cohort returns one physical row for each live token, see DeepSeekV4MappedWidths.h.
+    if (cfg.gpu_serving_request && cfg.gpu_serving_request->cpu_experts) return 0u;
     if (profile.deepseek_v4) return deepseek4::SharedFP8Geometry::tileRows;
     if (profile.flash_next && cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels) return 32u;
     return 0u;
@@ -1861,7 +1864,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
                 const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingMostBodyRows(profile, cfg),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block},
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block, request.cpu_experts ? 1u : 0u},
                     static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
@@ -2441,7 +2444,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     }
                     return geom.servingState();
                 }();
-                const int cards = static_cast<int>(device_configs.size());
+                // Experts on CPUs of this rank have a row of their own, but no part in the session.
+                const int cards = static_cast<int>(std::ranges::count_if(device_configs, [](const auto &card) { return card.gpu_serving_request.has_value(); }));
                 if (!cfg.device.is_cuda() || cfg.packed_cpu_serving_request || cfg.batch_size != 1 || cfg.total_shards != cards || (cards > 1 && !own) ||
                     (own ? static_cast<bool>(cfg.dspark_cuda) != (serving->drafts > 0) : cfg.mtp_enabled < (serving->drafts > 0)) ||
                     serving->seats <= 0 || cfg.first_layer != 0 || last_layer != profile.mainLayerCount() - 1 ||
@@ -2824,7 +2828,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             if (cfg.gpu_serving_request && profile.deepseek_v4)
                 activation_bytes = checkedAdd(activation_bytes, deepseek4::DeepSeekV4ServingRows::declare(*profile.deepseek_v4,
                     {.device = cfg.device, .rows = static_cast<int>(servingBodyRows(profile, cfg)), .context = max_seq,
-                        .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
+                        .cards = cfg.total_shards, .vocabulary = static_cast<int>(profile.vocab_size), .cpu_experts = cfg.gpu_serving_request->cpu_experts,
+                        .arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic})->bytes(),
                     "rows of several serving requests");
             if (const auto &paired = cfg.dspark_cuda)
                 activation_bytes = checkedAdd(activation_bytes, paired->activationBytes(),
@@ -3924,22 +3929,27 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
 
     if (gpu_serving_cards)
     {
-        const auto &cfg = device_configs.front();
+        std::vector<std::reference_wrapper<const DevicePlanConfig>> session_cards;
+        for (const auto &card : device_configs)
+            if (card.gpu_serving_request) session_cards.emplace_back(card);
+        const DevicePlanConfig &cfg = session_cards.front();
         const auto &request = *cfg.gpu_serving_request;
         const auto rowOf = [&](const DevicePlanConfig &card) -> DeviceMemoryPlan & {
             const auto row = std::ranges::find_if(result.devices, [&](const DeviceMemoryPlan &it) { return it.bom().resource().sameAllocator(card.deviceResource()); });
             if (row == result.devices.end()) throw std::logic_error("A card of a GPU serving session has no mandatory plan");
             return *row;
         };
-        if (static_cast<std::size_t>(gpu_serving_cards) != device_configs.size()) throw std::logic_error("Every card of a GPU serving session needs the request for it");
+        if (static_cast<std::size_t>(gpu_serving_cards) != session_cards.size() || std::ranges::any_of(device_configs, [&](const auto &other) {
+                return !other.gpu_serving_request && !(request.cpu_experts && other.device.is_cpu()); }))
+            throw std::logic_error("Every card of a GPU serving session needs the request for it");
         // All cards do the same with the same pages. So the card with the least memory left gives the size of the session.
         const auto shadow_req = buildLMHeadShadowAdmissionRequest(profile, device_configs);
         std::size_t left = std::numeric_limits<std::size_t>::max();
         std::size_t left_with_shadow = std::numeric_limits<std::size_t>::max();
-        for (const auto &card : device_configs)
+        for (const DevicePlanConfig &card : session_cards)
         {
             const auto &other = *card.gpu_serving_request;
-            if (other.seats != request.seats || other.geometry.page_tokens != request.geometry.page_tokens || other.geometry.chunk_tokens != request.geometry.chunk_tokens ||
+            if (other.seats != request.seats || other.cpu_experts != request.cpu_experts || other.geometry.page_tokens != request.geometry.page_tokens || other.geometry.chunk_tokens != request.geometry.chunk_tokens ||
                 other.window_steps != request.window_steps || other.drafts != request.drafts || other.records_logits != request.records_logits || other.most_bytes != request.most_bytes ||
                 other.lower_tier.has_value() != request.lower_tier.has_value() || card.prefix_cache.enabled != cfg.prefix_cache.enabled ||
                 card.prefix_cache.device_budget_bytes != cfg.prefix_cache.device_budget_bytes || rowOf(card).max_seq_len() != rowOf(cfg).max_seq_len())
@@ -3968,6 +3978,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         const int context = rowOf(cfg).max_seq_len();
         GPUServingGeometry session;
         session.cards = static_cast<std::uint32_t>(gpu_serving_cards);
+        session.cpu_experts = request.cpu_experts;
         session.seats = static_cast<std::uint32_t>(request.seats);
         session.context = static_cast<std::uint32_t>(context);
         session.page_rows = static_cast<std::uint32_t>(request.geometry.page_tokens);
@@ -4049,7 +4060,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         }
         const std::size_t images = session.checkpointBytes();
         if (auto reason = session.refusal(); !reason.empty()) throw std::invalid_argument("Serving on the GPU is refused: " + reason);
-        for (const auto &card : device_configs)
+        for (const DevicePlanConfig &card : session_cards)
         {
             auto &row = rowOf(card);
             PhysicalMemoryBOMBuilder complete(row.bom());

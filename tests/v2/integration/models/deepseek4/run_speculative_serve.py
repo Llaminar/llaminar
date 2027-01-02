@@ -40,16 +40,11 @@ CARDS = "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_comp
 DENSE = ["--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision", "fp32"]
 
 
-def placement(name: str, gpu_experts: int) -> list:
-    """Return the options of one placement; the CPU ranks of the mixed one serve the experts beyond gpu_experts per layer."""
+def placement(name: str) -> list:
+    """Return the options of one placement."""
     if name == "cpu":
         return ["--mpi-procs", "1", "--device", "cpu:0"]
-    if name == "cuda_tp2":
-        return ["--mpi-procs", "1", "--expert-tier", CARDS, *DENSE]
-    # Prefix reuse is not a qualified option of this placement, with or without a drafter.
-    return ["--mpi-procs", "2", "--expert-tier", f"{CARDS};max-experts-per-layer={gpu_experts}", "--expert-tier",
-            "capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded", "--moe-routed-expert-residency", "rebalanced",
-            "--no-prefix-cache", *DENSE]
+    return ["--mpi-procs", "1", "--expert-tier", CARDS, *DENSE]
 
 
 def picture(seed: int) -> str:
@@ -326,20 +321,15 @@ def main() -> None:
     parser.add_argument("binary", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("--mmproj", type=Path, help="vision projector of the target; send pictures")
-    parser.add_argument("--placement", choices=("cpu", "cuda_tp2", "cuda_tp2_cpu2"), default="cpu")
-    parser.add_argument("--gpu-experts", type=int, default=192, help="experts per layer on the cards where CPU ranks serve the others")
+    parser.add_argument("--placement", choices=("cpu", "cuda_tp2"), default="cpu")
     parser.add_argument("--commands", action="store_true", help="check oneshot and plan instead of the server alone")
     parser.add_argument("--automatic-depth", action="store_true",
                         help="a cost was measured for this drafter on these cards, so it turns on by itself; always so on the CPU")
     args = parser.parse_args()
     automatic = args.placement == "cpu" or (args.automatic_depth and args.placement == "cuda_tp2")
-    if args.commands and args.placement == "cuda_tp2_cpu2":
-        parser.error("plan chooses its placement itself, so --commands needs cpu or cuda_tp2")
     # Every check starts with an empty prefix archive; the one of the user would make its first request depend on earlier runs.
     with tempfile.TemporaryDirectory(prefix="llaminar-speculative-serve-") as archive:
-        model = ["-m", args.target, "--context-length", "512", "--moe-residency-maintenance", "off", *placement(args.placement, args.gpu_experts)]
-        if args.placement != "cuda_tp2_cpu2":
-            model += ["--prefix-cache-disk-dir", archive]
+        model = ["-m", args.target, "--context-length", "512", "--moe-residency-maintenance", "off", *placement(args.placement), "--prefix-cache-disk-dir", archive]
         if args.commands:
             run_commands(args.binary, model, args.target, archive, automatic, *(("cpu", 0) if args.placement == "cpu" else ("cuda", 2)))
         elif args.mmproj:

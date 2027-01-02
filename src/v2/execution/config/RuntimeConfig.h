@@ -2306,6 +2306,11 @@ struct ServingGeometry
         int batch_size = 1;
         /// Requests of a serving session over the GPUs of this rank; zero without one. Then batch_size is one: everything outside the session has one request.
         int gpu_serving_group_seats = 0;
+        /**
+         * Requests of that session when its steps also need experts on CPUs, on every rank of the placement; zero otherwise. The CPU
+         * ranks have no session, but retain one decode row for each request.
+         */
+        int overlay_serving_seats = 0;
         /// Why a server whose GPUs compute each layer together has no such session.
         std::string gpu_serving_group_refusal;
 

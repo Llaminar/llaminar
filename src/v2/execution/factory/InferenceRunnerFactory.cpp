@@ -272,7 +272,7 @@ namespace llaminar2
             const auto &session = *config.gpu_serving;
             graph.deepseek_v4_serving_rows = deepseek4::DeepSeekV4ServingRows::declare(DeepSeekV4MemoryGeometry::fromConfig(*graph.deepseek_v4),
                 {.device = device, .rows = static_cast<int>(session.mostRows()), .context = graph.max_seq_len, .cards = static_cast<int>(session.cards),
-                    .vocabulary = graph.vocab_size, .arithmetic = graph.deepseek_v4_routed_prefill_arithmetic});
+                    .vocabulary = graph.vocab_size, .cpu_experts = session.cpu_experts, .arithmetic = graph.deepseek_v4_routed_prefill_arithmetic});
         }
 
         /**

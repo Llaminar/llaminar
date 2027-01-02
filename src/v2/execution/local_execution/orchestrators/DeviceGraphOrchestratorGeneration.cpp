@@ -1277,17 +1277,46 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
         !loop.source_fragments.empty() || ordinaryForwardRetentionKind() != OrdinaryForwardRetentionKind::HostedExpertOverlay)
         return fail("Hosted ordinary ExpertOverlay retained owner changed before replay");
 
+    const bool submitted = replayExpertOverlayForward(signature, {.role = MoEOverlayInferenceGraphRole::MainDecode}, loop.stream.get(),
+        [sampler](void *txn_stream) -> bool { return sampler->launchOnStream(txn_stream); }, &retained_error);
+    if (!submitted)
+        return fail(retained_error);
+    if (out_producer_stream)
+        *out_producer_stream = loop.stream.get();
+    return true;
+}
+
+bool DeviceGraphOrchestrator::replayExpertOverlayForward(
+    const ForwardGraphSignature &signature, const ExpertOverlayForwardRows &rows, void *transaction_stream,
+    const DeviceGraphExecutor::PostParentLaunchHook &behind, std::string *error)
+{
+    const auto fail = [&](const std::string &reason)
+    {
+        if (error)
+            *error = reason;
+        return false;
+    };
+    if (error)
+        error->clear();
+    const bool prefill = rows.role == MoEOverlayInferenceGraphRole::MainPrefill;
+    if (!forward_engine_ || (!prefill && rows.role != MoEOverlayInferenceGraphRole::MainDecode))
+        return fail("An ExpertOverlay forward replays a retained graph of the main model");
+    std::string retained_error;
+    const auto retained = forward_engine_->retainedDecodeGraph(signature, &retained_error);
+    if (!retained)
+        return fail(retained_error);
+
     MoEOverlayInferenceExecutionDescriptor descriptor{
-        .graph_role = MoEOverlayInferenceGraphRole::MainDecode,
+        .graph_role = rows.role,
         .logical_step_id = 0,
         .placement_epoch =
             moe_overlay_inference_transaction_coordinator_
                 ? moe_overlay_inference_transaction_coordinator_
                       ->currentPlacementEpoch()
                 : 0,
-        .request_count = 1,
-        .logical_rows_per_request = 1,
-        .physical_rows_per_request = 1,
+        .request_count = rows.requests,
+        .logical_rows_per_request = rows.rows_per_request,
+        .physical_rows_per_request = rows.rows_per_request,
         .draft_depth = -1,
         .sidecar_depth = -1,
     };
@@ -1310,13 +1339,12 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
     if (!request_identity ||
         (graph_scope.active() &&
          (request_identity->generation() != binding.request_generation ||
-          binding.descriptor.graph_role !=
-              MoEOverlayInferenceGraphRole::MainDecode ||
+          binding.descriptor.graph_role != rows.role ||
           binding.descriptor.draft_depth != -1 ||
           binding.descriptor.sidecar_depth != -1)))
     {
         return fail(
-            "hosted ordinary ExpertOverlay binding disagrees with its request generation or serial decode role");
+            "hosted ordinary ExpertOverlay binding disagrees with its request generation or graph role");
     }
     const IComputeStage::MoEOverlayCollectiveRuntimeParams sparse_params{
         .generation_id = graph_scope.active()
@@ -1325,9 +1353,9 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
         .step_id = graph_scope.active()
                        ? binding.descriptor.logical_step_id
                        : 0,
-        .execution_semantics =
-            IComputeStage::MoEOverlayCollectiveRuntimeParams::
-                ExecutionSemantics::Decode,
+        .execution_semantics = prefill
+            ? IComputeStage::MoEOverlayCollectiveRuntimeParams::ExecutionSemantics::Prefill
+            : IComputeStage::MoEOverlayCollectiveRuntimeParams::ExecutionSemantics::Decode,
         .mtp_depth = -1,
         .placement_epoch = graph_scope.active()
                                ? binding.descriptor.placement_epoch
@@ -1368,13 +1396,10 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
         sparse_params,
         launch_dependency,
         *this,
-        loop.stream.get(),
+        transaction_stream,
         &forward_stream,
         &retained_error,
-        [sampler](void *txn_stream) -> bool
-        {
-            return sampler->launchOnStream(txn_stream);
-        });
+        behind);
 
     std::string finish_error;
     if (!graph_scope.finish(submitted, &finish_error))
@@ -1391,8 +1416,6 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
         return fail(
             "hosted ordinary ExpertOverlay forward published an invalid completion stream");
     }
-    if (out_producer_stream)
-        *out_producer_stream = loop.stream.get();
     return true;
 }
 }

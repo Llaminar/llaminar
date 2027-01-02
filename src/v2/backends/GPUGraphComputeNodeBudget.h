@@ -179,6 +179,45 @@ namespace llaminar2
     }
 
     /**
+     * @brief Enforce the budget for each layer by itself, so that a few layers of a model fail whenever all of them would.
+     *
+     * The budget of a complete graph includes a fixed allowance. A graph with few layers can hide several kernels too many for each
+     * layer in it: 10 for each of 6 layers fit, and 10 for each of 43 do not. This form works on a graph that the host serves once in
+     * every layer. What lies between two of these boundaries is the end of one layer and the beginning of the next, so one layer.
+     * A graph that passes stays within maxRecordedModelGraphComputeNodes() with any number of such layers.
+     * @param observed_compute_nodes Kernels of the complete graph.
+     * @param units Kernels of its parts in their order: before the first boundary, between each two, and behind the last.
+     * @param layer_count Layers of the graph.
+     * @param backend_name Backend identifier for the message.
+     * @param operation_name What was captured, for the message.
+     * @throws std::logic_error If there is not one boundary for each layer, so that no part is one layer.
+     * @throws GPUGraphComputeNodeBudgetExceededError If a layer, or everything outside the inner parts, needs more than its share.
+     */
+    inline void enforceEachModelLayerComputeNodeBudget(
+        std::size_t observed_compute_nodes,
+        std::span<const std::size_t> units,
+        std::size_t layer_count,
+        std::string_view backend_name,
+        std::string_view operation_name)
+    {
+        const std::string name(operation_name);
+        if (!layer_count || units.size() != layer_count + 1u)
+            throw std::logic_error(name + ": " + std::to_string(units.size()) + " captured parts do not belong to " + std::to_string(layer_count) + " layers");
+        std::size_t inner = 0u;
+        for (std::size_t i = 1u; i < layer_count; ++i)
+        {
+            if (units[i] > kMaxRecordedModelGraphComputeNodesPerLayer)
+                throw GPUGraphComputeNodeBudgetExceededError(units[i], kMaxRecordedModelGraphComputeNodesPerLayer, backend_name,
+                    name + ", from the experts of layer " + std::to_string(i - 1u) + " to those of layer " + std::to_string(i), 1u);
+            inner += units[i];
+        }
+        // The first and the last part hold one layer together, besides everything that belongs to none.
+        constexpr std::size_t outside = kRecordedModelGraphFixedOverheadComputeNodes + kMaxRecordedModelGraphComputeNodesPerLayer;
+        if (observed_compute_nodes < inner || observed_compute_nodes - inner > outside)
+            throw GPUGraphComputeNodeBudgetExceededError(observed_compute_nodes - inner, outside, backend_name, name + ", outside its inner layers", 1u);
+    }
+
+    /**
      * @brief Count distinct model layers (`layer<N>`, `layer_<N>`, `blk.<N>.`, `MTP<D>`)
      *        referenced by a `ComputeGraph`'s stage/node names.
      * @param node_names Ordered stage/node identifiers from a `ComputeGraph` or segment.

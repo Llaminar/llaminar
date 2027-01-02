@@ -9,6 +9,7 @@
 #pragma once
 
 #include "execution/config/RuntimeConfig.h"
+#include "execution/serving/IServingHostSteps.h"
 #include "execution/serving/IServingLowerTier.h"
 #include "execution/serving/IServingSession.h"
 #include "kernels/common/ServingStepRules.h"
@@ -88,6 +89,13 @@ public:
     virtual const ServingPageBuffer *collect(int seat, std::uint32_t first_page, std::uint32_t rows, ServingStateSource state, bool logits, std::string &error) = 0;
     /** @brief Apply @p commands in order, run up to @p steps steps and read the result. @return False if the device failed. */
     virtual bool run(std::span<const serving_step::Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error) = 0;
+    /**
+     * @brief Name the other ranks that take part in the bodies of this window; null takes them away again.
+     * @return False if its bodies need no host. Then @p steps is not kept. Otherwise run() fails without one.
+     */
+    virtual bool bindHostSteps(IServingHostSteps *steps) { (void)steps; return false; }
+    /** @brief Until now the session had nothing to run. Called before the next run(). */
+    virtual void resumeAfterIdle() {}
 };
 
 class GPUServingSession final : public IServingSession
@@ -166,6 +174,7 @@ private:
     std::uint64_t last_incarnation_ = 0;
     std::uint32_t last_order_ = 0;
     std::uint64_t suspensions_ = 0;
+    bool idle_ = true;                            ///< Nothing could run at some point since the last window.
     bool releases_first_ = false;                 ///< The commands let a request produce its first output.
     double last_step_ms_ = 0.0;                   ///< Smoothed wall ms per executed step for streaming flush cadence.
     std::string failure_;

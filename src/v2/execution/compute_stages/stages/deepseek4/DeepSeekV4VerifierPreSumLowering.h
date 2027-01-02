@@ -41,7 +41,8 @@ namespace llaminar2::deepseek4
         std::optional<PreAttentionSeats> seats{};
         unsigned seatWidth = 1u;  ///< Rows per request when seats is set and reqFirst/reqWidth are null.
         unsigned seatCount = 0u;  ///< Number of seats in the session banks when seats is set and registry is non-null.
-        bool exactPreSum = false; ///< True for single-device exact VerifierPreSumProgram::prepareServing (all codebooks, no TP2 decode flow).
+        bool exactPreSum = false; ///< True for exact VerifierPreSumProgram::prepareServing (all codebooks, no TP2 decode flow): one device, or shards with CPU experts.
+        bool joinsOutput = false; ///< With exactPreSum: one launch for the attention and its output projection, where the graph has no room for two.
         const std::uint8_t *reqFirst = nullptr; ///< Optional per-row first index of its request (mixed-width verification).
         const std::uint8_t *reqWidth = nullptr; ///< Optional per-row width of its request (mixed-width verification).
     };

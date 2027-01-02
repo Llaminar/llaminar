@@ -64,6 +64,9 @@ namespace llaminar2
         if (cudaLiveArrivalSites() && (!params_.device_id.is_cuda() || !has_canonical_ticket || metadata_only ||
             params_.canonical_route_ticket_storage->routeCapacity() <= kCUDACanonicalTicketBoundedSlots))
             return false;
+        if (params_.canonical_work == MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows && (!params_.device_id.is_cuda() || !has_canonical_ticket ||
+            metadata_only || params_.canonical_route_ticket_storage->routeCapacity() > kCUDASessionDecodeRouteSlots))
+            return false;
         if (!params_.device_id.is_gpu() || params_.layer_idx < 0 ||
             params_.bucket_rows <= 0 || params_.d_model <= 0 ||
             (metadata_only ? params_.output != nullptr :
@@ -115,7 +118,7 @@ namespace llaminar2
 
     std::uint64_t MoEOverlayTicketConsumeStage::graphCaptureVariantSignature() const
     {
-        if (!cudaLiveArrivalSites()) return 0u;
+        if (params_.canonical_work == MoEOverlayCanonicalRouteTicketWork::OriginalProtocol) return 0u;
         if (!params_.canonical_route_ticket_storage || !params_.output)
             throw std::logic_error("Canonical route ingress cannot identify missing owner bindings");
         const auto &ticket = *params_.canonical_route_ticket_storage;

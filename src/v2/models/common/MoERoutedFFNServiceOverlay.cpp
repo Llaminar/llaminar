@@ -77,6 +77,10 @@ namespace llaminar2
         const bool mapped_decode_shared_overlap = ctx.mapped_decode_shared_overlap;
         IMoERuntimeTable *const moe_runtime_table = ctx.moe_runtime_table;
         const bool ordinary_prefill_graph = ctx.ordinary_prefill_graph;
+        // One decode step of a serving session with CPU experts that has more routes than the one-row kernels take.
+        const auto route_slots = static_cast<std::size_t>(ctx.total_tokens) * static_cast<std::size_t>(ctx.effective_top_k);
+        const bool session_decode = core_.config().paged_serving_state && ctx.mapped_intermediate_shards && ctx.device.is_cuda() && !ordinary_prefill_graph &&
+            route_slots > kCUDACanonicalTicketBoundedSlots && route_slots <= kCUDASessionDecodeRouteSlots;
         const auto prefill_return_wire = policy_.prefill_return_wire;
         const bool permits_prefill_fixed_point =
             prefill_return_wire == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
@@ -694,7 +698,9 @@ namespace llaminar2
                                           graph_local_continuation_participant,
                                           continuation_root_participant)
                                     : MoERuntimeHistogramProducerRole::ProductionDecode,
-                                .source = routed_histogram_source,
+                                // A session decodes one row with the verifier kernels as well, but the experts see an ordinary decode then.
+                                .source = core_.config().paged_serving_state && mapped_intermediate_shards && total_tokens == 1
+                                    ? ExpertHistogramSource::DecodeToken : routed_histogram_source,
                             };
                     }
                     dispatch_params.output_lifetime = dispatch_output_lifetime;
@@ -3171,6 +3177,9 @@ namespace llaminar2
                         if (owns_counted_hosted_dispatch && !pending.storage->metadataOnly() &&
                             pending.storage->routeCapacity() > kCUDACanonicalTicketBoundedSlots)
                             consume_params.canonical_work = MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows;
+                        // The rows of several requests in one decode step: the layer has no kernels left for a separate acquire and release.
+                        else if (session_decode && !pending.storage->metadataOnly())
+                            consume_params.canonical_work = MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows;
 
                         const std::string consume_name =
                             prefix +
@@ -4069,6 +4078,8 @@ namespace llaminar2
                             : MoENodeLocalRoutePayloadPrecision::FP32;
                     if (mapped_intermediate_shards)
                         reduce_params.node_local_route_ownership = MoENodeLocalRouteOwnership::ContinuationCohort;
+                    reduce_params.node_local_session_decode = session_decode && use_mapped_sparse_routes &&
+                        reduce_params.reduction_role == MoECanonicalRouteReductionRole::NonRootParticipant;
                     reduce_params.domain_route_assignment =
                         domain_route_assignment;
                     reduce_params.external_route_source =

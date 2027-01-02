@@ -445,7 +445,9 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
         const std::size_t before = events.size();
         admit(events);
         // Clients learn that their request has started before its prompt runs, which can take long.
-        if (events.size() != before || !hasRunnableWork()) return events;
+        const bool runs = hasRunnableWork();
+        idle_ |= !runs;
+        if (events.size() != before || !runs) return events;
         if (tier_) exchange();
         for (auto &r : requests_) if (r.seat >= 0 && !r.opening) command(r);
         ServingWindowResult result;
@@ -467,6 +469,8 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
                 : static_cast<std::uint32_t>(kStreamingFlushBudgetMs / last_step_ms_);
             steps = std::clamp(budget_steps, 1u, window_steps_);
         }
+        // The caller does not call step() again before something can run, so a pause begins only behind a step that leaves nothing to do.
+        if (std::exchange(idle_, false)) device_.resumeAfterIdle();
         const auto run_started = std::chrono::steady_clock::now();
         const bool ran = device_.run(commands_, steps, result, error);
         if (ran && steps > 0u && !urgent_flush)
@@ -521,6 +525,7 @@ std::vector<ServingBatchEvent> GPUServingSession::step()
     {
         fail(e.what(), events);
     }
+    idle_ |= !hasRunnableWork();
     return events;
 }
 

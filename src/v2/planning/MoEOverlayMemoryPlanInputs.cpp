@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <set>
 #include "execution/moe/MoEExpertOwnerMap.h"
+#include "execution/moe/MoEOverlayDecodeCapacity.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEOverlayNoPeerResidency.h"
 
@@ -51,7 +52,8 @@ std::shared_ptr<const MoEOverlayActivationBatchInventory> MoEOverlayActivationBa
     PipelineForwardOnlyGraphOwner forward_only_owner)
 {
     if (!family.valid() || segment_rows <= 0 || batch <= 0 ||
-        family.max_request_count != batch || query_programs == 0 ||
+        // A serving session runs one request per graph, except in its decode steps: those have one row of each.
+        (family.max_request_count != batch && (batch != 1 || family.max_request_count != family.max_decode_rows)) || query_programs == 0 ||
         query_programs > kSparseQueryExecutionProgramCount || prefill_rows.empty() ||
         !std::is_sorted(prefill_rows.begin(), prefill_rows.end()) ||
         std::adjacent_find(prefill_rows.begin(), prefill_rows.end()) != prefill_rows.end() ||
@@ -545,11 +547,11 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputsImpl(
              static_cast<std::uint32_t>(request.model.expert_count)))
         throw std::invalid_argument("ExpertOverlay device capacity policy differs from its retained routed graph interval");
 
-    const int decode_rows = retainsMTPGraphCapacity(mtp)
-        ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp)) : plan.speculative_target_rows;
+    const auto decode = MoEOverlayDecodeCapacity::of(plan, mtp);
+    const int decode_rows = decode.rows;
     if (family.max_decode_rows != decode_rows ||
-        family.max_request_count != plan.runtime.batch_size ||
-        family.max_mtp_draft_depth != (retainsMTPGraphCapacity(mtp) ? resolveMTPRetainedDraftCapacity(mtp) : decode_rows - 1))
+        family.max_request_count != decode.requests ||
+        family.max_mtp_draft_depth != decode.draft_depth)
         throw std::invalid_argument("ExpertOverlay memory graph family differs from retained MTP/request capacity");
     if (request.prefill.bucket_rows.empty())
         throw std::invalid_argument("ExpertOverlay memory inputs require an explicit prefill graph bucket inventory");

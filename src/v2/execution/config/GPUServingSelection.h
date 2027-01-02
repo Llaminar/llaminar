@@ -28,8 +28,12 @@ struct GPUServingFacts
     bool mtp = false;                 ///< The server keeps capacity for speculative decoding.
     bool drafter = false;             ///< The drafts come from a model of their own.
     bool block_drafter = false;       ///< That drafter proposes a whole block at once (DSpark).
+    bool cpu_experts = false;         ///< The cards share the experts with CPU shards on the same host.
+    bool images = false;              ///< The server has a vision projector (--mmproj).
     std::string_view architecture;
 };
+/** Requests that a session with CPU experts runs together at most: the CPU ranks retain one exact graph for each number of rows. */
+inline constexpr int kMostGPUServingSeatsWithCPUExperts = 8;
 /** @return Why these facts keep the ring, or empty if the pool serves them. */
 inline std::string gpuServingRefusal(const GPUServingFacts &facts)
 {
@@ -39,6 +43,11 @@ inline std::string gpuServingRefusal(const GPUServingFacts &facts)
     const auto &can = modelCapabilitiesOf(facts.architecture);
     if (!(facts.cuda_cards == 1 ? can.paged_gpu_kv : can.paged_gpu_group))
         return "the " + std::string(facts.architecture) + " graph has no serving bodies for " + (facts.cuda_cards == 1 ? "a single GPU yet" : "several GPUs yet");
+    if (facts.cpu_experts && (facts.drafter || facts.mtp))
+        return "a session with CPU experts does not draft yet; start with --no-mtp";
+    // Its prompt pieces have exact sizes, so a piece can end inside an image, whose rows all attend to each other.
+    if (facts.cpu_experts && facts.images)
+        return "a session with CPU experts takes text only; start without --mmproj, or keep every expert on the CUDA cards (one --expert-tier)";
     if (facts.drafter && !(facts.block_drafter && can.paged_gpu_predictor))
         return "the drafter of the " + std::string(facts.architecture) + " model has no serving bodies on a GPU yet (--no-mtp leaves it out)";
     if (facts.mtp && !can.paged_gpu_predictor)
@@ -108,6 +117,7 @@ struct GPUServingRequest
     int drafts = 0;                   ///< Tokens that a request drafts at most in one step; zero without a predictor.
     std::optional<PagedKVTierLimits> lower_tier{}; ///< RAM, and maybe disk, below the GPU. Absent: pages exist on the GPU only.
     bool records_logits = false;      ///< Diagnostic: requests may ask for the logits behind their outputs.
+    bool cpu_experts = false;         ///< Steps also need experts on CPUs: the host takes part in every turn of a window.
     /**
      * Memory that the session may take on each card; more would be missing for owners that are planned after it. Zero: just what one full
      * context takes, to learn how much the others leave. Absent: whatever the plan leaves.

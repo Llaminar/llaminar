@@ -2096,6 +2096,9 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 firstRows->seatCount = serving_body_->model->seats;
                 firstRows->reqFirst = serving_body_->row_req_first;
                 firstRows->reqWidth = serving_body_->row_req_width;
+                // The hand-over to the CPU experts takes launches of its own, and a layer has room for eight.
+                firstRows->joinsOutput = core_.config().moe.routed_expert_plan &&
+                    deepseek4::MappedShardDomain::bind(*core_.config().moe.routed_expert_plan).has_value();
             }
             else if (local == 0)
                 for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
@@ -2145,7 +2148,12 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                     composer.ref(recorded.ordered_return_node), composer.ref(recorded.combine_node)};
             deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len, frontiers, {}, secondRows);
             if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
-                lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, DeviceRowRange::fullyActive(input.seq_len));
+            {
+                const auto fixed = DeviceRowRange::fullyActive(input.seq_len);
+                // The verifier rows of a drafter keep the separate publishers, with which that path was qualified.
+                if (serving_body_) lowerCUDAPrefillCpuHandover(graph, recorded.ffn_prefix, fixed, nullptr);
+                lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, fixed);
+            }
             return;
         }
         joinFirstHalf();

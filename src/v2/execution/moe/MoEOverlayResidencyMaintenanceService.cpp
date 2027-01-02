@@ -211,8 +211,9 @@ namespace llaminar2
         if (config_.authority->optimizationDemandActive())
         {
             config_.authority->movementPace().completeStep(
-                progress.phase == MoEOverlayInferenceProgressPhase::Prefill
-                    ? ExpertHistogramSource::PrefillChunk : ExpertHistogramSource::DecodeToken,
+                progress.phase == MoEOverlayInferenceProgressPhase::Prefill ? ExpertHistogramSource::PrefillChunk
+                    : progress.phase == MoEOverlayInferenceProgressPhase::GroupedDecode ? ExpertHistogramSource::GroupedVerifier
+                                                                                        : ExpertHistogramSource::DecodeToken,
                 progress.completed_logical_tokens, moeOverlaySteadyNanoseconds());
             saturatingAtomicAdd(
                 inference_progress_tokens_,

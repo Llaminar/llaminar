@@ -21,7 +21,7 @@ The published `UD-Q8_K_XL` GGUF of Vision-Exp contains the target only. Export a
 | One CPU participant | Admitted | Admitted |
 | One CUDA card | Refused: only tiny models have passed | Refused: only tiny models have passed |
 | Two CUDA cards of one rank that share every layer | Admitted: text, committed state and logits equal ordinary decode, [1.85x as fast on code, 1.48x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); pictures need the BF16 drafter | Admitted: same equality, [1.70x as fast on code, 1.55x on other text](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26) |
-| Those two cards with one CPU expert shard each (2 CUDA + 2 CPU) | Admitted with a fixed depth: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); no speed measured, no pictures | Admitted with a fixed depth: same |
+| Those two cards with one CPU expert shard each (2 CUDA + 2 CPU) | At present no command runs it: on GPUs the drafter needs a serving session, and a session with CPU experts does not draft ([#172](https://github.com/Llaminar/llaminar/issues/172)). Before that it was admitted with a fixed depth: [text requests equal ordinary decode](DEEPSEEK_V4_SPECULATIVE_EVIDENCE.md#gpu-runs-december-26); no speed measured, no pictures | Admitted with a fixed depth: same |
 | Three or more CUDA cards | Refused: never run | Refused: never run |
 | Other ExpertOverlay placements, such as one GPU with CPU experts | Not implemented | Not implemented |
 | ROCm, pipeline parallelism, more than one request | Not implemented | Not implemented |

@@ -40,6 +40,7 @@ namespace llaminar2::deepseek4::cuda
         const std::uint8_t *reqFirst = nullptr; ///< Optional per-row first row of its request (null = uniform seatWidth).
         const std::uint8_t *reqWidth = nullptr; ///< Optional per-row width of its request (null = uniform seatWidth).
         std::uint8_t *pendingRaw = nullptr;     ///< Staged packed raw records (rows * entryBytes) to preserve pre-attention ring slots at pos >= window.
+        bool joinsOutput = false;               ///< Run the output projection in the grid of the attention: one launch less, at the occupancy of the attention.
     };
 
     /** @brief Cold-prepared program of one layer and one verifier width. */

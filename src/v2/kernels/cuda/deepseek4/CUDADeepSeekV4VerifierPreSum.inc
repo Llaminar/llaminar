@@ -818,19 +818,25 @@ namespace
         wave::publishResidentProjectionWave<domain, false, form>(a.query, a.bank, rows, scratch.ingress.projection, grid);
     }
 
-    /** @brief General all-codebook serving attention output: wo_a + wo_b (zero-spill across all 5 CUDA archs). */
-    extern "C" __global__ __launch_bounds__(cuda_detail::kThreads) void deepSeekV4ServingOutputGeneral(
-        const __grid_constant__ ServingVerifierArguments sv)
+    /** @brief General output projections of all codebooks over @p shared. */
+    __device__ __forceinline__ void executeServingOutputGeneral(const ServingVerifierArguments &sv, std::uint8_t *shared)
     {
         const auto rows = static_cast<unsigned>(sv.layer.rows);
         if (!rows) cuda_detail::invalidDeviceState();
-        extern __shared__ __align__(16) std::uint8_t shared[];
         auto &scratch = *reinterpret_cast<post_attention::PrefillOutputScratch *>(shared);
         const auto grid = cooperative_groups::this_grid();
         constexpr auto domain = wave::bk::ResidentBK64TileDomain::AllCodebooks;
         constexpr auto form = wave::ResidentFloatingTileForm::CompactWarpColumn;
         post_attention::publishPrefillLowRank(sv.output, rows, scratch, grid);
         wave::publishResidentProjectionWave<domain, false, form>(sv.output.output, sv.output.bank, rows, scratch.projection, grid);
+    }
+
+    /** @brief General all-codebook serving attention output: wo_a + wo_b (zero-spill across all 5 CUDA archs). */
+    extern "C" __global__ __launch_bounds__(cuda_detail::kThreads) void deepSeekV4ServingOutputGeneral(
+        const __grid_constant__ ServingVerifierArguments sv)
+    {
+        extern __shared__ __align__(16) std::uint8_t shared[];
+        executeServingOutputGeneral(sv, shared);
     }
 
     /** @brief High-occupancy (3-4 CTAs/SM, 4 KB SMEM, L1I-fit) serving ingress: priorFFN, mix, HC read, norm, bottleneck, query. */
@@ -927,6 +933,37 @@ namespace
     {
         __shared__ ServingOutputScratch scratch;
         executeServingOutputFast<true>(sv, scratch);
+    }
+
+    /**
+     * @brief The history kernel and behind it the output projection, in one grid.
+     *
+     * The phases and their arithmetic are those of the two separate kernels. The attention ends with a grid join, so the output
+     * reads complete rows, and the two phases share the block's dynamic memory one after the other.
+     */
+    template<bool General>
+    __device__ __forceinline__ void executeServingHistoryOutput(const PrefillIngressArgs &a, const ServingVerifierArguments &sv,
+        std::uint8_t *shared, std::uint32_t &seat)
+    {
+        const auto rows = static_cast<unsigned>(a.rows.physicalRows());
+        if (!rows || rows != static_cast<unsigned>(sv.layer.rows)) cuda_detail::invalidDeviceState();
+        publishServingHistory<ServingHistoryScratch>(a, sv, rows, shared, seat, cooperative_groups::this_grid());
+        if constexpr (General) executeServingOutputGeneral(sv, shared);
+        else executeServingOutputFast<true>(sv, *reinterpret_cast<ServingOutputScratch *>(shared));
+    }
+    extern "C" __global__ __launch_bounds__(cuda_detail::kThreads) void deepSeekV4ServingHistoryOutputFast(
+        const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ ServingVerifierArguments sv)
+    {
+        extern __shared__ __align__(16) std::uint8_t servingHistoryShared[];
+        __shared__ std::uint32_t sServingSeat;
+        executeServingHistoryOutput<false>(a, sv, servingHistoryShared, sServingSeat);
+    }
+    extern "C" __global__ __launch_bounds__(cuda_detail::kThreads) void deepSeekV4ServingHistoryOutputGeneral(
+        const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ ServingVerifierArguments sv)
+    {
+        extern __shared__ __align__(16) std::uint8_t servingHistoryShared[];
+        __shared__ std::uint32_t sServingSeat;
+        executeServingHistoryOutput<true>(a, sv, servingHistoryShared, sServingSeat);
     }
 }
 
@@ -1090,15 +1127,18 @@ VerifierPreSumProgram VerifierPreSumProgram::prepareServing(DeviceId device, con
     const unsigned woPasses = (live + kServingWoRows - 1u) / kServingWoRows;
     const unsigned woTotalOutputs = static_cast<unsigned>(sv.output.lowRank.groups) * static_cast<unsigned>(sv.output.lowRank.rank);
     const unsigned woWork = (woTotalOutputs * woPasses + cuda_detail::kWarps - 1u) / cuda_detail::kWarps;
-    const auto historyShared = std::max(sizeof(ServingHistoryScratch), idxSharedTotal);
+    const auto outputShared = !serving.joinsOutput ? std::size_t{0} : fastOutput ? sizeof(ServingOutputScratch) : sizeof(post_attention::PrefillOutputScratch);
+    const auto historyShared = std::max({sizeof(ServingHistoryScratch), idxSharedTotal, outputShared});
     const auto historyNative = Native::prepare(device,
-        reinterpret_cast<const void *>(deepSeekV4ServingHistoryKernel),
+        !serving.joinsOutput ? reinterpret_cast<const void *>(deepSeekV4ServingHistoryKernel)
+            : fastOutput ? reinterpret_cast<const void *>(deepSeekV4ServingHistoryOutputFast)
+                         : reinterpret_cast<const void *>(deepSeekV4ServingHistoryOutputGeneral),
         cuda_detail::kThreads, historyShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve);
     const unsigned headWork = live * static_cast<unsigned>(a.queryFinish.heads + (s.index ? s.shortlist.heads : 0));
     const unsigned sparseWork = live * ((static_cast<unsigned>(s.heads) + cuda_detail::kAttentionHeadTile - 1u) / cuda_detail::kAttentionHeadTile) *
         static_cast<unsigned>(kDeepSeekV4SparseAttentionChunks);
     const unsigned idxWork = s.index ? live * static_cast<unsigned>((s.contextLimit / 4 + static_cast<int>(cuda_detail::kThreads) - 1) / static_cast<int>(cuda_detail::kThreads)) : 0u;
-    const unsigned historyBlocks = std::min(historyNative.maximumGrid(), std::max({headWork, sparseWork, idxWork, live}));
+    const unsigned attentionWork = std::max({headWork, sparseWork, idxWork, live});
 
     const auto ingressNative = fastIngress
         ? Native::prepare(device,
@@ -1108,14 +1148,14 @@ VerifierPreSumProgram VerifierPreSumProgram::prepareServing(DeviceId device, con
         : Native::prepare(device,
             reinterpret_cast<const void *>(deepSeekV4ServingIngressGeneral),
             cuda_detail::kThreads, sizeof(ServingGeneralIngressScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve);
-    const auto outputNative = fastOutput
+    const auto outputNative = serving.joinsOutput ? std::nullopt : std::optional{fastOutput
         ? Native::prepare(device,
             pureQ8Output ? reinterpret_cast<const void *>(deepSeekV4ServingOutputQ8)
                          : reinterpret_cast<const void *>(deepSeekV4ServingOutputFast),
             cuda_detail::kThreads, 0u, generation, NativeResidentLaunchPolicy::Cooperative, reserve)
         : Native::prepare(device,
             reinterpret_cast<const void *>(deepSeekV4ServingOutputGeneral),
-            cuda_detail::kThreads, sizeof(post_attention::PrefillOutputScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve);
+            cuda_detail::kThreads, sizeof(post_attention::PrefillOutputScratch), generation, NativeResidentLaunchPolicy::Cooperative, reserve)};
 
     unsigned ingressWork = prefillIngressGrid(a, live, ingressNative.maximumGrid());
     if (fastIngress)
@@ -1128,7 +1168,8 @@ VerifierPreSumProgram VerifierPreSumProgram::prepareServing(DeviceId device, con
     const unsigned outputWork = fastOutput
         ? std::max(woWork, verifier_rows::q8OrFloatWork(sv.output.output, live))
         : std::max(post_attention::prefillProjectionWork(sv.output, live), woWork);
-    const unsigned outputBlocks = std::min(outputNative.maximumGrid(), outputWork);
+    const unsigned historyBlocks = std::min(historyNative.maximumGrid(), serving.joinsOutput ? std::max(attentionWork, outputWork) : attentionWork);
+    const unsigned outputBlocks = outputNative ? std::min(outputNative->maximumGrid(), outputWork) : 0u;
 
     return VerifierPreSumProgram(std::make_shared<const Impl>(Impl{
         a, {}, sv, ingressNative, ingressBlocks, fastIngress && fastOutput, true,
@@ -1146,7 +1187,7 @@ void VerifierPreSumProgram::record(void *stream, std::uint64_t generation) const
         void *outArgs[]{&serving};
         Native::launch(impl_->native, inArgs, impl_->blocks, stream, generation);
         Native::launch(*impl_->servingHistory, histArgs, impl_->historyBlocks, stream, generation);
-        Native::launch(*impl_->servingOutput, outArgs, impl_->outputBlocks, stream, generation);
+        if (impl_->servingOutput) Native::launch(*impl_->servingOutput, outArgs, impl_->outputBlocks, stream, generation);
         return;
     }
     auto banks = impl_->banks;

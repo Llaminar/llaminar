@@ -19,6 +19,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <random>
@@ -129,8 +131,27 @@ public:
         const bool ended = capture->endCapture();
         if (status != cudaSuccess) error = cudaGetErrorString(status);
         if (!ended || !error.empty()) return std::nullopt;
-        return ServingBody{capture.get(), logitsOf(r), hidden_};
+        if (!hosted) return ServingBody{capture.get(), logitsOf(r), hidden_};
+        if (!capture->instantiate()) { error = "no graph"; return std::nullopt; }
+        return ServingBody{nullptr, logitsOf(r), hidden_, false, nullptr, static_cast<std::uint32_t>(captures_.size()) - 1u, capture->computeNodeCount()};
     }
+    bool launchHostedBody(const HostedServingLaunch &launch, std::string &error) override
+    {
+        ++launches;
+        if (launches == fails_at) { error = "the toy model was told to fail"; return false; }
+        if (!captures_.at(launch.body)->launch() || !launch.behind()) { error = "no launch"; return false; }
+        // As the service of CPU tickets: it returns only when the GPU has reached them, or after its deadline.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (waits_for_gpu && !abandoned && cudaStreamQuery(static_cast<cudaStream_t>(launch.stream)) == cudaErrorNotReady)
+            if (std::chrono::steady_clock::now() > until) { error = "the GPU did not reach its tickets"; return false; }
+        return true;
+    }
+    bool hosted = false;     ///< Its bodies need the host, as those of a model with experts on CPUs.
+    int launches = 0;
+    int fails_at = 0;        ///< This launch does not happen; zero for none.
+    bool waits_for_gpu = false; ///< A launch waits for its GPU, as with CPU tickets.
+    std::atomic<bool> abandoned = false;
+    void abandonHostedBodies() noexcept override { abandoned = true; }
     bool uses_states = true; ///< Whether the recurrent state changes the outputs.
     int bodies = 0;
     bool skip_attention = false;

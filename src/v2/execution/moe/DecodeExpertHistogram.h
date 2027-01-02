@@ -108,7 +108,7 @@ namespace llaminar2
         Serial,
         /** MTP depth stays positive; serial decode is catch-up/tail only. */
         PositiveDepthMTP,
-        /** Runtime policy may select either serial decode or positive-depth MTP. */
+        /** One step may have one decode row or several: by the depth of MTP, or by the requests of a serving session. */
         AdaptiveSerialOrMTP,
     };
 

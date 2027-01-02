@@ -14,6 +14,7 @@
 #include "planning/PagedKVInstancePlan.h"
 #include "planning/PagedKVInstanceFactory.h"
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
+#include "execution/moe/MoEOverlayDecodeCapacity.h"
 #include "execution/moe/MoEOverlayRestorationGeometry.h"
 #include "execution/moe/MoEOverlayRowCandidateFinalization.h"
 #include "execution/diagnostics/QueryKVGeometryObservation.h"

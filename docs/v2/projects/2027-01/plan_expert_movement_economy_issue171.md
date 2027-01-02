@@ -293,6 +293,7 @@ Moving is plain `--moe-residency-maintenance dynamic`, as a user gets it. Binary
 **Also needed**
 
 - Kernel inventory and zero spills of the same binary, on `master` plus our changes.
+- Byte-identical logits after reset and replay.
 - Two-GPU runs without CPU experts are unchanged.
 - Unit tests and `ProductionTestPreflight` tests of everything touched, and a ROCm build in CI.
 

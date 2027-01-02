@@ -1129,6 +1129,18 @@ namespace llaminar2
             const ForwardGraphSignature &signature,
             std::string *error = nullptr) const;
 
+        /** @brief Kernels of one replay of a retained graph. */
+        struct RetainedKernelCount
+        {
+            std::size_t all = 0u;           ///< Of the complete graph, with what its composition added.
+            std::vector<std::size_t> units; ///< Of each captured part between two boundaries of the host, in their order.
+        };
+        /** @return The kernels of a retained graph, or zeros if there is none. It reads the native graphs, so use it at setup only. */
+        RetainedKernelCount retainedDecodeKernelCount(const ForwardGraphSignature &signature) const;
+        /** @brief End the host's waits for the tickets of a retained graph, see MoEOverlayDispatchTicketStorage::abandonCapturedPublication(). */
+        void abandonCapturedTickets(const ForwardGraphSignature &signature) const noexcept;
+
+
         /**
          * @brief Export the active native units of one exact retained decode graph.
          *

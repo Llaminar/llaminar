@@ -21,8 +21,9 @@ std::shared_ptr<const DeepSeekV4ServingRows> DeepSeekV4ServingRows::declare(cons
     require(request.device.is_cuda() && request.context > 0 && request.vocabulary > 0, "they need a CUDA card, a context and a vocabulary");
     require(request.rows > 0 && request.rows <= static_cast<int>(serving_step::kMaxBodyRows), "one launch does not take that many rows");
     require(request.cards >= 1 && request.vocabulary % request.cards == 0, "they need equal shards across one or more cards");
-    const bool decodeRows = request.cards > 1 && requiresGroupedRoutedPrefillWorkspace(request.arithmetic);
-    require(request.cards == 1 || decodeRows, "multi-card serving rows require the grouped BF16 decode dataflow");
+    // The decode dataflow folds all experts of a row on the card. With CPU experts the rows use the exact verifier kernels instead.
+    const bool decodeRows = request.cards > 1 && !request.cpu_experts && requiresGroupedRoutedPrefillWorkspace(request.arithmetic);
+    require(request.cards == 1 || decodeRows || request.cpu_experts, "multi-card serving rows require the grouped BF16 decode dataflow or CPU experts");
     const auto partition = DeepSeekV4TensorParallelGeometry::partition(model, request.cards);
     const int heads = partition.shard(0).head_count;
     for (int card = 1; card < request.cards; ++card) require(partition.shard(card).head_count == heads, "the cards have different numbers of heads");

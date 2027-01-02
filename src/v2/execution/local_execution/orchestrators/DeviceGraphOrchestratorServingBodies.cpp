@@ -8,6 +8,8 @@
 #include "DeviceGraphOrchestrator.h"
 
 #include "backends/GPUDeviceContextPool.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
+#include "utils/PerfStatsCollector.h"
 #include "execution/serving/GPUServingCodecTables.h"
 #include "execution/serving/GPUServingGeometry.h"
 #include "execution/serving/GPUServingRecurrentStateBank.h"
@@ -377,17 +379,30 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
     if (!forward_engine_->execute(servingBodyInput(request, ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch), output, *this, &signature) || !signature)
         return fail("the forward graph could not be captured (see the error above)");
     std::string detail;
-    const auto body = forward_engine_->deviceLoopGraphTemplate(*signature, &detail);
-    if (!body) return fail("the forward graph is not one complete capture: " + detail);
+    const IGPUGraphCapture *capture = nullptr;
+    std::optional<std::uint32_t> hosted;
+    if (gpu_serving_->cpu_experts)
+    {
+        // The host serves the experts on CPUs while this graph runs, so no loop on the device can contain it.
+        if (!forward_engine_->retainedDecodeGraph(*signature, &detail)) return fail("the forward graph was not retained: " + detail);
+        hosted = static_cast<std::uint32_t>(hosted_serving_bodies_.size());
+        hosted_serving_bodies_.push_back(*signature);
+    }
+    else
+    {
+        const auto body = forward_engine_->deviceLoopGraphTemplate(*signature, &detail);
+        if (!body) return fail("the forward graph is not one complete capture: " + detail);
+        capture = body->capture;
+    }
     const auto at = [](const ITensor *tensor) { return static_cast<const float *>(dynamic_cast<const TensorBase &>(*tensor).gpu_data_ptr()); };
     if (request.kind == ServingBodyRequest::Kind::PredictorKV)
-        return ServingBody{body->capture};
+        return ServingBody{capture};
     if (request.kind == ServingBodyRequest::Kind::Predictor && gpu_serving_->block_drafts)
     {
         const float *conf = nullptr;
         if (dspark_cuda_sidecar_ && dspark_cuda_sidecar_->manifest().method() != DrafterMethod::LearnedNextN)
             if (const auto *tensor = arena_->getTensor(BufferId::DSPARK_CONFIDENCE)) conf = at(tensor);
-        return ServingBody{body->capture, nullptr, nullptr, false, conf};
+        return ServingBody{capture, nullptr, nullptr, false, conf};
     }
     if (!output.logits || !at(output.logits)) return fail("the logits of the body have no device memory");
     const bool compact_argmax =
@@ -396,7 +411,39 @@ std::optional<ServingBody> DeviceGraphOrchestrator::captureServingBody(const Ser
         graph_builder_->architectureName() == "qwen4exp" &&
         argmax_partial_vals_dev_ != nullptr && argmax_partial_idxs_dev_ != nullptr &&
         argmax_partial_capacity_ >= 1;
-    return ServingBody{body->capture, at(output.logits), hidden ? at(hidden) : nullptr, compact_argmax};
+    std::size_t kernels = 0;
+    if (hosted)
+    {
+        const auto counted = forward_engine_->retainedDecodeKernelCount(*signature);
+        kernels = counted.all;
+        const std::string what = request.piece ? "prompt piece" : "decode rows";
+        const auto layers = static_cast<std::size_t>(graph_builder_->config().n_layers);
+        PerfStatsCollector::addCounter("serving", "body_kernels", static_cast<double>(counted.all), "setup", state_.device_id.toString(),
+            {{"body", what}, {"rows", std::to_string(request.rows)}, {"layers", std::to_string(layers)},
+             {"most_per_layer", std::to_string(counted.units.size() > 2u ? *std::max_element(counted.units.begin() + 1, counted.units.end() - 1) : 0u)}});
+        // For each layer, not only for all together: a check on a few layers must fail if the complete model would not start.
+        enforceEachModelLayerComputeNodeBudget(counted.all, counted.units, layers, "CUDA", "serving body of " + std::to_string(request.rows) + " " + what);
+    }
+    return ServingBody{capture, at(output.logits), hidden ? at(hidden) : nullptr, compact_argmax, nullptr, hosted, kernels};
+}
+
+bool DeviceGraphOrchestrator::launchHostedBody(const HostedServingLaunch &launch, std::string &error)
+{
+    if (launch.body >= hosted_serving_bodies_.size() || launch.requests <= 0 || launch.rows % launch.requests || !launch.stream)
+    {
+        error = "a serving body with CPU experts was launched without its graph, rows or stream";
+        return false;
+    }
+    using Role = MoEOverlayInferenceGraphRole;
+    return replayExpertOverlayForward(hosted_serving_bodies_[launch.body],
+        {.role = launch.piece ? Role::MainPrefill : Role::MainDecode, .requests = launch.requests, .rows_per_request = launch.rows / launch.requests},
+        launch.stream, [&](void *) { return !launch.behind || launch.behind(); }, &error);
+}
+
+void DeviceGraphOrchestrator::abandonHostedBodies() noexcept
+{
+    // The bodies were all captured before the first window, so nobody changes these lists any more.
+    for (const auto &signature : hosted_serving_bodies_) forward_engine_->abandonCapturedTickets(signature);
 }
 
 bool DeviceGraphOrchestrator::admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error)
@@ -432,8 +479,7 @@ void DeviceGraphOrchestrator::reportGPUServingWindow(const CUDAServingWindowDevi
 #endif
 
 std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGroup(
-    std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange,
-    std::function<bool(std::string &error)> host_poll)
+    std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange)
 {
 #if defined(HAVE_CUDA)
     const auto started = std::chrono::steady_clock::now();
@@ -451,14 +497,14 @@ std::unique_ptr<IServingWindowDevice> DeviceGraphOrchestrator::openGPUServingGro
             throw std::runtime_error("the cards have no direct access to each other");
     }
     auto group = std::make_unique<CUDAServingWindowGroup>(*runners.front()->gpu_serving_, std::move(cards), runners.front()->servingCodecParameters(),
-        CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }, .poll = std::move(host_poll)});
+        CUDAServingWindowGroup::Limits{.abort = [&exchange] { return exchange.signalNativeCompletionAbort(); }});
     if (runners.front()->gpu_serving_->most_drafts && !runners.front()->gpu_serving_->cost_target_base_us)
         (void)group->calibrateStepCostLedger();
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     for (std::size_t i = 0; i < runners.size(); ++i) runners[i]->reportGPUServingWindow(group->card(i), seconds);
     return group;
 #else
-    (void)runners; (void)exchange; (void)host_poll;
+    (void)runners; (void)exchange;
     throw std::runtime_error("this build has no serving window for several GPUs");
 #endif
 }

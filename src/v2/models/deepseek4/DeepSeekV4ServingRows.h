@@ -24,9 +24,10 @@ public:
         int context = 0;
         int cards = 0;   ///< That compute each layer together.
         int vocabulary = 0;
+        bool cpu_experts = false; ///< The cards share the experts with CPU shards, so no row can fold its experts on the card.
         CountedRoutedArithmetic arithmetic{};
     };
-    /** @throws std::invalid_argument for a request whose rows cannot run as decode rows. */
+    /** @throws std::invalid_argument for a request whose rows cannot have the bytes of a decode step. */
     [[nodiscard]] static std::shared_ptr<const DeepSeekV4ServingRows> declare(const DeepSeekV4MemoryGeometry &model, const Request &request);
 
     [[nodiscard]] const std::shared_ptr<const DeepSeekV4VerifierWorkspace> &workspace() const noexcept { return workspace_; }

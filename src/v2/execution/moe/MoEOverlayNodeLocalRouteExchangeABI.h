@@ -35,6 +35,12 @@
 
 namespace llaminar2
 {
+    /**
+     * Route slots of the one-CTA forms for a serving session: eight requests with up to eight routes each.
+     * A layer of a graph may have eight kernels, and the forms with an acquire and a release of their own need three here.
+     */
+    inline constexpr std::size_t kCUDASessionDecodeRouteSlots = 64u;
+
     /** Binary identity of a node-local canonical-route lane (`NLRE`). */
     inline constexpr std::uint32_t kMoENodeLocalRouteExchangeMagic =
         0x45524c4eu;
@@ -256,6 +262,8 @@ namespace llaminar2
          * upper bound only. No assignment outside the current prefix is valid. */
         const std::int32_t *counted_rows = nullptr;
         std::uint32_t counted_top_k = 0u;
+        /** The decode rows of a serving session: one CUDA CTA acquires, copies and releases, for up to kCUDASessionDecodeRouteSlots slots. */
+        bool session_decode = false;
 
         /** @return Whether the fixed or device-counted producer launch is complete. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
@@ -267,7 +275,10 @@ namespace llaminar2
                    live_route_slots <= lane.route_capacity &&
                    (counted_rows ? counted_top_k && live_route_slots % counted_top_k == 0u &&
                        ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
-                       payload_precision == MoENodeLocalRoutePayloadPrecision::FP32 : counted_top_k == 0u);
+                       payload_precision == MoENodeLocalRoutePayloadPrecision::FP32 : counted_top_k == 0u) &&
+                   (!session_decode || (!counted_rows && live_route_slots <= kCUDASessionDecodeRouteSlots &&
+                       ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+                       payload_precision == MoENodeLocalRoutePayloadPrecision::FP32));
         }
     };
 

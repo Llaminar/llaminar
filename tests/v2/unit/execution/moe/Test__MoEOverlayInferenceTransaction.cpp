@@ -1817,6 +1817,57 @@ namespace llaminar2::test
         EXPECT_EQ(progress, 480u);
     }
 
+    /**
+     * @test One command covers a serving window: pieces of prompts between decode steps of one to eight requests.
+     *
+     * Every body is a sequence of its own. The expert ranks get exactly one ticket for each, with its real number of requests.
+     * Nothing stays behind for the next window, which may find moved experts.
+     */
+    TEST(Test__MoEOverlayInferenceTransaction, ServingWindowMixesPromptPiecesWithDecodeStepsOfSeveralRequests)
+    {
+        using Role = MoEOverlayInferenceGraphRole;
+        auto publisher = std::make_shared<RecordingPublisher>(1);
+        MoEOverlayInferenceTransactionCoordinator coordinator({
+            .publishers = {publisher}, .graph_plan = coordinatorGraphPlan(2), .continuation_participant_count = 2,
+            .ticket_authority_participant_index = 0,
+            .participant_completion_boundaries = {MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous, MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous},
+            .max_transactions_per_command = 4, .max_mtp_draft_depth = 0});
+        std::uint64_t epoch = 41;
+        std::size_t bodies = 0;
+        for (std::uint64_t window = 1; window <= 3; ++window)
+        {
+            ASSERT_TRUE(coordinator.beginCommand(command(9, window, epoch)));
+            for (int requests = 1; requests <= 8; ++requests)
+                for (const Role role : {Role::MainDecode, Role::MainPrefill})
+                {
+                    const int rows = role == Role::MainDecode ? 1 : 1 << requests;
+                    SCOPED_TRACE(::testing::Message() << "window " << window << " requests " << requests << " rows " << rows);
+                    const MoEOverlayInferenceExecutionDescriptor descriptor{.graph_role = role, .placement_epoch = epoch,
+                        .request_count = role == Role::MainDecode ? requests : 1, .logical_rows_per_request = rows, .physical_rows_per_request = rows};
+                    std::string error;
+                    ASSERT_TRUE(coordinator.beginGraphSequence(0, &error)) << error;
+                    const auto first = coordinator.beginParticipantGraph(descriptor, 0);
+                    ASSERT_TRUE(first.ok) << first.error;
+                    const auto second = coordinator.beginParticipantGraph(descriptor, 1);
+                    ASSERT_TRUE(second.ok) << second.error;
+                    ASSERT_TRUE(coordinator.armParticipantGraph(first));
+                    EXPECT_EQ(publisher->publishCount(), ++bodies);
+                    ASSERT_TRUE(coordinator.finishParticipantGraph(first, true));
+                    ASSERT_TRUE(coordinator.finishParticipantGraph(second, true));
+                    ASSERT_TRUE(coordinator.retireCompletedGraphSequence());
+                    EXPECT_EQ(publisher->retireCount(), bodies);
+                    const auto &ticket = publisher->tickets().back();
+                    EXPECT_EQ(ticket.request_count, descriptor.request_count);
+                    EXPECT_EQ(ticket.physical_rows_per_request, rows);
+                    EXPECT_EQ(ticket.placement_epoch, epoch);
+                }
+            ASSERT_TRUE(coordinator.completeCommand(epoch));
+            EXPECT_EQ(publisher->completeCount(), window);
+            ++epoch;
+        }
+        EXPECT_EQ(publisher->abortCount(), 0u);
+    }
+
     /** @test The original strict admission reproduces the observed completed-prefill failure. */
     TEST(Test__MoEOverlayInferenceTransaction,
          RestoredPrefixDecodeOriginalAdmissionRejectsCompletedPrefill)

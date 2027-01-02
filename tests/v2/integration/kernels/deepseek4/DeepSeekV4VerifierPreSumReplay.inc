@@ -4,6 +4,9 @@
  * The reference is the one-row grid of ordinary decode. It runs once per row on its own copy of the committed state and
  * commits each row, as serial decode does. The joined grid sees all rows at once and only reads its committed state. Every
  * output row must be equal byte for byte, and every pending record must equal what serial decode committed.
+ *
+ * The same rows then run as those of a serving session, whose seats have rings, carries and pages of their own. The output
+ * projection has a launch of its own there, or is joined to the grid of the attention. Both forms must write the same bytes.
  */
 #if CUDART_VERSION >= 13000
 TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
@@ -265,6 +268,71 @@ TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
             ASSERT_EQ(joined.computeNodeCount(), 1u);
             ASSERT_EQ(joined.loweredLiveLaunchSiteCount(), 0u);
 
+            // The serving forms of the same rows: one seat for each row, or all rows in one seat. Seats do not stand in row order.
+            constexpr unsigned seatCount = maxRows + 1, pageTokens = 128, seatPages = context / pageTokens;
+            struct Seats
+            {
+                Side side;
+                DeviceBuffer<std::uint32_t> seat;
+                DeviceBuffer<std::uint8_t> ring, pool, indexPool, pendingRaw;
+                DeviceBuffer<float> carryKV, carryScore, indexCarryKV, indexCarryScore;
+                Seats(int n, const CompressorGeometry &m, const CompressorGeometry &i, const PackedKVEntryFormat &f)
+                    : side(n, m, i, f), seat(n), ring(seatCount * side.ring.count), pool(seatCount * side.pool.count), indexPool(seatCount * side.indexPool.count),
+                      pendingRaw(n * f.entryBytes()), carryKV(seatCount * side.carryKV.count), carryScore(carryKV.count),
+                      indexCarryKV(seatCount * side.indexCarryKV.count), indexCarryScore(indexCarryKV.count) {}
+            };
+            DeviceBuffer<llaminar2::serving_pages::PageEntry> pageTable(seatCount * seatPages);
+            {
+                std::vector<llaminar2::serving_pages::PageEntry> entries;
+                for (unsigned i = 0; i < pageTable.count; ++i) entries.push_back(llaminar2::serving_pages::PageEntry::make(llaminar2::serving_pages::PagePlace::Resident, i));
+                upload(pageTable, entries);
+            }
+            const auto paged = [&](std::uint8_t *frames, const CompressorGeometry &g) {
+                const auto bytes = static_cast<std::uint32_t>(g.entryBytes()), ratioOf = static_cast<std::uint32_t>(g.ratio);
+                return PagedEntries::of(frames, 0, std::uint64_t(pageTokens / ratioOf) * bytes, pageTable.data, seatPages, bytes, pageTokens, ratioOf);
+            };
+            const auto serve = [&](Seats &s, unsigned width, bool joins) {
+                const auto carry = [&](const CompressorGeometry &g, float *kv, float *score, const float *bias) {
+                    return DeepSeekV4CUDADecodeRowsCarry{g, eps, rope, kv, score, bias, gain.data, nullptr, nullptr, nullptr};
+                };
+                DeepSeekV4CUDAVerifierDecodeRows layer{};
+                layer.rows = rows; layer.contextLimit = context; layer.window = window; layer.heads = heads; layer.ratio = ratio;
+                layer.format = record; layer.scale = scale; layer.rope = rope;
+                layer.query = s.side.queryB.data; layer.currentKeys = s.side.raw.data; layer.sinks = sinks.data;
+                layer.output = s.side.attention.data; layer.partial = s.side.partial.data;
+                layer.attentionCarry = ratio != 0; layer.indexerCarry = layer.index = selects;
+                PreAttentionSeats seats{.seat = s.seat.data, .ring = s.ring.data};
+                if (ratio)
+                {
+                    layer.attention = carry(main, s.side.mainKV.data, s.side.mainScore.data, mainBias.data);
+                    seats.attention = {s.carryKV.data, s.carryScore.data, paged(s.pool.data, main)};
+                }
+                if (selects)
+                {
+                    layer.indexer = carry(index, s.side.indexKV.data, s.side.indexScore.data, indexBias.data);
+                    seats.indexer = {s.indexCarryKV.data, s.indexCarryScore.data, paged(s.indexPool.data, index)};
+                    layer.shortlist = {indexHeads, topK, context, indexRecord, indexScale, s.side.indexQuery.data, s.side.indexWeight.data, s.side.scores.data, s.side.selected.data};
+                }
+                return backend::VerifierPreSumProgram::prepareServing(device, ingress(s.side), std::nullopt,
+                    {.layer = layer, .seats = seats, .seatWidth = width, .pendingRaw = s.pendingRaw.data, .joinsOutput = joins}, lastProjection(s.side), generation, none);
+            };
+            Seats separate(rows, main, index, record), together(rows, main, index, record);
+            std::vector<std::pair<unsigned, std::array<std::unique_ptr<llaminar2::CUDAGraphCapture>, 2>>> serving;
+            for (const unsigned width : rows == 1 ? std::vector<unsigned>{1u} : std::vector<unsigned>{1u, unsigned(rows)})
+            {
+                auto &[of, graphs] = serving.emplace_back();
+                of = width;
+                for (const bool joins : {false, true})
+                {
+                    auto &graph = graphs[joins] = std::make_unique<llaminar2::CUDAGraphCapture>(stream_, ordinal);
+                    const auto form = serve(joins ? together : separate, width, joins);
+                    ASSERT_TRUE(graph->beginCapture());
+                    form.record(stream_, generation);
+                    ASSERT_TRUE(graph->endCapture() && graph->instantiate());
+                    ASSERT_EQ(graph->computeNodeCount(), joins ? 2u : 3u);
+                }
+            }
+
             // One graph, many frontiers: before the first interval, at every kind of completion, across the ring's wrap, and back.
             // Zero activations give every visible index key the same score, so the selection must keep ascending IDs.
             struct Frontier { int start; bool ties; };
@@ -305,6 +373,44 @@ TEST_F(DeepSeekV4CUDAKernels, VerifierPreSumReplay)
                 const auto row = [](const std::vector<float> &all, int r, std::size_t width) {
                     return std::vector<float>(all.begin() + r * width, all.begin() + (r + 1) * width);
                 };
+                for (const auto &[width, graphs] : serving)
+                {
+                    SCOPED_TRACE(::testing::Message() << "serving, " << width << " rows for each seat");
+                    for (auto *s : {&separate, &together})
+                    {
+                        std::vector<std::uint32_t> seat;
+                        for (unsigned request = 0; request < unsigned(rows) / width; ++request) seat.push_back((3u * request + 2u) % seatCount);
+                        seat.resize(rows, ~0u); // One word for each request. Nobody may read the others.
+                        upload(s->seat, seat);
+                        upload(s->side.positions, positions);
+                        upload(s->side.trunk, trunk); upload(s->side.ffn, ffn); upload(s->side.routed, routed); upload(s->side.post, post); upload(s->side.comb, comb);
+                        for (auto *b : {&s->side.attention, &s->side.low, &s->side.output, &s->side.partial, &s->side.scores}) upload(*b, std::vector<float>(b->count, guard));
+                        upload(s->side.selected, std::vector<int>(s->side.selected.count, -7));
+                        upload(s->pendingRaw, std::vector<std::uint8_t>(s->pendingRaw.count, 0x5a));
+                        const auto everySeat = [&](auto &bank, const auto &one) {
+                            std::remove_cvref_t<decltype(one)> all;
+                            for (unsigned i = 0; i < seatCount; ++i) all.insert(all.end(), one.begin(), one.end());
+                            upload(bank, all);
+                        };
+                        everySeat(s->ring, ring); everySeat(s->pool, pool); everySeat(s->indexPool, indexPool);
+                        unsigned seed = 360;
+                        for (auto *b : {&s->carryKV, &s->carryScore, &s->indexCarryKV, &s->indexCarryScore}) everySeat(*b, randomVector(b->count / seatCount, seed++, 0.25f));
+                    }
+                    ASSERT_TRUE(graphs[0]->launch());
+                    ASSERT_TRUE(graphs[1]->launch());
+                    const auto equal = [&](const auto &a, const auto &b, const char *what) { EXPECT_TRUE(bytesOf(a) == bytesOf(b)) << what << ": one launch and two launches differ"; };
+                    auto &a = separate.side, &b = together.side;
+                    equal(a.trunk, b.trunk, "completed trunk"); equal(a.attention, b.attention, "attention"); equal(a.partial, b.partial, "split summaries");
+                    equal(a.selected, b.selected, "selection"); equal(a.low, b.low, "low-rank output"); equal(a.output, b.output, "output projection");
+                    equal(separate.ring, together.ring, "rings"); equal(separate.pool, together.pool, "pages"); equal(separate.indexPool, together.indexPool, "index pages");
+                    equal(separate.carryKV, together.carryKV, "carried keys"); equal(separate.carryScore, together.carryScore, "carried scores");
+                    equal(separate.indexCarryKV, together.indexCarryKV, "carried index keys"); equal(separate.indexCarryScore, together.indexCarryScore, "carried index scores");
+                    EXPECT_TRUE(std::ranges::all_of(download(b.output), [](float x) { return x != guard && std::isfinite(x); }));
+                    // Rows of one seat are those of the verifier, which serial decode checks below.
+                    if (width != unsigned(rows)) continue;
+                    equal(grouped.attention, b.attention, "attention of the verifier");
+                    equal(grouped.output, b.output, "output of the verifier");
+                }
                 const auto groupedSelected = download(grouped.selected);
                 for (int r = 0; r < rows; ++r)
                 {

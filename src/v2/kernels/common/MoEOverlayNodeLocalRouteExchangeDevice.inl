@@ -232,10 +232,12 @@ namespace llaminar2::moe_node_local_route_device
 
     /**
      * @brief Fused single-block producer begin + sparse copy + epoch release
-     *        for one-row decode (`live_route_slots <= 32`).
+     *        for decode rows.
+     * @tparam Slots Most route slots of a launch, at most the threads of the block. The fixed-point wire has at most 32.
      */
-    static __global__ void publishSingleRowSparseRouteKernel(
-        MoENodeLocalRoutePublishLaunch launch)
+    template<std::uint32_t Slots>
+    static __device__ __forceinline__ void publishSparseRoutesInOneBlock(
+        const MoENodeLocalRoutePublishLaunch &launch)
     {
         if (blockIdx.x != 0u)
             return;
@@ -309,7 +311,7 @@ namespace llaminar2::moe_node_local_route_device
         if (lane_ready == 0u)
             return;
 
-        __shared__ std::int32_t slot_owned[32];
+        __shared__ std::int32_t slot_owned[Slots];
         if (threadIdx.x < launch.live_route_slots)
         {
             slot_owned[threadIdx.x] = ownsRouteSlot(
@@ -555,6 +557,22 @@ namespace llaminar2::moe_node_local_route_device
             storeSystemRelease64(&lane.control->produced_epoch, next_epoch);
         }
     }
+
+    /** @brief One-row decode (`live_route_slots <= 32`). */
+    static __global__ void publishSingleRowSparseRouteKernel(
+        MoENodeLocalRoutePublishLaunch launch)
+    {
+        publishSparseRoutesInOneBlock<32u>(launch);
+    }
+
+#if defined(__CUDACC__)
+    /** @brief The decode rows of a serving session, see MoENodeLocalRoutePublishLaunch::session_decode. */
+    static __global__ void publishSessionSparseRoutesKernel(
+        MoENodeLocalRoutePublishLaunch launch)
+    {
+        publishSparseRoutesInOneBlock<std::uint32_t(kCUDASessionDecodeRouteSlots)>(launch);
+    }
+#endif
 
     /**
      * @brief Copy only this producer's original route slots into mapped pages.

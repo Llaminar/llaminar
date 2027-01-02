@@ -8,6 +8,9 @@
  *
  * A card can also be one of a group that computes each body together. Then its window compares what it does with the
  * others in every turn, and CUDAServingWindowGroup drives the parts of run() on all cards.
+ *
+ * With experts on CPUs (GPUServingGeometry::cpu_experts) no loop on the device can contain the bodies. Then every part is a graph
+ * of its own: the device still plans, samples and commits, but the host reads the plan of a turn and launches its body.
  */
 #pragma once
 
@@ -50,6 +53,17 @@ struct ServingGroupReport
     std::uint64_t fingerprint = 0;  ///< Of seats, tokens, pages and prefix index.
 };
 
+/** @brief What the device has planned for one turn: the first words of serving_step::Window. */
+struct ServingTurn
+{
+    std::int32_t healthy = 0, complete = 0;
+    std::uint32_t body = 0, steps_left = 0, in_step = 0, decoding = 0, turn = 0, passed = 0, drafting = 0, following = 0;
+    std::uint32_t requests = 0, width = 0;
+    bool operator==(const ServingTurn &) const = default;
+    /** @return Whether a body follows; otherwise the window is to be closed. */
+    [[nodiscard]] bool runs() const { return healthy && !complete; }
+};
+
 class CUDAServingWindowDevice final : public IServingWindowDevice
 {
 public:
@@ -89,6 +103,23 @@ public:
     bool ended();
     /** @brief Wait for the window and read its report. @param group What a card of a group reports besides, also if the window failed. */
     bool finish(ServingWindowResult &result, std::string &error, ServingGroupReport *group = nullptr);
+    ///@}
+
+    /**
+     * @name The turns of a window with CPU experts. launch() opens it and plans the first turn.
+     * Call each of these only after ended(), on all cards of the group.
+     */
+    ///@{
+    /** @return The turn that the device has planned. */
+    ServingTurn planned() const;
+    /** @return Whether the body of @p turn needs the host; copying rows of a lower tier does not. */
+    bool needsHost(const ServingTurn &turn) const;
+    /** @return Rows of a decode step, or zero for a piece of a prompt. @p turn must need the host. */
+    std::uint32_t decodeRows(const ServingTurn &turn) const;
+    /** @brief Run the body of @p turn, take its tokens and plan the next turn. Returns when the host has served the body. */
+    bool runTurn(const ServingTurn &turn, std::string &error);
+    /** @brief Close the window behind the last turn; finish() reads its report. */
+    bool close(std::string &error);
     ///@}
 
     /** @name Startup runtime cost-curve calibration helpers (do not record serving PerfStats). */

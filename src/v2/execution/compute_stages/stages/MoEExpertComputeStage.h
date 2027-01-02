@@ -2930,6 +2930,8 @@ namespace llaminar2
             /** Wire element precision for node-local peer route staging (FP16 on prefill only). */
             MoENodeLocalRoutePayloadPrecision node_local_route_precision =
                 MoENodeLocalRoutePayloadPrecision::FP32;
+            /** The peer publishes the decode rows of a serving session in one launch, see MoENodeLocalRoutePublishLaunch::session_decode. */
+            bool node_local_session_decode = false;
             /**
              * Optional shared-expert partial `[seq_len, d_model]` reduced alongside sparse routes
              * through `node_local_route_exchange` (lowered into CUDA Region-1/Region-2 megakernels).

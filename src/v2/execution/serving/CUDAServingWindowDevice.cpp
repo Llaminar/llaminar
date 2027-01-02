@@ -95,6 +95,22 @@ struct CUDAServingWindowDevice::Impl
     std::vector<std::string> names;
     std::unique_ptr<IGPUGraphCapture> graph;
     std::size_t graph_bytes = 0;
+    /** @brief One body of a window that the host drives. */
+    struct HostedBody
+    {
+        IGPUGraphCapture *before = nullptr, *behind = nullptr; ///< Its rows; then its tokens, and the step behind its last turn.
+        std::optional<std::uint32_t> model{};                  ///< ServingBody::hosted; absent for the copy of staged rows.
+        int requests = 1, rows = 0;
+        bool piece = false;
+        std::size_t kernels = 0;
+    };
+    /** @brief With CPU experts, instead of @c graph. */
+    struct Hosted
+    {
+        IGPUGraphCapture *open = nullptr, *plan = nullptr, *close = nullptr;
+        std::vector<HostedBody> bodies;       ///< By ServingTurn::body.
+        ServingTurn *planned = nullptr;       ///< Pinned: the plan of the next turn.
+    } hosted;
 
     Impl(GPUServingGeometry geometry, IWorkerGPUContext &gpu, std::shared_ptr<PhysicalMemoryAuthority> memory, GPUServingSeatStates *bank)
         : g(std::move(geometry)), context(gpu), backend(getBackendFor(DeviceId::cuda(gpu.deviceOrdinal()))), recurrent(bank), ordinal(gpu.deviceOrdinal()),
@@ -122,6 +138,7 @@ struct CUDAServingWindowDevice::Impl
         if (done) backend->destroyEvent(done, ordinal);
         if (staging) backend->freePinned(staging, ordinal);
         if (report) backend->freePinned(report, ordinal);
+        if (hosted.planned) backend->freePinned(hosted.planned, ordinal);
         for (auto *memory : {upward.pages.data(), downward.pages.data()}) if (memory) backend->freePinned(memory, ordinal);
     }
     template <class T> T *at(const char *name) const { return static_cast<T *>(control.getBuffer(name)); }
@@ -174,6 +191,7 @@ struct CUDAServingWindowDevice::Impl
         state.most_chunk_rows = g.most_chunk_rows;
         state.most_body_rows = g.most_body_rows;
         state.counted_pieces = g.counted_pieces;
+        state.one_row_pieces = g.bodyLimits().one_row_pieces;
         if (g.image_tokens) state.prompt_keys = at<std::int32_t>("prompt_keys");
         state.penalty_history = at<std::int32_t>("history");
         state.vocabulary = g.vocabulary;
@@ -353,7 +371,7 @@ struct CUDAServingWindowDevice::Impl
         }
     }
 
-    const IGPUGraphCapture *record(const char *what, const std::function<cudaError_t(cudaStream_t)> &work)
+    IGPUGraphCapture *record(const char *what, const std::function<cudaError_t(cudaStream_t)> &work)
     {
         auto &capture = captures.emplace_back(context.createGraphCapture(stream));
         if (!capture || !capture->beginCapture()) throw std::runtime_error(std::string("serving window, ") + what + ": the capture did not begin");
@@ -366,20 +384,128 @@ struct CUDAServingWindowDevice::Impl
 
     LogitRecord logits() const { return {at<float>("recorded_logits"), g.mostOutputs() + g.most_drafts, g.vocabulary}; }
 
+    /** @brief Draw the tokens behind a body, and keep its logits if the session records them. */
+    cudaError_t drawWork(const SamplerBinding &sampler, int outputs, bool drafting, cudaStream_t s) const
+    {
+        const auto status = recordSampler(sampler, outputs, s);
+        return status != cudaSuccess || !g.records_logits || drafting ? status : recordLogitRecord(window, logits(), sampler.logits, sampler.fed, outputs, s);
+    }
     const IGPUGraphCapture *recordDraw(const SamplerBinding &sampler, int outputs, bool drafting = false)
     {
-        return record("sampler", [&](cudaStream_t s) {
-            const auto status = recordSampler(sampler, outputs, s);
-            return status != cudaSuccess || !g.records_logits || drafting ? status : recordLogitRecord(window, logits(), sampler.logits, sampler.fed, outputs, s);
-        });
+        return record("sampler", [&](cudaStream_t s) { return drawWork(sampler, outputs, drafting, s); });
+    }
+    /** @return The sampler without what depends on the body: logits and drafted tokens. */
+    SamplerBinding samplerOfSeats() const
+    {
+        return {nullptr, static_cast<int>(g.vocabulary), at<SeatSampling>("settings"), at<std::int32_t>("history"), window.repeats.penalties, window.window->seat, input.fed,
+            nullptr, {at<float>("candidates"), at<int>("candidate_tokens"), at<float>("mass")}, at<std::int32_t>("sampled")};
+    }
+    /** @brief Plan a turn. In a group, every card first sees what the others plan. */
+    cudaError_t planWork(cudaStream_t s) const
+    {
+        if (!window.group.words) return recordNextBody(window, s);
+        if (const auto status = recordProposedBody(window, s); status != cudaSuccess) return status;
+        const float *digest = reinterpret_cast<const float *>(reinterpret_cast<const std::uint8_t *>(window.group.words) + offsetof(serving_group::Words, digest));
+        if (!launchCUDAPeerPushAllGatherFP32(cards, digest, window.group.seen, nullptr, 1, serving_group::kDigestFields, nullptr, nullptr, s)) return cudaErrorInvalidValue;
+        return recordAgreedBody(window, s);
+    }
+    /** @brief Plan the next turn and bring the plan to the host. */
+    bool planTurn() { return hosted.plan->launch() && backend->deviceToHostOnStream(hosted.planned, window.window, sizeof(ServingTurn), ordinal, stream); }
+    StagingBinding stagedRows() const
+    {
+        return {exchangeAt<std::uint8_t>("staged_pages"), g.state_bytes ? exchangeAt<std::uint8_t>("staged_image") : nullptr, exchangeAt<float>("staged_logits")};
+    }
+
+    /**
+     * @brief The graphs of a window whose bodies need the host, one for each part of a turn.
+     *
+     * The order of the work is that of the captured loop: plan, rows of the body, model, tokens, commit. Without a predictor there
+     * is one body for each number of requests and each size of a prompt piece.
+     */
+    void captureHosted(IServingBodySource &source)
+    {
+        const auto executable = [&](const char *what, const std::function<cudaError_t(cudaStream_t)> &work) {
+            auto *const capture = record(what, work);
+            if (!capture->instantiate()) throw std::runtime_error(std::string("serving window, ") + what + ": the graph could not be built");
+            return capture;
+        };
+        static_assert(sizeof(ServingTurn) == offsetof(serving_step::Window, width) + sizeof(std::uint32_t) &&
+            offsetof(ServingTurn, body) == offsetof(serving_step::Window, body) && offsetof(ServingTurn, following) == offsetof(serving_step::Window, following) &&
+            offsetof(ServingTurn, requests) == offsetof(serving_step::Window, requests), "a turn is the beginning of the window");
+        hosted.planned = static_cast<ServingTurn *>(backend->allocatePinned(sizeof(ServingTurn), ordinal));
+        if (!hosted.planned) throw std::runtime_error("the host memory for the plan of a turn could not be allocated");
+        hosted.open = executable("open", [&](cudaStream_t s) { return recordOpenWindow(window, s); });
+        hosted.plan = executable("next body", [&](cudaStream_t s) { return planWork(s); });
+        hosted.close = executable("close", [&](cudaStream_t s) { return recordCloseWindow(window, reporting, static_cast<int>(g.seats), s); });
+        auto sampler = samplerOfSeats();
+        std::map<std::pair<int, const float *>, IGPUGraphCapture *> samplers; // As in capture().
+        const auto behind = [&](const float *logits, int outputs) {
+            auto *&graph = samplers[{outputs, logits}];
+            sampler.logits = logits;
+            if (!graph) graph = executable("tokens", [&](cudaStream_t s) {
+                auto status = drawWork(sampler, outputs, false, s);
+                if (status == cudaSuccess && exchange) status = recordPromptLogits(window, exchangeAt<float>("prompt_logits"), s);
+                return status == cudaSuccess ? recordAfterBody(window, s) : status;
+            });
+            return graph;
+        };
+        std::vector<Shape> shapes;
+        for (std::uint32_t requests = 1; requests <= serving_step::mostRequests(g.bodyLimits(), 1u); ++requests) shapes.push_back({static_cast<int>(requests), 1, false});
+        for (std::uint32_t rows = g.bodyLimits().leastPiece(); rows <= g.most_chunk_rows; rows *= 2) shapes.push_back({static_cast<int>(rows), static_cast<int>(rows), true});
+        if (shapes.size() != serving_step::modelBodyCount(g.bodyLimits(), 0u)) throw std::logic_error("the shapes of a serving window differ from the bodies that its rules name");
+        for (const Shape &shape : shapes)
+        {
+            names.push_back((shape.piece ? "serving piece of " : "serving requests: ") + std::to_string(shape.rows));
+            const auto model = captureBody(source, ServingBodyRequest::Kind::Model, shape, g.pages.layers);
+            auto *const before = executable("body input", [&](cudaStream_t s) { return recordBodyInput(window, input, shape.rows, shape.piece, model.logits, s); });
+            auto *const after = behind(model.logits, shape.piece ? 1 : shape.rows);
+            hosted.bodies.push_back({.before = before, .behind = after, .model = model.hosted, .requests = shape.piece ? 1 : shape.rows, .rows = shape.rows,
+                .piece = shape.piece, .kernels = before->computeNodeCount() + model.kernels + after->computeNodeCount()});
+        }
+        if (!exchange) return;
+        const auto staged = stagedRows();
+        auto *const load = executable("load", [&](cudaStream_t s) { return recordLoad(window, staged, input.fed, s); });
+        hosted.bodies.push_back({.before = load, .behind = behind(staged.logits, 1)});
+    }
+
+    struct Shape { int rows, width; bool piece; };
+    /** @brief Let the model capture a body on its pages. @throws std::runtime_error if it cannot, or leaves out a part of it. */
+    ServingBody captureBody(IServingBodySource &source, ServingBodyRequest::Kind kind, Shape shape, const std::vector<paged_attention::Layer> &of)
+    {
+        using Kind = ServingBodyRequest::Kind;
+        const std::uint32_t *seat_of_row = window.window->seat, *owners = window.window->owner; // Addresses only.
+        IPagedBodyRecorder *recorder = nullptr;
+        if (!of.empty() || model_state)
+        {
+            const bool attends = kind != Kind::PredictorKV;
+            const bool mixed_decode = g.mixed_block_verify && kind != Kind::Predictor && !shape.piece && shape.rows > 1;
+            recorders.push_back(createCUDAPagedBodyRecorder({.layers = of, .decode = shape.piece ? nullptr : input.decode, .piece = shape.piece ? input.piece : nullptr,
+                .summaries = shape.piece || !attends ? paged_attention::SummaryBank{}
+                    : paged_attention::SummaryBank{at<float>("summary_sum"), at<float>("summary_highest"), at<float>("summary_total")},
+                .seats = mixed_decode ? seat_of_row : owners,
+                .row_req_first = mixed_decode ? window.window->row_req_first : nullptr,
+                .row_req_width = mixed_decode ? window.window->row_req_width : nullptr,
+                .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model, .model = model_state}));
+            recorder = recorders.back().get();
+        }
+        const serving_drafts::KeptRows kept_rows = g.block_drafts
+            ? serving_drafts::KeptRows{.count = at<std::int32_t>("kept_count"), .positions = at<std::int32_t>("kept_positions"), .seats = at<std::uint32_t>("kept_seats")}
+            : serving_drafts::KeptRows{};
+        std::string error;
+        const auto body = source.captureServingBody({.kind = kind, .rows = shape.rows, .width = shape.piece ? shape.rows : shape.width, .seats = static_cast<int>(g.seats),
+            .most_rows = static_cast<int>(g.mostRows()), .piece = shape.piece, .tokens = input.tokens, .positions = input.positions, .pages = recorder, .stream = stream,
+            .window = window.window, .sampled = at<std::int32_t>("sampled"), .kept = kept_rows, .proposals = static_cast<int>(g.most_drafts)}, error);
+        const bool needs_logits = kind == Kind::Model || (kind == Kind::Predictor && !g.block_drafts);
+        if (!body || (g.cpu_experts ? !body->hosted : !body->capture) || (needs_logits && !body->logits))
+            throw std::runtime_error(names.back() + ": " + (error.empty() ? "the model gave no graph" : error));
+        if (recorder && !recorder->complete()) throw std::runtime_error(names.back() + ": the model left out the append or the attention of a layer");
+        return *body;
     }
 
     void capture(IServingBodySource &source)
     {
-        const std::uint32_t *seat_of_row = window.window->seat, *owners = window.window->owner, *body_word = &window.window->body; // Addresses only.
-        const paged_attention::SummaryBank summaries{at<float>("summary_sum"), at<float>("summary_highest"), at<float>("summary_total")};
-        SamplerBinding sampler{nullptr, static_cast<int>(g.vocabulary), at<SeatSampling>("settings"), at<std::int32_t>("history"),
-            window.repeats.penalties, seat_of_row, input.fed, nullptr, {at<float>("candidates"), at<int>("candidate_tokens"), at<float>("mass")}, at<std::int32_t>("sampled")};
+        const std::uint32_t *body_word = &window.window->body; // Address only.
+        auto sampler = samplerOfSeats();
         const std::vector<DeviceControlledLoopEntryFragment> entry{{.name = "open serving window", .capture = record("open", [&](cudaStream_t s) { return recordOpenWindow(window, s); })}};
         std::vector<DeviceControlledLoopEntryFragment> terminal{{.name = "close serving window",
             .capture = record("close", [&](cudaStream_t s) { return recordCloseWindow(window, reporting, static_cast<int>(g.seats), s); })}};
@@ -390,12 +516,7 @@ struct CUDAServingWindowDevice::Impl
                 return cudaGetLastError();
             })});
         }
-        std::vector<DeviceControlledLoopFragment> loop{{.name = "next serving body", .capture = record("next body", [&](cudaStream_t s) {
-            if (!window.group.words) return recordNextBody(window, s);
-            if (const auto status = recordProposedBody(window, s); status != cudaSuccess) return status;
-            const float *digest = reinterpret_cast<const float *>(reinterpret_cast<const std::uint8_t *>(window.group.words) + offsetof(serving_group::Words, digest));
-            if (!launchCUDAPeerPushAllGatherFP32(cards, digest, window.group.seen, nullptr, 1, serving_group::kDigestFields, nullptr, nullptr, s)) return cudaErrorInvalidValue;
-            return recordAgreedBody(window, s); })}};
+        std::vector<DeviceControlledLoopFragment> loop{{.name = "next serving body", .capture = record("next body", [&](cudaStream_t s) { return planWork(s); })}};
         // Bodies with the same number of outputs in the same place share a sampler.
         std::map<std::pair<int, const float *>, const IGPUGraphCapture *> samplers;
         const std::uint32_t bodies = serving_step::bodyCount(g.bodyLimits(), g.most_drafts), of_model = serving_step::modelBodyCount(g.bodyLimits(), g.most_drafts);
@@ -408,9 +529,6 @@ struct CUDAServingWindowDevice::Impl
             const int pairs = static_cast<int>(std::max(g.mostRows(), g.most_chunk_rows));
             if (!(drafts.pairs = source.pairRows(pairs))) throw std::runtime_error("the model has no memory for the " + std::to_string(pairs) + " rows that its predictor reads");
         }
-        const serving_drafts::KeptRows kept_rows = g.block_drafts
-            ? serving_drafts::KeptRows{.count = at<std::int32_t>("kept_count"), .positions = at<std::int32_t>("kept_positions"), .seats = at<std::uint32_t>("kept_seats")}
-            : serving_drafts::KeptRows{};
         names.reserve(bodies);
         const auto add = [&](std::uint32_t body, std::initializer_list<const IGPUGraphCapture *> parts) {
             for (const auto *part : parts)
@@ -418,32 +536,7 @@ struct CUDAServingWindowDevice::Impl
                     .condition_word_device = body_word, .case_index = static_cast<int>(body)});
         };
         using Kind = ServingBodyRequest::Kind;
-        struct Shape { int rows, width; bool piece; };
-        /** Capture a body with its pages. */
-        const auto captured = [&](Kind kind, Shape shape) {
-            IPagedBodyRecorder *recorder = nullptr;
-            const auto &of = kind == Kind::Model ? layers : predictor;
-            if (!of.empty() || model_state)
-            {
-                const bool attends = kind != Kind::PredictorKV;
-                const bool mixed_decode = g.mixed_block_verify && kind != Kind::Predictor && !shape.piece && shape.rows > 1;
-                recorders.push_back(createCUDAPagedBodyRecorder({.layers = of, .decode = shape.piece ? nullptr : input.decode, .piece = shape.piece ? input.piece : nullptr,
-                    .summaries = shape.piece || !attends ? paged_attention::SummaryBank{} : summaries,
-                    .seats = mixed_decode ? seat_of_row : owners,
-                    .row_req_first = mixed_decode ? window.window->row_req_first : nullptr,
-                    .row_req_width = mixed_decode ? window.window->row_req_width : nullptr,
-                    .rows = shape.rows, .width = shape.piece ? 1 : shape.width, .attends = attends, .predictor = kind != Kind::Model, .model = model_state}));
-                recorder = recorders.back().get();
-            }
-            std::string error;
-            const auto body = source.captureServingBody({.kind = kind, .rows = shape.rows, .width = shape.piece ? shape.rows : shape.width, .seats = static_cast<int>(g.seats),
-                .most_rows = static_cast<int>(g.mostRows()), .piece = shape.piece, .tokens = input.tokens, .positions = input.positions, .pages = recorder, .stream = stream,
-                .window = window.window, .sampled = at<std::int32_t>("sampled"), .kept = kept_rows, .proposals = static_cast<int>(g.most_drafts)}, error);
-            const bool needs_logits = kind == Kind::Model || (kind == Kind::Predictor && !g.block_drafts);
-            if (!body || !body->capture || (needs_logits && !body->logits)) throw std::runtime_error(names.back() + ": " + (error.empty() ? "the model gave no graph" : error));
-            if (recorder && !recorder->complete()) throw std::runtime_error(names.back() + ": the model left out the append or the attention of a layer");
-            return *body;
-        };
+        const auto captured = [&](Kind kind, Shape shape) { return captureBody(source, kind, shape, kind == Kind::Model ? layers : predictor); };
         const auto draws = [&](const float *logits, int outputs, bool drafting) {
             auto &draw = samplers[{outputs, logits}];
             sampler.logits = logits;
@@ -528,7 +621,7 @@ struct CUDAServingWindowDevice::Impl
         if (exchange)
         {
             // Behind the bodies: rows that the host has staged are copied, and the first output of a whole prompt is drawn from its logits.
-            const StagingBinding staged{exchangeAt<std::uint8_t>("staged_pages"), g.state_bytes ? exchangeAt<std::uint8_t>("staged_image") : nullptr, exchangeAt<float>("staged_logits")};
+            const StagingBinding staged = stagedRows();
             const auto *load = record("load", [&](cudaStream_t s) { return recordLoad(window, staged, input.fed, s); });
             sampler.logits = staged.logits;
             sampler.drafted = nullptr;
@@ -552,6 +645,7 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
     ServingStorageBoundary storage)
 {
     if (auto reason = geometry.refusal(); !reason.empty()) throw std::invalid_argument(reason);
+    if (geometry.cpu_experts && storage.boundary) throw std::invalid_argument("a session with CPU experts has no place for a model that reads immutable storage in its bodies");
     if (geometry.most_drafts && !geometry.block_drafts && (!recurrent || !recurrent->hidden())) throw std::invalid_argument("a session with a predictor needs the hidden rows of its seats");
     if (recurrent ? recurrent->seats() < static_cast<int>(geometry.seats) || recurrent->seatBytes() != geometry.state_bytes || recurrent->spans().size() != geometry.state_spans
                   : geometry.state_bytes != 0u)
@@ -577,7 +671,7 @@ CUDAServingWindowDevice::CUDAServingWindowDevice(GPUServingGeometry geometry, IW
     };
     const std::size_t before = free(), non_graph_before = nonGraphMaterialized();
     impl_->source = &source;
-    impl_->capture(source);
+    if (impl_->g.cpu_experts) impl_->captureHosted(source); else impl_->capture(source);
     const std::size_t after = free(), non_graph_after = nonGraphMaterialized();
     if (after < before)
     {
@@ -591,7 +685,14 @@ const GPUServingGeometry &CUDAServingWindowDevice::geometry() const { return imp
 int CUDAServingWindowDevice::seats() const { return static_cast<int>(impl_->g.seats); }
 int CUDAServingWindowDevice::context() const { return static_cast<int>(impl_->g.context); }
 std::size_t CUDAServingWindowDevice::graphBytes() const { return impl_->graph_bytes; }
-std::size_t CUDAServingWindowDevice::kernels() const { return impl_->graph->computeNodeCount(); }
+std::size_t CUDAServingWindowDevice::kernels() const
+{
+    const auto &d = *impl_;
+    if (d.graph) return d.graph->computeNodeCount();
+    std::size_t most = 0;
+    for (const auto &body : d.hosted.bodies) most = std::max(most, body.kernels);
+    return most + d.hosted.plan->computeNodeCount();
+}
 
 namespace
 {
@@ -793,6 +894,11 @@ bool CUDAServingWindowDevice::launch(std::string &error)
     {
         if (d.storage.boundary) d.storage.boundary->beginAdmission(++d.storage_epoch, d.stream);
         d.started = std::chrono::steady_clock::now();
+        if (d.g.cpu_experts)
+        {
+            if (!d.hosted.open->launch() || !d.planTurn()) throw std::runtime_error("the serving window did not start");
+            return true;
+        }
         if (!d.graph->launch()) throw std::runtime_error("the serving window did not start");
         // The one thing the host reads: a small report, after everything the window did.
         if (!d.backend->deviceToHostOnStream(d.report, d.reporting.report, d.report_bytes, d.ordinal, d.stream)) throw std::runtime_error("the report of the serving window could not be read");
@@ -813,6 +919,40 @@ bool CUDAServingWindowDevice::launch(std::string &error)
         error = e.what();
         return false;
     }
+}
+ServingTurn CUDAServingWindowDevice::planned() const { return *impl_->hosted.planned; }
+bool CUDAServingWindowDevice::needsHost(const ServingTurn &turn) const { return turn.body < impl_->hosted.bodies.size() && impl_->hosted.bodies[turn.body].model; }
+std::uint32_t CUDAServingWindowDevice::decodeRows(const ServingTurn &turn) const
+{
+    const auto &body = impl_->hosted.bodies.at(turn.body);
+    return body.piece ? 0u : static_cast<std::uint32_t>(body.rows);
+}
+bool CUDAServingWindowDevice::runTurn(const ServingTurn &turn, std::string &error)
+{
+    auto &d = *impl_;
+    try
+    {
+        if (!turn.runs() || turn.body >= d.hosted.bodies.size()) throw std::logic_error("the device planned a body that this window does not have");
+        const auto &body = d.hosted.bodies[turn.body];
+        const auto behind = [&] { return body.behind->launch() && d.planTurn(); };
+        if (!body.before->launch()) throw std::runtime_error("the rows of a serving body could not be prepared");
+        if (body.model)
+            return d.source->launchHostedBody({.body = *body.model, .piece = body.piece, .requests = body.requests, .rows = body.rows, .stream = d.stream, .behind = behind}, error);
+        if (!behind()) throw std::runtime_error("the work behind a serving body did not start");
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        error = e.what();
+        return false;
+    }
+}
+bool CUDAServingWindowDevice::close(std::string &error)
+{
+    auto &d = *impl_;
+    if (d.hosted.close->launch() && d.backend->deviceToHostOnStream(d.report, d.reporting.report, d.report_bytes, d.ordinal, d.stream)) return true;
+    error = "the report of the serving window could not be read";
+    return false;
 }
 bool CUDAServingWindowDevice::ended() { return cudaStreamQuery(static_cast<cudaStream_t>(impl_->stream)) != cudaErrorNotReady; }
 bool CUDAServingWindowDevice::finish(ServingWindowResult &result, std::string &error, ServingGroupReport *group)

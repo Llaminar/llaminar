@@ -28,6 +28,7 @@ namespace
     using llaminar2::PrefillGraphPhase;
     using llaminar2::ScopedBackendGraphCapture;
     using llaminar2::countDistinctModelLayersInComputeGraph;
+    using llaminar2::enforceEachModelLayerComputeNodeBudget;
     using llaminar2::enforceRecordedModelGraphComputeNodeBudget;
     using llaminar2::kMaxRecordedGPUGraphComputeNodes;
     using llaminar2::kMaxRecordedModelGraphComputeNodesPerLayer;
@@ -595,6 +596,42 @@ namespace
         };
         // Distinct layers: layer 0,1,2,3,4 (5) + MTP 1,2 (2) = 7 distinct layers.
         EXPECT_EQ(countDistinctModelLayersInComputeGraph(model_stages), 7u);
+    }
+
+    /**
+     * @test Recorded serving bodies of DeepSeek-V4 with CPU experts, six layers and 43 (issue #172).
+     *
+     * With six decode rows each layer had ten kernels. Six layers stayed within the budget of their complete graph, and 43 did not
+     * start. The form for each layer must refuse both, and whatever it admits must start with any number of layers.
+     */
+    TEST(GPUGraphComputeNodeBudgetTest, EachLayerIsHeldToItsShareWhateverTheirNumber)
+    {
+        const auto body = [](std::size_t first, std::size_t inner, std::size_t last, std::size_t layers) {
+            std::vector<std::size_t> units(layers + 1u, inner);
+            units.front() = first;
+            units.back() = last;
+            return units;
+        };
+        const auto check = [](std::size_t all, const std::vector<std::size_t> &units) {
+            enforceEachModelLayerComputeNodeBudget(all, units, units.size() - 1u, "CUDA", "serving body");
+        };
+        EXPECT_NO_THROW(enforceRecordedModelGraphComputeNodeBudget(69u, 6u, "CUDA", "complete graph")) << "what hid the defect";
+        EXPECT_THROW(enforceRecordedModelGraphComputeNodeBudget(439u, 43u, "CUDA", "complete graph"), GPUGraphComputeNodeBudgetExceededError);
+        for (const std::size_t layers : {6u, 43u})
+            EXPECT_THROW(check(9u + 10u * layers, body(10u, 10u, 9u, layers)), GPUGraphComputeNodeBudgetExceededError) << layers << " layers";
+        EXPECT_NO_THROW(check(57u, body(10u, 8u, 7u, 6u)));
+        EXPECT_NO_THROW(check(60u, body(10u, 8u, 7u, 6u))) << "three kernels more for moving experts";
+        auto one = body(10u, 8u, 7u, 6u);
+        one[3] = 9u;
+        EXPECT_THROW(check(58u, one), GPUGraphComputeNodeBudgetExceededError) << "one layer may not live on the share of the others";
+        EXPECT_THROW(check(40u + 41u, body(10u, 8u, 7u, 6u)), GPUGraphComputeNodeBudgetExceededError) << "too much outside the layers";
+        EXPECT_THROW(enforceEachModelLayerComputeNodeBudget(57u, one, 7u, "CUDA", "serving body"), std::logic_error) << "parts that are no layers";
+        for (std::size_t layers = 1u; layers <= 120u; ++layers)
+        {
+            const std::size_t most = 8u * (layers - 1u) + 40u;
+            EXPECT_NO_THROW(check(most, body(20u, 8u, 20u, layers)));
+            EXPECT_NO_THROW(enforceRecordedModelGraphComputeNodeBudget(most, layers, "CUDA", "complete graph")) << layers;
+        }
     }
 
     TEST(GPUGraphComputeNodeBudgetTest, ScopedBackendGraphCaptureThrowsOnFinishAndSurvivesUnwind)

@@ -187,7 +187,7 @@ namespace
                 decodeRows_->seats->identify(mix);
                 mix(decodeRows_->seatWidth);
                 mix(decodeRows_->seatCount);
-                mix(decodeRows_->exactPreSum ? 2ull : 0ull);
+                mix((decodeRows_->exactPreSum ? 2ull : 0ull) | (decodeRows_->joinsOutput ? 4ull : 0ull));
                 mix(reinterpret_cast<std::uintptr_t>(decodeRows_->reqFirst));
                 mix(reinterpret_cast<std::uintptr_t>(decodeRows_->reqWidth));
                 mix(decodeRows_->registry != nullptr ? 1ull : 0ull);
@@ -247,7 +247,7 @@ namespace
                 "exact serving pre-sum lost its staged raw-record scratch");
             auto *const pendingRaw = static_cast<std::uint8_t *>(replacedBase_) + decodeRows_->bankOffset;
             program_.emplace(cuda::VerifierPreSumProgram::prepareServing(device(), all, ingress_->priorTape(stream),
-                {s, seats, decodeRows_->seatWidth, decodeRows_->reqFirst, decodeRows_->reqWidth, pendingRaw},
+                {s, seats, decodeRows_->seatWidth, decodeRows_->reqFirst, decodeRows_->reqWidth, pendingRaw, decodeRows_->joinsOutput},
                 output_->preSumCut(stream), generation_, reserve));
             if (decodeRows_->registry)
             {

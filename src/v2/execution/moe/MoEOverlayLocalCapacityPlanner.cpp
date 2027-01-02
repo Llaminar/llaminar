@@ -898,9 +898,9 @@ namespace llaminar2
                     std::max(1, config.activation_seq_len),
                     rank_plan.runtime.moe_routed_prefill
                         .overlay_segment_rows);
-                // Without a recurrent MTP policy a wider target forward can only come from a target-owned drafter.
+                // Without a recurrent MTP policy a wider target forward comes from a target-owned drafter or from the seats of a session.
                 const int routed_decode_rows =
-                    config.mtp_enabled ? config.mtp_target_query_rows : rank_plan.speculative_target_rows;
+                    config.mtp_enabled ? config.mtp_target_query_rows : std::max(rank_plan.speculative_target_rows, rank_plan.runtime.overlay_serving_seats);
                 config.serial_routed_expert_compact_rows = std::max(
                     overlay_segment_rows,
                     routed_decode_rows);

@@ -487,7 +487,7 @@ namespace
             recording.finish();
             if (continuation_device.is_cuda())
                 EXPECT_EQ(RetainedParticipantGraphExecutableFixtureAccess::recordedComputeNodeCount(consumer_owner),
-                    route_capacity <= 32u ? 1u : 3u)
+                    route_capacity <= 32u || work == MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows ? 1u : 3u)
                     << "A bounded CUDA ticket must not record a separate wait or release launch";
             ASSERT_TRUE(consumer->prepareRuntimeContextStorage(original.memory()));
             ASSERT_TRUE(consumer->instantiate());
@@ -1528,6 +1528,22 @@ TEST(Test__MappedActivationPacketCUDAAndROCm,
 
 #ifdef HAVE_CUDA
 #include "HostedDispatchPayloadReplay.inc"
+
+/** @test The decode rows of six to eight requests, with partial, empty and aborted returns: one kernel, and the protocol and bytes of the three separate ones. */
+TEST(Test__MappedActivationPacketCUDAAndROCm, CUDASessionDecodeCanonicalReturnReplay)
+{
+    originalRankLocalReplay(DeviceType::CUDA, 1, [&](const auto &devices) {
+        using Program = OriginalMappedComponentProgram;
+        constexpr auto work = MoEOverlayCanonicalRouteTicketWork::SessionDecodeRows;
+        std::vector<Program> programs;
+        for (const auto [slots, width] : {std::pair<std::size_t, std::size_t>{36, 4096}, {42, 257}, {48, 4096}, {64, 513}})
+            programs.push_back({.kind=Program::Kind::Ticket,.rows=slots,.width=width,.epochs=20,.retained=true,.canonical_work=work});
+        OriginalMappedComponentSource original(devices, programs);
+        for (const auto &program : programs)
+            runCanonicalRouteTicketReuseProof(original, devices.front(), program.rows,
+                static_cast<std::int32_t>(program.width), TicketRoutePattern::Varying, work);
+    });
+}
 
 /** @test Original bulk capture skips empty and abort payload work and replays mixed live FP32/fixed returns. */
 TEST(Test__MappedActivationPacketCUDAAndROCm, CUDACountedCanonicalReturnReplay)

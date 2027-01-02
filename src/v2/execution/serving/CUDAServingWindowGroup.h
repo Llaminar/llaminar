@@ -37,7 +37,6 @@ public:
     struct Limits
     {
         std::function<bool()> abort;                      ///< Set the abort word of the exchange on every card.
-        std::function<bool(std::string &error)> poll;     ///< Optional host-side work (e.g. hosted expert tickets) interleaved while waiting for cards; return false to abort the window (ignored during abort teardown so in-flight tickets can drain).
         std::chrono::milliseconds window{60000};          ///< Longer than any legal window.
         std::chrono::milliseconds after_abort{10000};     ///< Until all cards have ended then.
     };
@@ -64,6 +63,8 @@ public:
     bool stage(std::uint32_t rows, bool image, bool logits, std::string &error) override;
     const ServingPageBuffer *collect(int seat, std::uint32_t first_page, std::uint32_t rows, ServingStateSource state, bool logits, std::string &error) override;
     bool run(std::span<const serving_step::Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error) override;
+    bool bindHostSteps(IServingHostSteps *steps) override;
+    void resumeAfterIdle() override;
 
     /** @return The window of one card. For tests and statistics; use it on the worker of that card. */
     CUDAServingWindowDevice &card(std::size_t i) const;

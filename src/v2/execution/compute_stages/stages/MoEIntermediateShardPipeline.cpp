@@ -5430,7 +5430,7 @@ void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_p
     const auto require = [&](bool condition, const char *reason) {
         if (!condition) throw std::logic_error(layer_prefix + "prefill CPU hand-over contraction failed: " + reason);
     };
-    require(ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()) && rows.countOwner() && grid, "authority_or_count");
+    require(ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()) && (rows.countOwner() != nullptr) == (grid != nullptr), "authority_or_count");
     const auto ticket_name = layer_prefix + "moe_overlay_ticket_publish";
     // One row with one remote lane has a scalar publisher, named after its lane. All other shapes have one batch.
     std::string packets_name;
@@ -5462,7 +5462,7 @@ void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_p
     };
     // The unit before the CPU boundary ends at one of the two publishers. The launch takes over that cut.
     const auto terminal = ticket_node->heterogeneous_ticket_unit_contract ? ticket_name : packets_name;
-    grid->declareCpuHandover();
+    if (grid) grid->declareCpuHandover();
     auto replacement = std::make_unique<CUDAPrefillCpuHandoverStage>(CUDAPrefillCpuHandoverStage::Declaration{
         .ticket = counted(ticket->params()),
         .packets = batch ? CUDAPrefillCpuHandoverStage::Packets::of(counted(batch->getParams()))

@@ -22,6 +22,7 @@
  * complete directory, compare authored and automatic TP and preserve the
  * independently admitted singleton and expert-only alternatives.
  */
+#include "execution/moe/MoEOverlayDecodeCapacity.h"
 #include "planning/SpeculativePlacement.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
@@ -36,7 +37,9 @@
 #include "planning/PlanningModelMetadata.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "../../mocks/MockModelContext.h"
+#include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
+#include <tuple>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -273,6 +276,72 @@ TEST(DeepSeekV4TopologyAdmission, SingleDeviceContinuationOverlaysRemainAdmitted
     }
 }
 
+/** @test A server learns before loading that its placement has no serving bodies; the same placement stays open to other commands. */
+TEST(DeepSeekV4TopologyAdmission, ServeIsRefusedFromTheResolvedPlanBeforeLoading)
+{
+    auto directory = test::deepSeekV4MetadataFixture(512, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 512});
+    for (auto &tensor : directory.tensors)
+        if (tensor.name.ends_with("_exps.weight"))
+        {
+            // CPU and CUDA shards need experts with native source blocks.
+            tensor.type = GGUFTensorType::Q8_0;
+            tensor.size_bytes = tensor.size_bytes / 4 / 32 * 34;
+        }
+    const PlanningModelMetadata model(ModelMemoryProfile::fromGGUF(directory), 3);
+    const std::vector<std::string> cards{"--no-mtp", "--moe-continuation-dense-policy", "tensor-parallel", "--tp-allreduce-precision",
+        "fp32", "--moe-residency-maintenance", "off", "--expert-tier",
+        "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded"};
+    const auto with = [&](std::vector<std::string> more) { auto all = cards; all.insert(all.end(), more.begin(), more.end()); return all; };
+    struct Case { std::vector<std::string> arguments; int cuda; int ranks; const char *refusal; bool cpu_experts = false; };
+    const std::vector<Case> cases{
+        {{"--no-mtp", "--device", "cpu:7"}, 0, 1, ""},
+        {{"--no-mtp", "--device", "cuda:0"}, 1, 1, ""},
+        {cards, 2, 1, ""},
+        {with({"--expert-tier", "capacity=cpu:7,cpu:4;priority=10;scope=node_local;expert_compute=tensor-sharded"}), 2, 2,
+            "", true},
+        {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0", "--expert-tier", "capacity=cpu:7,cpu:4;priority=10"}, 1, 2,
+            "2 expert tier(s) in 2 domain(s)"},
+    };
+    ExecutionPlanBuilder builder;
+    for (const auto &entry : cases)
+        for (const int parallel : {1, 4})
+            for (int rank = 0; rank < entry.ranks; ++rank)
+            {
+                SCOPED_TRACE(testing::Message() << entry.arguments.back() << " parallel " << parallel << " rank " << rank);
+                auto config = parse(entry.arguments);
+                RuntimeConfig runtime;
+                const auto refusal = [&]() -> std::string {
+                    try
+                    {
+                        const auto resolved = ResolvedRankOrchestration::resolve(config, model, inventory(entry.ranks, entry.cuda), builder, rank);
+                        runtime = resolved.rankPlan().runtime;
+                        return resolved.serveRefusal(model);
+                    }
+                    catch (const std::invalid_argument &error) { return error.what(); }
+                };
+                EXPECT_EQ(refusal(), "") << "only a server is refused";
+                EXPECT_EQ(runtime.overlay_serving_seats, 0) << "without a server there is no session";
+                config.serve_mode = true;
+                config.batch_size = parallel;
+                const auto text = refusal();
+                if (*entry.refusal) EXPECT_NE(text.find(entry.refusal), std::string::npos) << text;
+                else EXPECT_EQ(text, "");
+                if (!entry.cpu_experts) { EXPECT_EQ(runtime.overlay_serving_seats, 0); continue; }
+                // Every rank sizes its decode step for all seats; only the rank of the cards opens the session.
+                EXPECT_EQ(runtime.overlay_serving_seats, parallel);
+                EXPECT_EQ(runtime.gpu_serving_group_seats, rank == 0 ? parallel : 0);
+                EXPECT_EQ(runtime.batch_size, 1);
+                const auto decode = MoEOverlayDecodeCapacity::of(ResolvedRankOrchestration::resolve(config, model, inventory(entry.ranks, entry.cuda), builder, rank).rankPlan(), runtime.mtp);
+                EXPECT_EQ(std::tuple(decode.rows, decode.requests, decode.draft_depth), std::tuple(parallel, parallel, 0));
+                config.batch_size = 9;
+                EXPECT_NE(refusal().find("at most 8 requests together (--parallel 9)"), std::string::npos);
+                config.batch_size = parallel;
+                config.mmproj_path = "projector.gguf"; // Never opened: the refusal comes first.
+                const auto images = refusal();
+                EXPECT_NE(images.find("text only; start without --mmproj"), std::string::npos) << images;
+            }
+}
+
 /** @test Authored local pipeline stages are admitted for DeepSeek-V4. */
 TEST(DeepSeekV4TopologyAdmission, LocalPipelineStagesAreAdmitted)
 {
@@ -378,6 +447,34 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesRequireOriginalSourcesForDe
         EXPECT_GT(overlays, 0u);
         EXPECT_GT(pipelines, 0u);
     }
+}
+
+/**
+ * @test The automatic search does not propose cards with CPU shards for this model, so a refusal of that placement cannot end the search.
+ * If it ever does, it has to leave out what resolve() refuses for a server: images, a drafter and more than eight requests.
+ */
+TEST(DeepSeekV4TopologyAdmission, AutomaticServeDoesNotProposeCPUShardsBesideTheCards)
+{
+    auto directory = test::deepSeekV4MetadataFixture(512, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 512});
+    for (auto &tensor : directory.tensors)
+        if (tensor.name.ends_with("_exps.weight"))
+        {
+            tensor.type = GGUFTensorType::Q8_0;
+            tensor.size_bytes = tensor.size_bytes / 4 / 32 * 34;
+        }
+    const PlanningModelMetadata model(ModelMemoryProfile::fromGGUF(directory), 3);
+    OrchestrationConfig request;
+    request.serve_mode = true;
+    request.mtp.enabled = false;
+    request.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+    request.mmproj_path = "projector.gguf";
+    std::size_t proposals = 0;
+    visitAutomaticOrchestrationCandidates(request, model, inventory(2, 2), [&](auto candidate) {
+        ++proposals;
+        const auto &plan = candidate.config.moe_routed_expert_plan;
+        EXPECT_FALSE(plan && hasMappedGPUCPUIntermediateShardTopology(*plan));
+    });
+    EXPECT_GT(proposals, 0u);
 }
 
 #include "DeepSeekV4DenseCUDADomainContract.inc"

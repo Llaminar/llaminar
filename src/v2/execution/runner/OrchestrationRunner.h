@@ -560,6 +560,7 @@ namespace llaminar2
             SERVING_OPEN = 11,       ///< Open a pool for continuous batching (followed by its seats)
             SERVING_OPERATION = 12,  ///< One operation of the session (followed by word count + words)
             SERVING_CLOSE = 13,      ///< Release that pool
+            SERVING_WINDOW = 14,     ///< Follow the expert tickets of one window of a GPU session (followed by its decode rows)
             SHUTDOWN = 99            ///< Exit the worker loop
         };
 
@@ -2415,6 +2416,13 @@ namespace llaminar2
         std::unique_ptr<IServingRankLink> serving_link_;
         std::unique_ptr<ServingRankLeader> serving_leader_;     ///< On the session's rank.
         std::unique_ptr<ServingRankFollower> serving_follower_; ///< On every other rank.
+        class ServingOverlaySteps; ///< OrchestrationRunnerServingOverlay.cpp
+        struct ServingOverlayStepsDeleter { void operator()(ServingOverlaySteps *steps) const noexcept; };
+        /** @brief Let a session with CPU experts lead the other ranks. @return False, with the reason, if its bodies and this placement do not fit. */
+        bool bindServingOverlaySteps(class IServingWindowDevice &window, std::string &error);
+        /** @brief An expert rank: one SERVING_WINDOW command. A failure ends all ranks. */
+        void followServingWindow();
+        std::unique_ptr<ServingOverlaySteps, ServingOverlayStepsDeleter> serving_overlay_steps_; ///< Outlives the session that uses it.
         std::unique_ptr<IServingSession> serving_session_;
         /// Why this CPU participant keeps a ring cache instead of the paged pool; empty with the pool.
         std::string no_paged_pool_reason_;

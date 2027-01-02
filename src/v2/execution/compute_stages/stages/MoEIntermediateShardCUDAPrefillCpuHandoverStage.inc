@@ -1,14 +1,14 @@
 /**
  * @file MoEIntermediateShardCUDAPrefillCpuHandoverStage.inc
- * @brief Outbound hand-over of one DeepSeek-V4 prefill layer to the CPU expert services, in one work node.
+ * @brief Outbound hand-over of one DeepSeek-V4 layer to the CPU expert services, in one work node.
  *
  * Included inside `MoEIntermediateShardPipeline.cpp` (within `namespace llaminar2`) behind
  * `MoEIntermediateShardCUDAMappedOverlayStage.inc`, whose timeline and upload helpers it uses.
  *
  * The stage replaces the remote activation packet and the colocated ticket. It keeps both original stages as
  * owners of their contracts: they validate the lanes and the ticket, name the arena inputs, and rearm the
- * ticket before every replay. They record nothing any more. The launch itself is sized by the layer's
- * existing prefill grid control, so the hand-over adds no control node.
+ * ticket before every replay. They record nothing any more. In prefill the launch is sized by the layer's
+ * existing grid control, so the hand-over adds no control node. Decode rows are all live and need none.
  */
 
 #ifdef HAVE_CUDA
@@ -71,8 +71,8 @@ public:
         MoEOverlayTicketPublishStage::Params ticket;
         Packets packets;
         MoEDomainRouteAssignmentLedger assignment; ///< Negative entries name routes that the CPU serves.
-        DeviceRowRange rows;                       ///< The chunk's device-counted rows.
-        std::shared_ptr<GridControl> grid;
+        DeviceRowRange rows;                       ///< The chunk's device-counted rows, or fixed decode rows.
+        std::shared_ptr<GridControl> grid;         ///< Of a counted chunk; null for fixed rows.
     };
 
     explicit CUDAPrefillCpuHandoverStage(Declaration declaration)
@@ -82,15 +82,15 @@ public:
         const auto &t = decl_.ticket;
         const auto &p = decl_.packets;
         const auto slots = static_cast<std::uint64_t>(t.bucket_rows) * static_cast<std::uint64_t>(t.top_k);
-        if (!device().is_cuda() || !packets_ || packets_->device() != device() || !decl_.grid || p.lanes.empty() ||
-            !t.ticket_storage || t.retained_hosted_dispatch || !decl_.rows.countOwner() || t.bucket_rows <= 0 ||
+        if (!device().is_cuda() || !packets_ || packets_->device() != device() || p.lanes.empty() ||
+            !t.ticket_storage || t.retained_hosted_dispatch || static_cast<bool>(decl_.grid) != (decl_.rows.countOwner() != nullptr) || t.bucket_rows <= 0 ||
             decl_.rows.physicalRows() != t.bucket_rows || p.physical_rows != t.bucket_rows ||
             p.model_layer_index != t.layer_idx || t.active_row_count_device != decl_.rows.countOwner() ||
             p.live_rows != decl_.rows.countOwner() || t.hidden != p.hidden ||
             t.routing_indices != p.routing_indices || t.routing_weights != p.routing_weights ||
             slots > std::numeric_limits<std::uint32_t>::max() ||
             !decl_.assignment.validFor(static_cast<std::uint32_t>(slots)))
-            throw std::invalid_argument("CUDA prefill CPU hand-over requires one counted chunk, ticket and packet batch of its layer");
+            throw std::invalid_argument("CUDA prefill CPU hand-over requires the rows, ticket and packet batch of one layer");
     }
 
     ComputeStageType type() const override { return ComputeStageType::MOE_OVERLAY_ACTIVATION_DISPATCH_PACK; }
@@ -101,8 +101,8 @@ public:
     { return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer; }
     StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
     { return StageOwnedActivationPacketRole::Dispatch; }
-    /** @return One mutable work definition, the third role of the layer's shared control. */
-    std::size_t cudaLiveArrivalSites() const noexcept override { return 1u; }
+    /** @return One mutable work definition, the third role of the layer's shared control. Fixed rows need none. */
+    std::size_t cudaLiveArrivalSites() const noexcept override { return decl_.grid ? 1u : 0u; }
     bool isGraphCapturable() const override { return program_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override
     { return ticket_->supportsGraphCaptureAfterLaunchPreparation() && packets_->supportsGraphCaptureAfterLaunchPreparation(); }
@@ -154,7 +154,8 @@ public:
                 TransferEngine::instance().enqueueMappedTimelineWait64(*lane.mapped_region, lane.admission_signal_offset,
                     kMoEOverlayActivationAdmissionTimeline, device(), stream);
         }
-        decl_.grid->recordCpuHandover(stream);
+        if (decl_.grid) decl_.grid->recordCpuHandover(stream);
+        else cuda_prefill_handover::recordPrefillCpuHandover(*program_, stream);
         PerfStatsCollector::addCounter("forward_graph", "dsv4_cuda_prefill_cpu_handovers", 1.0, "graph_capture",
             device().toString(), {{"layer", std::to_string(decl_.ticket.layer_idx)},
                 {"remote_lanes", std::to_string(packets.lanes.size())},
@@ -168,7 +169,7 @@ public:
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * kFNV1a64Prime; };
         const auto pointer = [&](const void *v) { mix(reinterpret_cast<std::uintptr_t>(v)); };
         mix(packets_->graphCaptureVariantSignature());
-        mix(decl_.grid->captureSignature(GridControl::Role::CpuHandover));
+        mix(decl_.grid ? decl_.grid->captureSignature(GridControl::Role::CpuHandover) : 0u);
         mix(static_cast<std::uint64_t>(decl_.ticket.top_k));
         mix(static_cast<std::uint64_t>(decl_.ticket.d_model));
         pointer(decl_.ticket.ticket_storage.get());
@@ -190,7 +191,7 @@ public:
 
     void invalidateKernelDynamicState() override
     {
-        decl_.grid->retire(GridControl::Role::CpuHandover);
+        if (decl_.grid) decl_.grid->retire(GridControl::Role::CpuHandover);
         program_.reset();
         sources_.clear();
         begins_ = 0u;
@@ -307,7 +308,7 @@ private:
             .capacity = t.bucket_rows,
             .topK = t.top_k,
             .width = t.d_model}, lanes);
-        decl_.grid->bind(*program_, stream);
+        if (decl_.grid) decl_.grid->bind(*program_, stream);
         prepared_stream_ = stream;
     }
 
