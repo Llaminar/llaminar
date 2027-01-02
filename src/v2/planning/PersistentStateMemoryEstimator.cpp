@@ -280,6 +280,35 @@ namespace llaminar2
                 result.checkpoint_state_bytes = checkedAdd(result.checkpoint_state_bytes,
                     kMTPConcurrentLiveCheckpointSets * auxiliary, "CPU auxiliary rollback sets");
             }
+            if (!device.is_gpu() && profile.architecture == "nemochonk")
+            {
+                const int tp = std::max(1, (local_query_heads > 0 && profile.n_heads > 0)
+                                               ? (profile.n_heads / local_query_heads)
+                                               : 1);
+                const int gdp_heads = profile.gdn_group_count > 0 ? profile.gdn_group_count : 24;
+                const int gdp_dk = profile.gdn_state_size > 0 ? profile.gdn_state_size : 128;
+                const int gdp_dv = (profile.gdn_inner_size > 0 && gdp_heads > 0)
+                                       ? std::max(1, profile.gdn_inner_size / gdp_heads)
+                                       : 64;
+                const int h_local = std::max(1, gdp_heads / tp);
+                const size_t local_ch = static_cast<size_t>(h_local) *
+                                        static_cast<size_t>(gdp_dk + 3 * (gdp_dk + gdp_dv));
+                int num_gdp = 0;
+                for (int layer = first_main_layer; layer <= last_main_layer; ++layer)
+                {
+                    if (layerHasTensor(profile, layer, ".ssm_a.weight"))
+                        ++num_gdp;
+                }
+                const size_t gdp_layers = static_cast<size_t>(std::max(1, num_gdp));
+                const size_t conv_bytes = gdp_layers * 3u * local_ch * sizeof(float);
+                const size_t rec_bytes = gdp_layers * static_cast<size_t>(h_local) *
+                                         static_cast<size_t>(gdp_dk) * static_cast<size_t>(gdp_dv) * sizeof(float);
+                const size_t auxiliary = checkedAdd(conv_bytes, rec_bytes, "NemoChonk CPU auxiliary checkpoint");
+                result.checkpoint_state_bytes = checkedAdd(
+                    result.checkpoint_state_bytes,
+                    kMTPConcurrentLiveCheckpointSets * auxiliary,
+                    "NemoChonk CPU auxiliary rollback sets");
+            }
 
             if (device.is_gpu())
             {

@@ -25,7 +25,7 @@ namespace llaminar2
          */
         struct DenseTPAdmission
         {
-            DenseCUDADomain binding;
+            DenseDomain binding;
             TensorParallelConfig assignment;
 
             [[nodiscard]] static DenseTPAdmission bind(const MoERoutedExpertPlacementPlan &plan,

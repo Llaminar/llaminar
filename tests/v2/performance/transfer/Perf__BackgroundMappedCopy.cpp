@@ -208,12 +208,12 @@ namespace
             {
                 auto payload = engine.allocateMappedHostRegion(bytes * capacity, devices);
                 auto storage = engine.allocateDeviceTransferBuffer(bytes * capacity, device);
-                auto inbox = engine.allocateMappedHostRegion(capacity *
-                    (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion)), devices);
+                auto inbox = engine.allocateMappedHostRegion(mappedTransferServiceInboxBytes(capacity), devices);
                 auto controls = engine.allocateMappedHostRegion(2u * sizeof(std::uint64_t), devices);
-                auto wake = engine.allocateMappedHostRegion(sizeof(std::uint64_t), devices);
+                auto wake = engine.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device);
                 auto *commands = static_cast<MappedTransferProgressCommand *>(inbox->mutableHostData());
                 auto *receipts = reinterpret_cast<MappedTransferProgressCompletion *>(commands + capacity);
+                auto *doorbell = reinterpret_cast<MappedTransferServiceDoorbell *>(receipts + capacity);
                 auto *control = static_cast<std::uint64_t *>(controls->mutableHostData());
                 std::fill_n(commands, capacity, MappedTransferProgressCommand{});
                 std::fill_n(receipts, capacity, MappedTransferProgressCompletion{});
@@ -238,8 +238,7 @@ namespace
                 auto graph = context.createGraphCapture(primary);
                 if (!graph || !graph->beginCapture())
                     throw std::runtime_error("Captured copy economy recording failed");
-                engine.enqueueMappedTransferWakeState(*wake, MappedTransferWakeState::InferenceActive,
-                    device, primary);
+                engine.enqueueMappedTransferWakeState(*wake, MappedTransferWakeState::InferenceActive, primary);
                 if (!context.recordEventChecked(fork, primary) || !context.waitEventChecked(fork, worker))
                     throw std::runtime_error("Captured copy economy fork failed");
                 engine.enqueueMappedTransferService(*inbox, *cursors, bytes, wake.get(),
@@ -250,8 +249,7 @@ namespace
                 if (!backend->streamWaitTimelineSignal64(primary, controls->deviceAlias(device),
                         1u, device.gpu_ordinal()))
                     throw std::runtime_error("Captured copy economy hold failed");
-                engine.enqueueMappedTransferWakeState(*wake, MappedTransferWakeState::InferenceComplete,
-                    device, primary);
+                engine.enqueueMappedTransferWakeState(*wake, MappedTransferWakeState::InferenceComplete, primary);
                 if (!context.waitEventChecked(worker_done, primary) || !graph->endCapture() || !graph->instantiate())
                     throw std::runtime_error("Captured copy economy close/join failed");
                 // Even a deadline/byte failure must first release the held graph.
@@ -313,6 +311,7 @@ namespace
                     for (std::size_t slot = 0u; slot < capacity; ++slot)
                         std::atomic_ref<std::uint64_t>(commands[slot].generation)
                             .store(generation, std::memory_order_release);
+                    std::atomic_ref<std::uint64_t>(doorbell->published).fetch_add(1u, std::memory_order_release);
                     for (std::size_t slot = 0u; slot < capacity; ++slot)
                     {
                         while (std::atomic_ref<std::uint64_t>(receipts[slot].completed_generation)

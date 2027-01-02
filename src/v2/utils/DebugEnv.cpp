@@ -4,6 +4,7 @@
  */
 
 #include "utils/DebugEnv.h"
+#include "utils/LlaminarPaths.h"
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 #include <algorithm>
@@ -1248,9 +1249,13 @@ namespace llaminar2
             }
 
             const char *dir_env = std::getenv("LLAMINAR_SNAPSHOT_DUMP_DIR");
-            if (dir_env)
+            if (dir_env && dir_env[0] != '\0')
             {
                 dump_dir = dir_env;
+            }
+            else
+            {
+                dump_dir = paths::defaultSnapshotDumpDir();
             }
 
             const char *layers_env = std::getenv("LLAMINAR_SNAPSHOT_DUMP_LAYERS");
@@ -1391,9 +1396,13 @@ namespace llaminar2
             }
 
             const char *dir_env = std::getenv("LLAMINAR_STAGE_DUMP_DIR");
-            if (dir_env)
+            if (dir_env && dir_env[0] != '\0')
             {
                 dump_dir = dir_env;
+            }
+            else
+            {
+                dump_dir = paths::defaultStageDumpDir();
             }
 
             const char *types_env = std::getenv("LLAMINAR_STAGE_DUMP_TYPES");
@@ -2757,7 +2766,7 @@ namespace llaminar2
             moe_expert_overlay.transfer_trace = isTruthyEnvValue(std::getenv("LLAMINAR_MOE_EP_TRANSFER_TRACE"));
 
             moe_expert_overlay.profile_csv_enabled = false;
-            moe_expert_overlay.profile_csv_path = "/tmp/llaminar_moe_ep_profile.csv";
+            moe_expert_overlay.profile_csv_path = paths::defaultMoEEPProfileCsvPath();
             const char *csv = std::getenv("LLAMINAR_MOE_EP_PROFILE_CSV");
             if (!csv || isFalseyEnvValue(csv))
                 return;

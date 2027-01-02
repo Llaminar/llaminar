@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -426,12 +427,49 @@ namespace llaminar2
     /**
      * @brief Fingerprint one complete chunk payload for corruption detection.
      * @param bytes Contiguous CPU-format bytes carried by the chunk.
-     * @return Stable 64-bit FNV-1a payload hash.
+     * @return Stable 64-bit XXH64 hash with seed 0, or 1 in place of the reserved value 0.
+     *
+     * Four independent lanes consume 32 bytes per step. A byte-serial hash of the
+     * megabytes in one wave took longer than copying them.
      */
     uint64_t expertTierWeightBytesHash(
         std::span<const uint8_t> bytes) noexcept
     {
-        return fnv1a64(bytes.data(), bytes.size());
+        constexpr uint64_t p1 = 0x9E3779B185EBCA87ull, p2 = 0xC2B2AE3D27D4EB4Full, p3 = 0x165667B19E3779F9ull,
+                           p4 = 0x85EBCA77C2B2AE63ull, p5 = 0x27D4EB2F165667C5ull;
+        const auto word = [&]<class Word>(size_t offset, Word value)
+        {
+            std::memcpy(&value, bytes.data() + offset, sizeof(value)); // Every supported host is little-endian.
+            return uint64_t(value);
+        };
+        const auto round = [](uint64_t lane, uint64_t value) { return std::rotl(lane + value * p2, 31) * p1; };
+        size_t at = 0;
+        uint64_t hash = p5;
+        if (bytes.size() >= 32)
+        {
+            uint64_t a = p1 + p2, b = p2, c = 0, d = 0 - p1;
+            for (; at + 32 <= bytes.size(); at += 32)
+            {
+                a = round(a, word(at, uint64_t{}));
+                b = round(b, word(at + 8, uint64_t{}));
+                c = round(c, word(at + 16, uint64_t{}));
+                d = round(d, word(at + 24, uint64_t{}));
+            }
+            hash = std::rotl(a, 1) + std::rotl(b, 7) + std::rotl(c, 12) + std::rotl(d, 18);
+            for (const auto lane : {a, b, c, d}) hash = (hash ^ round(0, lane)) * p1 + p4;
+        }
+        hash += bytes.size();
+        for (; at + 8 <= bytes.size(); at += 8) hash = std::rotl(hash ^ round(0, word(at, uint64_t{})), 27) * p1 + p4;
+        if (at + 4 <= bytes.size())
+        {
+            hash = std::rotl(hash ^ (word(at, uint32_t{}) * p1), 23) * p2 + p3;
+            at += 4;
+        }
+        for (; at < bytes.size(); ++at) hash = std::rotl(hash ^ (bytes[at] * p5), 11) * p1;
+        hash = (hash ^ (hash >> 33)) * p2;
+        hash = (hash ^ (hash >> 29)) * p3;
+        hash ^= hash >> 32;
+        return hash ? hash : 1u;
     }
 
     /**

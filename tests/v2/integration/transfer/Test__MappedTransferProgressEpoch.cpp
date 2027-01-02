@@ -1501,8 +1501,7 @@ namespace
         context.submitAndWait([&] {
             TransferEngine engine;
             const DeviceId devices[] = {device};
-            auto inbox = engine.allocateMappedHostRegion(
-                sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion), devices);
+            auto inbox = engine.allocateMappedHostRegion(mappedTransferServiceInboxBytes(1u), devices);
             auto output = engine.allocateMappedHostRegion(4096u, devices);
             auto storage = engine.allocateDeviceTransferBuffer(8192u, device);
             auto *command = static_cast<MappedTransferProgressCommand *>(inbox->mutableHostData());
@@ -1512,6 +1511,8 @@ namespace
             void *stream = context.getOrCreateAuxiliaryStream("invalid_packed_service");
             ASSERT_NE(stream, nullptr);
             auto cursors = engine.allocateMappedTransferServiceCursors(1u, device, stream);
+            auto wake = engine.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device);
+            engine.enqueueMappedTransferWakeState(*wake, MappedTransferWakeState::InferenceComplete, stream);
             void *terminal = context.createEvent();
             ASSERT_NE(terminal, nullptr);
             auto retire = [&](void *) { context.destroyEvent(terminal); };
@@ -1553,7 +1554,7 @@ namespace
                     command->work_complements[word] = ~command->work[word];
                 if (generation == 3u) command->work_complements[2] ^= 1u;
                 std::atomic_ref<std::uint64_t>(command->generation).store(generation, std::memory_order_release);
-                engine.enqueueMappedTransferService(*inbox, *cursors, 4096u, nullptr,
+                engine.enqueueMappedTransferService(*inbox, *cursors, 4096u, wake.get(),
                     MappedTransferServiceRun::FinitePass, stream);
                 ASSERT_TRUE(context.recordEventChecked(terminal, stream));
                 ASSERT_TRUE(context.synchronizeEventChecked(terminal));
@@ -1589,14 +1590,15 @@ namespace
     }
 
     /**
-     * @brief Prove one CUDA service CTA progresses work and retires at terminal.
+     * @brief Prove one CUDA service CTA progresses work and retires as its lifetime demands.
+     * @param run Captured lifetime under test. The primary graph is held throughout.
      *
-     * Commands are published after the primary graph is deliberately held. The
-     * single captured service block must complete every byte before that hold is
-     * released, then retire exactly when the primary terminal closes its private
-     * interval. This proves incremental progress without the former four-SM tax.
+     * CapturedInterval: commands are published one by one after the hold, each to an idle
+     * worker. It must complete all of them during the hold and retire only when the primary
+     * terminal closes its interval. CapturedWhileOutstanding: the worker must leave during the
+     * hold, at once without work, otherwise after the owner has acquired the last receipt.
      */
-    TEST(MappedTransferProgressEpochIntegration, CUDASingleCTAServiceProgressesDuringHeldInference)
+    void proveCapturedServiceLifetime(MappedTransferServiceRun run)
     {
         const auto device = DeviceId::cuda(0);
         auto *backend = getBackendFor(device);
@@ -1607,16 +1609,16 @@ namespace
         const DeviceId devices[] = {device};
         constexpr size_t capacity = 4u;
         constexpr size_t bytes = 4u * 1024u * 1024u;
-        auto inbox = transfers.allocateMappedHostRegion(capacity *
-            (sizeof(MappedTransferProgressCommand) + sizeof(MappedTransferProgressCompletion)), devices);
+        auto inbox = transfers.allocateMappedHostRegion(mappedTransferServiceInboxBytes(capacity), devices);
         std::shared_ptr<DeviceTransferBuffer> cursors;
         auto controls = transfers.allocateMappedHostRegion(4096u, devices);
-        auto wake = transfers.allocateMappedHostRegion(sizeof(std::uint64_t), devices);
+        auto wake = transfers.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device);
         auto source = transfers.allocateDeviceTransferBuffer(bytes + 16u, device);
         auto *control = static_cast<std::uint64_t *>(controls->mutableHostData());
         auto *commands = static_cast<MappedTransferProgressCommand *>(inbox->mutableHostData());
         std::fill_n(commands, capacity, MappedTransferProgressCommand{});
         auto *receipts = reinterpret_cast<MappedTransferProgressCompletion *>(commands + capacity);
+        auto *doorbell = reinterpret_cast<MappedTransferServiceDoorbell *>(receipts + capacity);
         std::vector<std::shared_ptr<MappedHostTransferRegion>> mapped;
         std::vector<std::shared_ptr<DeviceTransferBuffer>> destinations;
         for (size_t slot = 0u; slot < capacity; ++slot)
@@ -1643,11 +1645,11 @@ namespace
             if (!graph || !graph->beginCapture())
                 throw std::runtime_error("wake service capture failed");
             transfers.enqueueMappedTransferWakeState(
-                *wake, MappedTransferWakeState::InferenceActive, device, primary);
+                *wake, MappedTransferWakeState::InferenceActive, primary);
             if (!context.recordEventChecked(fork, primary) || !context.waitEventChecked(fork, auxiliary))
                 throw std::runtime_error("wake service fork failed");
             transfers.enqueueMappedTransferService(*inbox, *cursors, bytes, wake.get(),
-                MappedTransferServiceRun::CapturedInterval, auxiliary);
+                run, auxiliary);
             transfers.enqueueMappedTimelinePublish64(
                 *controls, 2u * sizeof(std::uint64_t), 1u,
                 device, auxiliary);
@@ -1658,7 +1660,7 @@ namespace
                     1u, device.gpu_ordinal()))
                 throw std::runtime_error("wake service primary lifecycle failed");
             transfers.enqueueMappedTransferWakeState(
-                *wake, MappedTransferWakeState::InferenceComplete, device, primary);
+                *wake, MappedTransferWakeState::InferenceComplete, primary);
             if (!context.waitEventChecked(done, primary) || !graph->endCapture() || !graph->instantiate())
                 throw std::runtime_error("wake service terminal capture failed");
         });
@@ -1668,6 +1670,31 @@ namespace
             context.submitAndWait([&] { context.synchronizeStream(primary); });
         };
         std::unique_ptr<void, decltype(release)> release_guard(control, release);
+        const bool while_outstanding = run == MappedTransferServiceRun::CapturedWhileOutstanding;
+        const auto await = [](auto &&reached)
+        {
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!reached() && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+            return reached();
+        };
+        const auto worker_retired = [&]
+        { return std::atomic_ref<std::uint64_t>(control[2]).load(std::memory_order_acquire) == 1u; };
+        const auto replay = [&]
+        {
+            for (size_t word = 0u; word < 3u; ++word)
+                std::atomic_ref<std::uint64_t>(control[word]).store(0u, std::memory_order_release);
+            context.submitAndWait([&]
+            {
+                if (!graph->launch())
+                    throw std::runtime_error("wake service replay failed");
+            });
+        };
+        if (while_outstanding)
+        {
+            replay();
+            EXPECT_TRUE(await(worker_retired)) << "Service without outstanding work stayed beside inference";
+            release(control);
+        }
         std::uint64_t generation = 0u;
         for (const auto direction : {MappedTransferDirection::DeviceToHost, MappedTransferDirection::HostToDevice})
         for (const size_t offset : {0u, 1u})
@@ -1707,22 +1734,31 @@ namespace
                 command.destination_complement = ~command.destination_address;
                 command.bytes_complement = ~command.bytes;
             }
-            std::atomic_ref<std::uint64_t>(control[0]).store(0u, std::memory_order_release);
-            std::atomic_ref<std::uint64_t>(control[1]).store(0u, std::memory_order_release);
-            std::atomic_ref<std::uint64_t>(control[2]).store(0u, std::memory_order_release);
-            context.submitAndWait([&]
+            const auto publish = [&](size_t slot)
             {
-                if (!graph->launch())
-                    throw std::runtime_error("wake service replay failed");
-            });
+                std::atomic_ref<std::uint64_t>(commands[slot].generation)
+                    .store(generation, std::memory_order_release);
+                std::atomic_ref<std::uint64_t>(doorbell->published).fetch_add(1u, std::memory_order_release);
+            };
+            // This lifetime serves what is outstanding when its graph starts.
+            if (while_outstanding)
+                for (size_t slot = 0u; slot < capacity; ++slot)
+                    publish(slot);
+            replay();
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (std::atomic_ref<std::uint64_t>(control[1]).load(std::memory_order_acquire) != 1u &&
                    std::chrono::steady_clock::now() < deadline)
                 std::this_thread::yield();
             ASSERT_EQ(std::atomic_ref<std::uint64_t>(control[1]).load(std::memory_order_acquire), 1u);
             for (size_t slot = 0u; slot < capacity; ++slot)
-                std::atomic_ref<std::uint64_t>(commands[slot].generation)
-                    .store(generation, std::memory_order_release);
+            {
+                // Leave the worker idle between two commands, so each ring must wake it again.
+                if (!while_outstanding) publish(slot);
+                while (std::atomic_ref<std::uint64_t>(receipts[slot].completed_generation)
+                           .load(std::memory_order_acquire) != generation &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+            }
             while (std::chrono::steady_clock::now() < deadline)
             {
                 bool complete = true;
@@ -1736,7 +1772,12 @@ namespace
                 std::atomic_ref<std::uint64_t>(control[2]).load(
                     std::memory_order_acquire),
                 0u)
-                << "Captured service escaped its primary inference lifetime";
+                << "Captured service retired before its owner acquired every receipt";
+            if (while_outstanding)
+            {
+                std::atomic_ref<std::uint64_t>(doorbell->retired).fetch_add(capacity, std::memory_order_release);
+                EXPECT_TRUE(await(worker_retired)) << "Service without outstanding work stayed beside inference";
+            }
             for (size_t slot = 0u; slot < capacity; ++slot)
             {
                 EXPECT_EQ(receipts[slot].completed_generation, generation);
@@ -1774,6 +1815,108 @@ namespace
         release_guard.reset();
         context.submitAndWait([&] { graph.reset(); context.destroyEvent(done); context.destroyEvent(fork); });
     }
+
+    /**
+     * @brief A finite pass never stays beside inference, and no byte is lost when it gives way.
+     *
+     * Inference leaves one processor free, for the service of its own graph. A finite pass that
+     * copied on beside that service kept every cooperative decode kernel waiting for up to 190 ms.
+     */
+    TEST(MappedTransferProgressEpochIntegration, CUDAFinitePassGivesWayToInferenceAndResumes)
+    {
+        const auto device = DeviceId::cuda(0);
+        auto *backend = getBackendFor(device);
+        ASSERT_NE(backend, nullptr);
+        if (backend->deviceCount() == 0) GTEST_SKIP() << "CUDA unavailable";
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        context.submitAndWait([&]
+        {
+            TransferEngine transfers;
+            const DeviceId devices[] = {device};
+            constexpr size_t capacity = 4u;
+            constexpr size_t bytes = 64u * 1024u * 1024u; // Long enough to be interrupted in the middle.
+            auto inbox = transfers.allocateMappedHostRegion(mappedTransferServiceInboxBytes(capacity), devices);
+            auto output = transfers.allocateMappedHostRegion(capacity * bytes, devices);
+            auto wake = transfers.allocateDeviceTransferBuffer(sizeof(std::uint64_t), device);
+            auto source = transfers.allocateDeviceTransferBuffer(capacity * bytes, device);
+            std::memset(inbox->mutableHostData(), 0, inbox->sizeBytes());
+            std::memset(output->mutableHostData(), 0xcc, output->sizeBytes());
+            auto *commands = static_cast<MappedTransferProgressCommand *>(inbox->mutableHostData());
+            std::fill_n(commands, capacity, MappedTransferProgressCommand{});
+            auto *receipts = reinterpret_cast<MappedTransferProgressCompletion *>(commands + capacity);
+            void *inference = context.getOrCreateAuxiliaryStream("finite_yield_inference");
+            void *idle = context.getOrCreateAuxiliaryStream("finite_yield_idle",
+                GPUAuxiliaryStreamSchedulingClass::BackgroundMaintenance);
+            ASSERT_NE(inference, nullptr);
+            ASSERT_NE(idle, nullptr);
+            auto cursors = transfers.allocateMappedTransferServiceCursors(capacity, device, inference);
+            const auto expected = makePattern(capacity * bytes, 171u);
+            ASSERT_TRUE(backend->hostToDevice(source->mutableDeviceData(), expected.data(), expected.size(),
+                device.gpu_ordinal(), inference));
+            const auto set = [&](MappedTransferWakeState state)
+            {
+                transfers.enqueueMappedTransferWakeState(*wake, state, inference);
+                context.synchronizeStream(inference); // Cold diagnostic fixture only.
+            };
+            const auto pass = [&]
+            {
+                transfers.enqueueMappedTransferService(*inbox, *cursors, bytes, wake.get(),
+                    MappedTransferServiceRun::FinitePass, idle);
+            };
+            const auto completed = [&]
+            {
+                size_t count = 0u;
+                for (size_t slot = 0u; slot < capacity; ++slot)
+                    count += std::atomic_ref<std::uint64_t>(receipts[slot].completed_generation)
+                                 .load(std::memory_order_acquire) == 1u;
+                return count;
+            };
+            for (size_t slot = 0u; slot < capacity; ++slot)
+            {
+                auto &command = commands[slot];
+                command.generation_magic = mappedTransferProgressGenerationMagic(1u);
+                command.generation_version = mappedTransferProgressGenerationVersion(1u);
+                command.source_address = reinterpret_cast<std::uintptr_t>(source->deviceData(slot * bytes));
+                command.destination_address = reinterpret_cast<std::uintptr_t>(output->deviceAlias(device, slot * bytes));
+                command.bytes = bytes;
+                command.source_complement = ~command.source_address;
+                command.destination_complement = ~command.destination_address;
+                command.bytes_complement = ~command.bytes;
+                std::atomic_ref<std::uint64_t>(command.generation).store(1u, std::memory_order_release);
+            }
+            const auto *actual = static_cast<const std::uint8_t *>(output->mutableHostData());
+
+            set(MappedTransferWakeState::InferenceActive);
+            pass();
+            context.synchronizeStream(idle);
+            EXPECT_EQ(completed(), 0u);
+            EXPECT_TRUE(std::all_of(actual, actual + bytes, [](std::uint8_t value) { return value == 0xccu; }))
+                << "A finite pass copied beside inference";
+
+            set(MappedTransferWakeState::InferenceComplete);
+            pass();
+            set(MappedTransferWakeState::InferenceActive); // Inference starts during the copy.
+            context.synchronizeStream(idle);
+            EXPECT_LT(completed(), capacity) << "A finite pass copied its whole inbox beside inference";
+
+            set(MappedTransferWakeState::InferenceComplete);
+            pass();
+            context.synchronizeStream(idle);
+            EXPECT_EQ(completed(), capacity);
+            for (size_t slot = 0u; slot < capacity; ++slot)
+            {
+                EXPECT_EQ(receipts[slot].error, 0u);
+                EXPECT_EQ(receipts[slot].completed_bytes, bytes);
+            }
+            EXPECT_EQ(std::memcmp(actual, expected.data(), expected.size()), 0) << "An interrupted copy lost bytes";
+        });
+    }
+
+    TEST(MappedTransferProgressEpochIntegration, CUDASingleCTAServiceProgressesDuringHeldInference)
+    { proveCapturedServiceLifetime(MappedTransferServiceRun::CapturedInterval); }
+
+    TEST(MappedTransferProgressEpochIntegration, CUDAServiceLeavesHeldInferenceWithoutOutstandingWork)
+    { proveCapturedServiceLifetime(MappedTransferServiceRun::CapturedWhileOutstanding); }
 
     TEST(MappedTransferProgressEpochIntegration,
          CUDAMaintenanceProgressesAcrossFutureInferenceObservers)

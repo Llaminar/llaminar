@@ -2697,12 +2697,12 @@ TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
 {
     EXPECT_TRUE(supportsQwenSparseQ8Screening(DeviceType::ROCm));
     EXPECT_TRUE(supportsQwenSparseQ8Screening(DeviceType::CUDA));
-    EXPECT_FALSE(supportsQwenSparseQ8Screening(DeviceType::CPU));
+    EXPECT_TRUE(supportsQwenSparseQ8Screening(DeviceType::CPU));
     EXPECT_FALSE(usesQwenSparseQ8Screening(DeviceType::ROCm, 4096));
     EXPECT_TRUE(usesQwenSparseQ8Screening(DeviceType::ROCm, 4097));
     EXPECT_TRUE(usesQwenSparseQ8Screening(DeviceType::ROCm, 8192));
     EXPECT_TRUE(usesQwenSparseQ8Screening(DeviceType::CUDA, 16384));
-    EXPECT_FALSE(usesQwenSparseQ8Screening(DeviceType::CPU, 16384));
+    EXPECT_TRUE(usesQwenSparseQ8Screening(DeviceType::CPU, 16384));
 
     // Verify canonical Qwen4ExpBufferLayout BOM admission across <=16K vs >16K contexts.
     Qwen4ExpMemoryGeometry geom{};
@@ -2746,13 +2746,18 @@ TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
         EXPECT_EQ(has(cudaSchema, "qfn_qsa_pooled_keys_q8"), expectQ8) << "ctx=" << ctx;
         EXPECT_EQ(has(cudaSchema, "qfn_qsa_query_q8_meta"), expectQ8) << "ctx=" << ctx;
 
+        auto dCpu = d;
+        dCpu.device = DeviceId::cpu();
+        GraphSchema cpuSchema;
+        applyQwen4ExpBufferLayout(cpuSchema, geom, dCpu);
+        EXPECT_EQ(has(cpuSchema, "qfn_qsa_pooled_keys_q8"), expectQ8) << "ctx=" << ctx;
+        EXPECT_EQ(has(cpuSchema, "qfn_qsa_query_q8_meta"), expectQ8) << "ctx=" << ctx;
+
         const auto rocmBytes = qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, d);
         const auto cudaBytes = qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, dCuda);
         EXPECT_EQ(rocmBytes, cudaBytes) << "ctx=" << ctx;
         if (expectQ8 && (ctx % 4096 == 0))
         {
-            auto dCpu = d;
-            dCpu.device = DeviceId::cpu();
             auto dSmallGpu = d;
             dSmallGpu.context_tokens = 4096;
             auto dSmallCpu = dSmallGpu;
@@ -2761,10 +2766,7 @@ TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
                 qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, dSmallGpu) -
                 qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, dSmallCpu);
             const std::size_t cpuBytes = qwen4ExpArenaExtensionBytes(GraphSchema{}, resolver, geom, dCpu);
-            const std::size_t expectedDelta =
-                geom.sparse_decoder_layers.size() * requests * pools * sizeof(QwenSparsePoolQ8Record) +
-                static_cast<std::size_t>(rows) * sizeof(QwenSparseQueryQ8Meta);
-            EXPECT_EQ(rocmBytes - cpuBytes - baseGpuOverhead, expectedDelta) << "ctx=" << ctx;
+            EXPECT_EQ(rocmBytes - cpuBytes, baseGpuOverhead) << "ctx=" << ctx;
         }
     }
 
@@ -2825,8 +2827,8 @@ TEST(QSA_SUITE, Phase2AProductionBOMGateAndStageContracts)
     EXPECT_NO_THROW((void)stageQ8All.buildDumpInfoImpl());
     EXPECT_NO_THROW((void)stageQ8NoRank.buildDumpInfoImpl());
 
-    // Unsupported backends must reject Q8 sidecar bindings at construction time.
-    EXPECT_THROW((void)makeIndexer(DeviceId::cpu(), QwenSparseQueryDemand::AllLive, true), std::invalid_argument);
+    // CPU now also supports Phase 2A Q8 screening sidecar bindings.
+    EXPECT_NO_THROW((void)makeIndexer(DeviceId::cpu(), QwenSparseQueryDemand::AllLive, true));
 }
 
 /**

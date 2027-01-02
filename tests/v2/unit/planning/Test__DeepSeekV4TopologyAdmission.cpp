@@ -342,8 +342,8 @@ TEST(DeepSeekV4TopologyAdmission, ServeIsRefusedFromTheResolvedPlanBeforeLoading
             }
 }
 
-/** @test Authored local pipeline stages are rejected with the pipeline diagnostic. */
-TEST(DeepSeekV4TopologyAdmission, LocalPipelineStagesAreRejected)
+/** @test Authored local pipeline stages are admitted for DeepSeek-V4. */
+TEST(DeepSeekV4TopologyAdmission, LocalPipelineStagesAreAdmitted)
 {
     const auto model = deepSeekV4Model();
     const auto resolved = resolve(parse({"--no-mtp",
@@ -353,12 +353,11 @@ TEST(DeepSeekV4TopologyAdmission, LocalPipelineStagesAreRejected)
     const auto &canonical = resolved.config();
     EXPECT_FALSE(originalRuleRejects(canonical)) << "negative control: the original rule accepted this";
     const auto result = TPPPValidator::validate(canonical, *model);
-    EXPECT_TRUE(hasError(result, deepseek4::kPipelineParallelUnimplemented)) << result.toString();
-    EXPECT_FALSE(hasError(result, deepseek4::kDenseTensorParallelDomainRequired));
+    EXPECT_TRUE(result.valid) << result.toString();
 }
 
-/** @test A cross-rank pipeline is rejected although each stage config is a single device. */
-TEST(DeepSeekV4TopologyAdmission, GlobalPipelineStagesAreRejected)
+/** @test Cross-rank pipeline stages are admitted for DeepSeek-V4. */
+TEST(DeepSeekV4TopologyAdmission, GlobalPipelineStagesAreAdmitted)
 {
     const auto model = deepSeekV4Model();
     auto cluster = inventory(2, 0);
@@ -383,16 +382,13 @@ TEST(DeepSeekV4TopologyAdmission, GlobalPipelineStagesAreRejected)
             EXPECT_TRUE(stage.config().pp_stage_definitions.empty());
         }
         const auto result = validateResolvedGlobalStageTP(resolved, *model, rank);
-        EXPECT_TRUE(hasError(result, deepseek4::kPipelineParallelUnimplemented)) << result.toString();
+        EXPECT_TRUE(result.valid) << result.toString();
     }
 }
 
 /**
- * @test Without original expert sources, only single-device continuations are executable.
- *
- * The control enumerates the identical geometry without the DeepSeek-V4
- * identity: the search space then contains multi-device continuations and
- * pipeline splits, which the original rule admitted for DeepSeek-V4.
+ * @test Without original expert sources, dense TP continuations are rejected while
+ *       single-device, ExpertOverlay, and single-device-per-stage pipeline candidates remain admitted.
  */
 TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesRequireOriginalSourcesForDenseTP)
 {
@@ -417,30 +413,39 @@ TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesRequireOriginalSourcesForDe
         EXPECT_GT(control_multi, 0u) << "control: the search space contains multi-device continuations";
         EXPECT_GT(control_pipelines, 0u) << "control: the search space contains pipeline splits";
 
-        std::size_t single = 0, overlays = 0;
+        std::size_t single = 0, overlays = 0, pipelines = 0;
         visitAutomaticOrchestrationCandidates(request, deepSeekV4Metadata(), cluster, [&](auto candidate) {
             SCOPED_TRACE(serializeOrchestrationConfig(candidate.config));
-            EXPECT_NE(candidate.strategy, OrchestrationStrategy::PipelineParallel);
+            EXPECT_NE(candidate.strategy, OrchestrationStrategy::TensorParallel);
             EXPECT_LE(candidate.config.tp_devices.size(), 1u);
-            EXPECT_TRUE(candidate.config.pp_stage_definitions.empty());
-            if (candidate.config.moe_routed_expert_plan)
+            if (candidate.strategy == OrchestrationStrategy::PipelineParallel)
+            {
+                EXPECT_GT(candidate.config.pp_stage_definitions.size(), 1u);
+                ++pipelines;
+            }
+            else if (candidate.config.moe_routed_expert_plan)
             {
                 EXPECT_EQ(continuationParticipants(candidate.config), 1u);
                 ++overlays;
             }
             else
+            {
                 ++single;
+            }
             ExecutionPlanBuilder builder;
             for (int rank = 0; rank < candidate.membership.inventory().world_size; ++rank)
             {
                 const auto resolved = ResolvedRankOrchestration::resolve(candidate.config, deepSeekV4Metadata(),
                     candidate.membership.inventory(), builder, rank);
-                const auto result = TPPPValidator::validate(resolved.config(), *model);
+                const auto result = resolved.globalPipeline()
+                    ? validateResolvedGlobalStageTP(resolved, *model, rank)
+                    : TPPPValidator::validate(resolved.config(), *model);
                 EXPECT_TRUE(result.valid) << "rank " << rank << ": " << result.toString();
             }
         });
         EXPECT_GT(single, 0u);
         EXPECT_GT(overlays, 0u);
+        EXPECT_GT(pipelines, 0u);
     }
 }
 

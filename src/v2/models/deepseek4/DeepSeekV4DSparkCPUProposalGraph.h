@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DSparkDraftFFNGraph.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
 
 namespace llaminar2::deepseek4
 {
@@ -27,12 +28,28 @@ struct DSparkDraftHeadPolicy
     static constexpr DSparkDraftHeadPolicy greedy() { return {1, 1.f, 0.f, DSparkDraftSelection::Greedy}; }
 };
 
+/**
+ * @brief Optional exact causal ConfidenceCost early-stopping control (Track 113 / Track 106).
+ * @details Because confidence[j] depends only on preNorm[j] and W1[predecessor_j] (never on
+ *          logits[j] or proposal[j]), checking chooseDSparkVerificationDepth's exact inequality
+ *          before target_lm (j=0) and before each markov_w2 hop (j>0) is 0-ULP bit-identical
+ *          while skipping dead LM-head and Markov weight reads.
+ */
+struct DSparkCPUCausalStoppingControl
+{
+    bool enabled = false;             ///< True when ConfidenceCost causal early-stopping is active.
+    int liveCapacity = 0;             ///< Exact live comparison capacity for this transaction.
+    DSparkVerificationPrice price{};  ///< Active transaction price curve for this transaction.
+    int chosenDepth = -1;             ///< Output: >= 0 chosen depth, -2 invalid confidence/price, -1 unused.
+};
+
 /** @brief Borrow stable host cells published by the original CPU request controller. */
 struct DSparkCPUProposalControl
 {
     const std::int32_t *position; ///< Committed frontier, unchanged throughout one proposal block.
     const std::int32_t *anchor;   ///< First Markov predecessor, already sampled by the target.
     const std::uint64_t *seed;    ///< Request RNG key; unused by the greedy law.
+    DSparkCPUCausalStoppingControl *stopping = nullptr; ///< Optional exact causal early-stop controller.
 };
 
 /**
@@ -56,10 +73,11 @@ public:
      * @param control Live host ingress cells; the parent must retain them through graph retirement.
      * @param policy Exact immutable draft distribution law.
      * @param arena Original materialized arena including the existing committed ring.
+     * @param activeProposals Optional live proposal prefix in [1, blockSize] for Track 113 terminal-layer exact dead-row trimming (0 runs full blockSize).
      * @return Local graph whose terminal joins all proposal, confidence, and support publications.
      */
     static ComputeGraph build(std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
         const FrozenModelWeightSet &target, DSparkCPUProposalControl control, DSparkDraftHeadPolicy policy,
-        const BufferArena &arena);
+        const BufferArena &arena, int activeProposals = 0);
 };
 } // namespace llaminar2::deepseek4

@@ -92,7 +92,7 @@ namespace llaminar2
     {
         static constexpr std::uint32_t kMagic = 0x50524F4Du; // "MORP"
         // ABI 7 identifies coded projection wire packing between GPU endpoints.
-        static constexpr std::uint16_t kABIVersion = 7u;
+        static constexpr std::uint16_t kABIVersion = 8u;
         static constexpr std::size_t kWireBytes = 244u;
 
         std::uint32_t magic = kMagic;

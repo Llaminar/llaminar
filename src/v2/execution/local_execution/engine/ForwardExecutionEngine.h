@@ -331,13 +331,14 @@ namespace llaminar2
          * ForwardInput or a caller-reconstructed speculative geometry.
          *
          * @param execution_device GPU that will own the native executable.
+         * @param decode Whether the executable is a decode step rather than a prefill chunk.
          * @return Empty or complete cache-private branch factory.
          */
         virtual GraphCaptureAuxiliaryBranchFactory
         forwardGraphAuxiliaryBranchFactory(
-            DeviceId execution_device)
+            DeviceId execution_device, bool decode)
         {
-            (void)execution_device;
+            (void)execution_device; (void)decode;
             return {};
         }
 

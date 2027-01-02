@@ -53,10 +53,11 @@ protected:
         // Remove test dump directories if they exist
         try
         {
-            if (std::filesystem::exists("/tmp/llaminar_verification_dump"))
+            const std::string dump_root = paths::defaultVerificationDumpDir();
+            if (std::filesystem::exists(dump_root))
             {
-                // Only remove directories created by tests (with "test" in name)
-                for (const auto &entry : std::filesystem::directory_iterator("/tmp/llaminar_verification_dump"))
+                // Only remove directories created by tests (with "TestStage" in name)
+                for (const auto &entry : std::filesystem::directory_iterator(dump_root))
                 {
                     if (entry.path().filename().string().find("TestStage") != std::string::npos)
                     {

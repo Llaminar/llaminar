@@ -268,8 +268,9 @@ inline std::vector<MoEOverlayPhysicalProjectionTarget> configuredMoEOverlayProje
                 throw std::invalid_argument("Configured physical cohort member count exceeds its source index type");
             const bool gpu=std::all_of(members.begin(),members.end(),[](const auto& member){return member.device.is_gpu();});
             if(gpu ? (domain->scope!=ExecutionDomainScope::RANK_LOCAL || domain->owner_rank<0)
-                   : (domain->scope!=ExecutionDomainScope::NODE_LOCAL || domain->world_ranks.size()!=members.size()))
-                throw std::invalid_argument("Configured physical cohort requires its original GPU rank-local or CPU node-local domain");
+                   : ((domain->scope!=ExecutionDomainScope::NODE_LOCAL && domain->scope!=ExecutionDomainScope::GLOBAL) ||
+                      domain->world_ranks.size()!=members.size()))
+                throw std::invalid_argument("Configured physical cohort requires its original GPU rank-local or CPU node-local/global domain");
             std::vector<MoEExpertShardCohort::Participant> declared;
             for(const auto& member:members)
                 declared.push_back({member.participant_id,member.world_rank,member.address});
@@ -281,7 +282,8 @@ inline std::vector<MoEOverlayPhysicalProjectionTarget> configuredMoEOverlayProje
                     MoEExpertShardCohort::gpuIntervals(source,degree,source.layer_idx,
                         preferredIntermediateGrain(plan.gpu_expert_intermediate_tiling)))
                 : MoEExpertShardCohort::checked(source,experts,std::move(declared),
-                    MoEExpertShardCohort::balancedIntervals(source,degree));
+                    MoEExpertShardCohort::balancedIntervals(source,degree),
+                    domain->scope==ExecutionDomainScope::GLOBAL);
             for(size_t member=0;member<members.size();++member)
                 for(const auto& projection:source.projections) {
                     const auto role=projection.projection==ExpertTierWeightProjection::Gate?WeightRole::MoEExpertGate:

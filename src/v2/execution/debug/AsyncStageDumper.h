@@ -487,9 +487,8 @@ namespace llaminar2
 
         void writeTask(const DumpTask &task)
         {
-            // Ensure directory exists
-            std::string dir = task.file_path.substr(0, task.file_path.rfind('/'));
-            mkdir(dir.c_str(), 0755);
+            // Ensure parent directory exists recursively
+            paths::ensureParentDirectoryExists(task.file_path);
 
             // Write binary data
             FILE *f = fopen(task.file_path.c_str(), "wb");
@@ -562,9 +561,8 @@ namespace llaminar2
             const TensorDumpMeta &meta,
             const std::string &meta_path)
         {
-            // Ensure directory exists
-            std::string dir = file_path.substr(0, file_path.rfind('/'));
-            mkdir(dir.c_str(), 0755);
+            // Ensure parent directory exists recursively
+            paths::ensureParentDirectoryExists(file_path);
 
             FILE *f = fopen(file_path.c_str(), "wb");
             if (!f)

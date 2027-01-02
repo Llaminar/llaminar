@@ -157,6 +157,57 @@ inline void normalizeBranch(int hidden, float epsilon, const float *input, const
         return;
     }
 #endif
+#if defined(__AVX2__)
+    if (vectorWidth == 8 && (hidden % 256) == 0)
+    {
+        // Four 64-float (8-YMM) register passes over L1d-hot input -> 0 partial[] spills,
+        // exact 0-ULP match with the 256-lane FMA chains + pairwise reduction tree.
+        __m256 qsum[4][8];
+        for (int q = 0; q < 4; ++q)
+        {
+            __m256 acc[8];
+            for (int b = 0; b < 8; ++b)
+                acc[b] = _mm256_setzero_ps();
+            const int q_off = q * 64;
+            for (int seg = 0; seg < hidden; seg += 256)
+            {
+                const float *src = input + seg + q_off;
+#pragma GCC unroll 8
+                for (int b = 0; b < 8; ++b)
+                {
+                    const __m256 val = _mm256_loadu_ps(src + b * 8);
+                    acc[b] = _mm256_fmadd_ps(val, val, acc[b]);
+                }
+            }
+            for (int b = 0; b < 8; ++b)
+                qsum[q][b] = acc[b];
+        }
+        // Pairwise tree: stride=128 (q0+q2, q1+q3), stride=64 (q0+q1), stride=32 (b0..3+b4..7), stride=16, stride=8.
+        __m256 r[8];
+        for (int b = 0; b < 8; ++b)
+        {
+            const __m256 s02 = _mm256_add_ps(qsum[0][b], qsum[2][b]);
+            const __m256 s13 = _mm256_add_ps(qsum[1][b], qsum[3][b]);
+            r[b] = _mm256_add_ps(s02, s13);
+        }
+        for (int b = 0; b < 4; ++b)
+            r[b] = _mm256_add_ps(r[b], r[b + 4]);
+        r[0] = _mm256_add_ps(r[0], r[2]);
+        r[1] = _mm256_add_ps(r[1], r[3]);
+        r[0] = _mm256_add_ps(r[0], r[1]);
+        _mm256_store_ps(partial, r[0]);
+        for (int stride = 4; stride > 0; stride /= 2)
+            for (int lane = 0; lane < stride; ++lane)
+                partial[lane] += partial[lane + stride];
+        const float inverse = 1.0f / std::sqrt(partial[0] / static_cast<float>(hidden) + epsilon);
+        const __m256 vinv = _mm256_set1_ps(inverse);
+        for (int c = 0; c < hidden; c += 8)
+            _mm256_storeu_ps(output + c,
+                _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(input + c), vinv),
+                              _mm256_loadu_ps(gain + c)));
+        return;
+    }
+#endif
     for (int segment = 0; segment < hidden; segment += 256)
     {
         const int count = std::min(256, hidden - segment);
@@ -228,6 +279,13 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
 #if defined(__AVX512F__)
     if (vectorWidth == 16 && (hidden % 256) == 0)
     {
+        // When streaming large prefill rows and the updated branch fits comfortably in
+        // thread-private L1d, stage `val` in L1d and stream `out` and `norm` with NT
+        // stores to cut 2x Read-For-Ownership DRAM traffic (matching the AVX2 path).
+        const bool nt = use_nt_stores && hidden <= 4096 &&
+            ((reinterpret_cast<std::uintptr_t>(out) & 63u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(norm) & 63u) == 0u);
+        alignas(64) float val_l1[4096];
         const __m512 vgate = _mm512_set1_ps(gate);
         const __m512 vzero = _mm512_setzero_ps();
         __m512 acc[16];
@@ -242,7 +300,15 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
                 const int off = seg + b * 16;
                 const __m512 upd = _mm512_fmadd_ps(vgate, _mm512_loadu_ps(blk + off), vzero);
                 const __m512 val = _mm512_add_ps(_mm512_loadu_ps(res + off), upd);
-                _mm512_storeu_ps(out + off, val);
+                if (nt)
+                {
+                    _mm512_store_ps(val_l1 + off, val);
+                    _mm512_stream_ps(out + off, val);
+                }
+                else
+                {
+                    _mm512_storeu_ps(out + off, val);
+                }
                 acc[b] = _mm512_fmadd_ps(val, val, acc[b]);
             }
         }
@@ -261,11 +327,15 @@ inline void residualWriteAndNormalizeBranch(int hidden, float epsilon, float gat
                 partial[lane] += partial[lane + stride];
         const float inverse = 1.0f / std::sqrt(partial[0] / static_cast<float>(hidden) + epsilon);
         const __m512 vinv = _mm512_set1_ps(inverse);
+        const float *const src = nt ? val_l1 : out;
         for (int c = 0; c < hidden; c += 16)
         {
-            _mm512_storeu_ps(norm + c,
-                _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(out + c), vinv),
-                              _mm512_loadu_ps(gain + c)));
+            const __m512 nv = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(src + c), vinv),
+                                            _mm512_loadu_ps(gain + c));
+            if (nt)
+                _mm512_stream_ps(norm + c, nv);
+            else
+                _mm512_storeu_ps(norm + c, nv);
         }
         return;
     }

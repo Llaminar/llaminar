@@ -150,6 +150,9 @@ public:
 
     /** @brief Evaluate the grouped operation on the CPU without changing committed state. On CUDA the layer's joined grid does it. */
     bool execute(IDeviceContext *context) override;
+    /** @return CPU verifier bank ops use OMP_WORKSHARE_REGION and run inside the retained OpenMP team. */
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    { return device().is_cpu() ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None; }
     /** @brief Seal physical storage on the exact native recording stream. */
     bool prepareGraphLaunch(IDeviceContext *context, void *stream) override;
     /** @return CUDA views are bound only during cold recording preparation. */

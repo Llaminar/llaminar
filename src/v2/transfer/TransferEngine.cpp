@@ -3379,25 +3379,24 @@ namespace llaminar2
     }
 
     void TransferEngine::enqueueMappedTransferWakeState(
-        MappedHostTransferRegion &wake, MappedTransferWakeState value,
-        DeviceId device, void *stream) const
+        DeviceTransferBuffer &wake, MappedTransferWakeState value, void *stream) const
     {
-        if (!wake.isBound() || !device.is_gpu() || !wake.hasDevice(device) ||
-            !wake.contains(0u, sizeof(std::uint64_t)) || !stream ||
+        const auto device = wake.device();
+        if (!wake.isBound() || !device.is_gpu() || !wake.contains(0u, sizeof(std::uint64_t)) || !stream ||
             (value != MappedTransferWakeState::InferenceActive &&
              value != MappedTransferWakeState::InferenceComplete))
-            throw std::invalid_argument("Mapped transfer wake transition requires one bound mapped word, a typed graph state and an exact stream");
+            throw std::invalid_argument("Mapped transfer wake transition requires one bound device word, a typed graph state and an exact stream");
         auto *backend = resolveBackend(device);
-        if (!backend || backend != wake.backendFor(device) ||
+        if (!backend ||
             !backend->enqueueMappedTransferWakeState(
-                static_cast<std::uint64_t *>(wake.deviceAlias(device)), value,
+                static_cast<std::uint64_t *>(wake.mutableDeviceData()), value,
                 device.gpu_ordinal(), stream))
             throw std::runtime_error("Mapped transfer wake-state publication failed");
     }
 
     void TransferEngine::enqueueMappedTransferService(
         const MappedHostTransferRegion &inbox, DeviceTransferBuffer &cursors,
-        size_t maximum_bytes, const MappedHostTransferRegion *wake,
+        size_t maximum_bytes, const DeviceTransferBuffer *wake,
         MappedTransferServiceRun run, void *stream) const
     {
         const auto device = cursors.device();
@@ -3407,24 +3406,22 @@ namespace llaminar2
         if (!cursors.isBound() || !inbox.isBound() || !inbox.hasDevice(device) ||
             !stream || !maximum_bytes || !capacity ||
             cursors.sizeBytes() % sizeof(MappedTransferServiceCursor) != 0u ||
-            capacity > inbox.sizeBytes() / record_bytes ||
-            (run != MappedTransferServiceRun::CapturedInterval &&
+            inbox.sizeBytes() < sizeof(MappedTransferServiceDoorbell) ||
+            capacity > (inbox.sizeBytes() - sizeof(MappedTransferServiceDoorbell)) / record_bytes ||
+            (!mappedTransferServiceIsCaptured(run) &&
              run != MappedTransferServiceRun::FinitePass) ||
-            ((run == MappedTransferServiceRun::CapturedInterval) !=
-             (wake != nullptr)) ||
-            (wake && (!wake->isBound() || !wake->hasDevice(device) ||
-                      !wake->contains(0u, sizeof(std::uint64_t)))))
+            !wake || !wake->isBound() || wake->device() != device ||
+            !wake->contains(0u, sizeof(std::uint64_t)))
             throw std::invalid_argument("Mapped transfer service has invalid physical inbox, cursor, wake-state or stream ownership");
         auto *backend = resolveBackend(device);
         if (!backend || backend != inbox.backendFor(device) ||
-            (wake && backend != wake->backendFor(device)) ||
             !backend->enqueueMappedTransferService(
                 static_cast<const MappedTransferProgressCommand *>(inbox.deviceAlias(device)),
                 static_cast<MappedTransferProgressCompletion *>(inbox.deviceAlias(
                     device, capacity * sizeof(MappedTransferProgressCommand))),
                 static_cast<MappedTransferServiceCursor *>(cursors.mutableDeviceData()),
                 capacity, maximum_bytes,
-                wake ? static_cast<const std::uint64_t *>(wake->deviceAlias(device)) : nullptr,
+                static_cast<const std::uint64_t *>(wake->deviceData()),
                 run, device.gpu_ordinal(), stream))
             throw std::runtime_error("Mapped transfer service launch rejected by the exact backend");
     }

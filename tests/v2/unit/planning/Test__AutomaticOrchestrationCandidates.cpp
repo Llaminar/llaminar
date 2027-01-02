@@ -2448,6 +2448,196 @@ TEST(AutomaticOrchestrationCandidates, MappedCUDAPlusCPUOverlayAdmitsBoundedMega
 }
 
 /**
+ * @test Auto-planner emits Option 1 (HostAdaptiveRAMSSD), Option 2 (CPU FixedHeadSharded RAM),
+ *       and Option 4 head-fixed-adjusted PP splits on dual-host CPU Qwen4Exp clusters.
+ */
+TEST(AutomaticOrchestrationCandidates, AutoPlannerEmitsCPUPLEVariantsAndHeadFixedPPSplits)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    // Two identical-SKU Linux hosts whose MemTotal differs by ~100 MiB (<5% tolerance).
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = "amx-node-0";
+    inventory.ranks[1].hostname = "amx-node-1";
+    inventory.ranks[0].node_id = 0;
+    inventory.ranks[1].node_id = 1;
+    inventory.ranks[0].cpu_cores = inventory.ranks[1].cpu_cores = 4;
+    inventory.ranks[0].cpu_worker_threads = inventory.ranks[1].cpu_worker_threads = 4;
+    inventory.ranks[0].cpu.memory_bytes = inventory.ranks[0].cpu_memory_bytes = 31ULL << 30;
+    inventory.ranks[1].cpu.memory_bytes = inventory.ranks[1].cpu_memory_bytes = (31ULL << 30) - (100ULL << 20);
+    inventory.ranks[0].cpu.free_memory_bytes = 29ULL << 30;
+    inventory.ranks[1].cpu.free_memory_bytes = 29ULL << 30;
+
+    auto config = request({DeviceType::CPU},
+        {OrchestrationStrategy::PipelineParallel, OrchestrationStrategy::TensorParallel});
+    config.automatic_planning.host_participation = AutomaticHostParticipation::AllDiscovered;
+    config.ngram_table_policy = {}; // Automatic + Replicated
+
+    bool saw_pp_auto = false;
+    bool saw_pp_host_adaptive = false;
+    bool saw_tp_auto = false;
+    bool saw_tp_host_adaptive = false;
+    bool saw_tp_cpu_fixed_head = false;
+    std::set<std::pair<int, int>> pp_splits;
+
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        const auto &p = proposal.config.ngram_table_policy;
+        if (proposal.strategy == OrchestrationStrategy::PipelineParallel)
+        {
+            ASSERT_EQ(proposal.config.pp_stage_definitions.size(), 2u);
+            const int l0 = proposal.config.pp_stage_definitions[0].layerCount();
+            const int l1 = proposal.config.pp_stage_definitions[1].layerCount();
+            pp_splits.emplace(l0, l1);
+            if (p.storage == ImmutableRowStoragePreference::Automatic) saw_pp_auto = true;
+            if (p.isHostAdaptive())
+            {
+                saw_pp_host_adaptive = true;
+                EXPECT_GT(p.host_adaptive.maximum_cache_rows, 0u);
+                EXPECT_EQ(p.host_adaptive.cache_physical_byte_limit,
+                          qfn.memoryProfile().flash_next->ple_table_native_bytes);
+            }
+            // PP never emits FixedHeadSharded CPU TP.
+            EXPECT_FALSE(p.isCPUFixedHeadSharded());
+        }
+        else if (proposal.strategy == OrchestrationStrategy::TensorParallel)
+        {
+            if (p.storage == ImmutableRowStoragePreference::Automatic) saw_tp_auto = true;
+            if (p.isHostAdaptive()) saw_tp_host_adaptive = true;
+            if (p.isCPUFixedHeadSharded()) saw_tp_cpu_fixed_head = true;
+        }
+    });
+
+    EXPECT_TRUE(saw_pp_auto);
+    EXPECT_TRUE(saw_pp_host_adaptive);
+    EXPECT_TRUE(saw_tp_auto);
+    EXPECT_TRUE(saw_tp_host_adaptive);
+    EXPECT_TRUE(saw_tp_cpu_fixed_head);
+    // 5% MemTotal tolerance keeps the two hosts homogeneous (no spurious 1/8..7/8 ladder),
+    // while proposing balanced split [24, 24] plus the bounded 40/45/55/60% midpoint refinement.
+    EXPECT_TRUE(pp_splits.contains({24, 24}));
+    EXPECT_TRUE(pp_splits.contains({19, 29}));
+    EXPECT_FALSE(pp_splits.contains({6, 42}));
+    EXPECT_LE(pp_splits.size(), 6u);
+}
+
+/**
+ * @test Auto-planner scales beyond 2 hosts on homogeneous 3-node CPU clusters:
+ *       emits compilable 3-stage PP across all 3 distinct nodes (with fine-balance
+ *       splits and PLE HostAdaptiveRAMSSD option) and never emits uncompilable
+ *       cross-node CPU TP stages inside PP.
+ */
+TEST(AutomaticOrchestrationCandidates, ThreeNodeCPUClusterEmitsCompilableThreeStagePPCandidates)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(3);
+    for (int i = 0; i < 3; ++i)
+    {
+        inventory.ranks[i].hostname = "amx-node-" + std::to_string(i);
+        inventory.ranks[i].node_id = i;
+        inventory.ranks[i].cpu_cores = 4;
+        inventory.ranks[i].cpu_worker_threads = 4;
+        inventory.ranks[i].cpu.memory_bytes = inventory.ranks[i].cpu_memory_bytes = 31ULL << 30;
+        inventory.ranks[i].cpu.free_memory_bytes = 29ULL << 30;
+    }
+
+    auto config = request({DeviceType::CPU}, {OrchestrationStrategy::PipelineParallel});
+    config.automatic_planning.host_participation = AutomaticHostParticipation::AllDiscovered;
+    config.ngram_table_policy = {};
+
+    bool saw_three_stage_auto = false;
+    bool saw_three_stage_adaptive = false;
+    std::set<std::array<int, 3>> three_stage_splits;
+    std::size_t compiled_count = 0;
+
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        ASSERT_EQ(proposal.strategy, OrchestrationStrategy::PipelineParallel);
+        ASSERT_EQ(proposal.config.pp_stage_definitions.size(), 3u);
+        const std::array<int, 3> split{
+            proposal.config.pp_stage_definitions[0].layerCount(),
+            proposal.config.pp_stage_definitions[1].layerCount(),
+            proposal.config.pp_stage_definitions[2].layerCount()};
+        EXPECT_EQ(split[0] + split[1] + split[2], qfn.mainLayerCount());
+        three_stage_splits.insert(split);
+        if (proposal.config.ngram_table_policy.storage == ImmutableRowStoragePreference::Automatic)
+            saw_three_stage_auto = true;
+        if (proposal.config.ngram_table_policy.isHostAdaptive())
+            saw_three_stage_adaptive = true;
+        // Every stage occupies a distinct physical host and compiles cleanly on all 3 ranks.
+        std::set<std::string> stage_hosts;
+        for (const auto &dom : proposal.config.domain_definitions)
+        {
+            ASSERT_EQ(dom.devices.size(), 1u);
+            stage_hosts.insert(dom.devices.front().hostname);
+        }
+        EXPECT_EQ(stage_hosts.size(), 3u);
+        if (compiled_count < 6u)
+        {
+            ExecutionPlanBuilder builder;
+            for (int r = 0; r < 3; ++r)
+            {
+                const auto resolved = ResolvedRankOrchestration::resolve(
+                    proposal.config, qfn, proposal.membership.inventory(), builder, r);
+                EXPECT_TRUE(resolved.rankPlan().validate().empty());
+            }
+            ++compiled_count;
+        }
+    });
+
+    EXPECT_TRUE(saw_three_stage_auto);
+    EXPECT_TRUE(saw_three_stage_adaptive);
+    EXPECT_GT(compiled_count, 0u);
+    // 48-layer fixture: balanced {16,16,16} + fine-balance shifted splits.
+    EXPECT_TRUE(three_stage_splits.contains({16, 16, 16}));
+    EXPECT_GE(three_stage_splits.size(), 6u);
+
+    // 4-node homogeneous CPU cluster emits 4-stage PP (with fine-balance splits)
+    // and 4-node Global TP (including FixedHeadSharded PLE since 16 % 4 == 0).
+    auto inv4 = hosts(4);
+    for (int i = 0; i < 4; ++i)
+    {
+        inv4.ranks[i].hostname = "amx-node-" + std::to_string(i);
+        inv4.ranks[i].node_id = i;
+        inv4.ranks[i].cpu_cores = 4;
+        inv4.ranks[i].cpu_worker_threads = 4;
+        inv4.ranks[i].cpu.memory_bytes = inv4.ranks[i].cpu_memory_bytes = 31ULL << 30;
+        inv4.ranks[i].cpu.free_memory_bytes = 29ULL << 30;
+    }
+    auto cfg4 = request({DeviceType::CPU},
+        {OrchestrationStrategy::PipelineParallel, OrchestrationStrategy::TensorParallel});
+    cfg4.automatic_planning.host_participation = AutomaticHostParticipation::AllDiscovered;
+    cfg4.ngram_table_policy = {};
+    bool saw_four_stage_pp = false;
+    bool saw_four_node_tp_sharded_ple = false;
+    std::set<std::array<int, 4>> four_stage_splits;
+    visitAutomaticOrchestrationCandidates(cfg4, qfn, inv4, [&](const auto &proposal) {
+        if (proposal.strategy == OrchestrationStrategy::PipelineParallel &&
+            proposal.config.pp_stage_definitions.size() == 4u)
+        {
+            saw_four_stage_pp = true;
+            four_stage_splits.insert({
+                proposal.config.pp_stage_definitions[0].layerCount(),
+                proposal.config.pp_stage_definitions[1].layerCount(),
+                proposal.config.pp_stage_definitions[2].layerCount(),
+                proposal.config.pp_stage_definitions[3].layerCount()});
+        }
+        else if (proposal.strategy == OrchestrationStrategy::TensorParallel &&
+                 proposal.config.ngram_table_policy.isCPUFixedHeadSharded())
+        {
+            saw_four_node_tp_sharded_ple = true;
+        }
+    });
+    EXPECT_TRUE(saw_four_stage_pp);
+    EXPECT_TRUE(saw_four_node_tp_sharded_ple);
+    EXPECT_TRUE(four_stage_splits.contains({12, 12, 12, 12}));
+    EXPECT_GE(four_stage_splits.size(), 5u);
+}
+
+/**
  * @test Serving or planning with --parallel > 1 filters out placements that cannot open
  *       a paged continuous-batching pool (e.g. CPU+GPU ExpertOverlay, GPU PipelineParallel,
  *       multi-GPU qwen4exp TP, or ROCm), while keeping single-GPU CUDA and single-CPU paged
@@ -2483,7 +2673,8 @@ TEST(AutomaticOrchestrationCandidates, ParallelServingFiltersNonContinuousBatchi
         cfg.mtp.enabled = false;
         const auto proposals = collect(cfg);
         ASSERT_FALSE(proposals.empty());
-        int cuda_single = 0, cpu_single = 0;
+        int cuda_single = 0, cpu_single_default = 0;
+        std::set<std::string> cpu_single_devices;
         for (const auto &proposal : proposals)
         {
             EXPECT_EQ(proposal.strategy, OrchestrationStrategy::SingleDevice)
@@ -2493,10 +2684,17 @@ TEST(AutomaticOrchestrationCandidates, ParallelServingFiltersNonContinuousBatchi
             const auto type = proposal.config.device_for_this_rank->device_type;
             EXPECT_NE(type, DeviceType::ROCm) << "ROCm lacks GPU paged serving and must be filtered for --parallel 4";
             if (type == DeviceType::CUDA) ++cuda_single;
-            if (type == DeviceType::CPU) ++cpu_single;
+            if (type == DeviceType::CPU)
+            {
+                cpu_single_devices.insert(proposal.config.device_for_this_rank->toString());
+                if (proposal.config.moe_expert_storage_policy.mode == MoERoutedExpertStorageMode::Resident &&
+                    proposal.config.ngram_table_policy.storage == ImmutableRowStoragePreference::Automatic)
+                    ++cpu_single_default;
+            }
         }
         EXPECT_EQ(cuda_single, 2);
-        EXPECT_EQ(cpu_single, 1);
+        EXPECT_EQ(cpu_single_devices.size(), 1u);
+        EXPECT_EQ(cpu_single_default, 1);
     }
 
     // 2. Forcing a non-batchable strategy (ExpertOverlay) with --parallel 4 fails with an explicit continuous-batching error.

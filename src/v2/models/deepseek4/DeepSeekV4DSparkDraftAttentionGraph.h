@@ -42,10 +42,12 @@ public:
      * @param layer Manifest layer ordinal and packed-ring segment selector.
      * @param arena Exact arena backing the declared buffer IDs.
      * @param step NextN only: host cell with the running proposal index.
+     * @param terminalQueryRows Optional live query/output row count in [1, blockSize] for terminal-layer dead-row trimming (Track 113); 0 runs all blockRows while always keeping all blockRows KV keys live.
      * @return Name of the stage that publishes the next draft trunk.
      */
     static std::string append(ComputeGraph &graph, const std::string &predecessor,
         const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> owner,
-        std::size_t layer, const BufferArena &arena, const std::int32_t *step = nullptr);
+        std::size_t layer, const BufferArena &arena, const std::int32_t *step = nullptr,
+        int terminalQueryRows = 0);
 };
 } // namespace llaminar2::deepseek4

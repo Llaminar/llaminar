@@ -10,6 +10,7 @@
 #include "utils/Logger.h"
 #include "kernels/common/PagedBodyRecorder.h"
 #include "execution/compute_stages/stages/MoEExpertDispatchStage.h"
+#include "execution/compute_stages/stages/PooledKVBlockForward.h"
 
 namespace llaminar2
 {
@@ -1195,10 +1196,37 @@ namespace llaminar2
             }
         }
 
-        // A CPU serving forward binds the seats of this one step, which the
-        // signature does not key: it is built per transaction and never
-        // replayed from the cache.
-        const bool serving_rows_forward = effective_input.pooled_kv || effective_input.pooled_kv_group;
+        // A multi-seat or position-topology-dependent CPU serving forward binds
+        // the seats of this one step without caching. Single-seat ordinary CPU
+        // decode on fixed-topology models (e.g. DeepSeek-V4, NemoChonk) arrives
+        // via either `pooled_kv` or a 1-element `pooled_kv_group`; key on
+        // (seat, serving_state, slot) so steady-state decode reuses the graph
+        // instead of rebuilding every token (~1.4-10 ms/tok saved).
+        PooledKVBlockForward *const single_cpu_serving_seat =
+            (effective_input.pooled_kv != nullptr && effective_input.pooled_kv_group == nullptr)
+                ? effective_input.pooled_kv
+                : ((effective_input.pooled_kv == nullptr &&
+                    effective_input.pooled_kv_group != nullptr &&
+                    effective_input.pooled_kv_group->size() == 1u)
+                       ? (*effective_input.pooled_kv_group)[0]
+                       : nullptr);
+        const bool single_seat_row_count_ok =
+            effective_input.serving_row_counts == nullptr ||
+            (effective_input.serving_row_counts->size() == 1u &&
+             (*effective_input.serving_row_counts)[0] == 1);
+        const bool single_seat_cpu_serving_decode =
+            effective_input.device.is_cpu() &&
+            single_cpu_serving_seat != nullptr &&
+            single_seat_row_count_ok &&
+            effective_input.serving_state != nullptr &&
+            effective_input.batch_size == 1 &&
+            is_decode &&
+            effective_input.execution_role == ForwardExecutionRole::MainInference &&
+            effective_input.state_transaction == ForwardStateTransaction::Ordinary &&
+            config_.sparse_query_program_count == 1u;
+        const bool serving_rows_forward =
+            (effective_input.pooled_kv || effective_input.pooled_kv_group) &&
+            !single_seat_cpu_serving_decode;
         const bool forward_cache_eligible =
             !serving_rows_forward &&
             ((config_.cache_config.enabled &&
@@ -1294,6 +1322,12 @@ namespace llaminar2
                     effective_input.rehydrate_prefix_runtime_on_device,
                 .moe_placement_epoch = host.moePlacementEpoch(),
                 .paged_body_capture_identity = effective_input.paged_body ? effective_input.paged_body->captureIdentity() : uint64_t{0},
+                .cpu_pooled_kv_seat = single_seat_cpu_serving_decode
+                    ? static_cast<const void *>(single_cpu_serving_seat) : nullptr,
+                .cpu_serving_state = single_seat_cpu_serving_decode
+                    ? static_cast<const void *>(effective_input.serving_state) : nullptr,
+                .cpu_pooled_kv_slot = single_seat_cpu_serving_decode
+                    ? single_cpu_serving_seat->slot() : -1,
                 .snapshot_configuration_identity =
                     executor_.snapshotConfigurationEpoch()};
 
@@ -1519,6 +1553,29 @@ namespace llaminar2
                     }
                     else
                         ++previous;
+                }
+            }
+            if (forward_signature.cpu_pooled_kv_seat != nullptr)
+            {
+                // Evict stale entries for this serving seat (slot/state/epoch change)
+                // and cap total cached single-seat CPU serving graphs to keep memory bounded.
+                size_t retained_serving_seats = 0;
+                for (auto previous = cache_.begin(); previous != cache_.end();)
+                {
+                    if (previous->first.cpu_pooled_kv_seat != nullptr &&
+                        !(forward_signature == previous->first))
+                    {
+                        const bool same_seat =
+                            previous->first.cpu_pooled_kv_seat == forward_signature.cpu_pooled_kv_seat;
+                        if (same_seat || retained_serving_seats >= 3u)
+                        {
+                            previous->second.invalidate();
+                            previous = cache_.erase(previous);
+                            continue;
+                        }
+                        ++retained_serving_seats;
+                    }
+                    ++previous;
                 }
             }
             auto [it, _inserted] = cache_.try_emplace(forward_signature);
@@ -2088,7 +2145,7 @@ namespace llaminar2
         // hide a changed owner; accepting a caller-supplied empty descriptor
         // previously dropped the maintenance branch only on hosted verification.
         const auto auxiliary_branch_factory =
-            host.forwardGraphAuxiliaryBranchFactory(ctx->deviceId());
+            host.forwardGraphAuxiliaryBranchFactory(ctx->deviceId(), /*decode=*/true);
         const bool sealed_retained_parent_fast_path =
             cache.segment_cache.retained_composed_parent_replay.valid() &&
             cache.segment_cache.retained_composed_parent_replay.graph == cache.graph.get() &&

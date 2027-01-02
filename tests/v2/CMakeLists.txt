@@ -2993,10 +2993,28 @@ add_v2_test(V2_Integration_MoERoutedExpertStartupSeedingReplay
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERoutedExpertStartupSeedingReplay)
 add_v2_routed_expert_policy_unit(
+    v2_unit_moe_overlay_movement_pace
+    V2_Unit_MoEOverlayMovementPace
+    unit/execution/moe/Test__MoEOverlayMovementPace.cpp
+)
+add_v2_test(V2_Integration_MoEOverlayMovementPaceReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_movement_pace>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayMovementPaceReplay)
+add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_residency_authority
     V2_Unit_MoEOverlayResidencyAuthority
     unit/execution/moe/Test__MoEOverlayResidencyAuthority.cpp
 )
+add_v2_test(V2_Integration_MoEMeasuredMovementPricingReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_residency_authority>
+        --gtest_filter=Test__MoEOverlayResidencyAuthority.MeasuredPricing*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEMeasuredMovementPricingReplay)
 add_v2_test(V2_Integration_MoETypedMigrationInterferenceReplay
     COMMAND $<TARGET_FILE:v2_unit_moe_overlay_residency_authority>
         --gtest_filter=Test__MoEOverlayResidencyAuthority.TypedMigrationInterferencePreservesAcceptanceAndPayoff
@@ -7306,6 +7324,32 @@ foreach(tu_limit_gate IN ITEMS Unit Integration)
     )
 endforeach()
 
+# Enforce that all default local saved-file paths in src/v2/ route through ~/.llaminar/.
+add_test(NAME V2_Unit_LlaminarPathsPolicySelfTest
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/check_llaminar_paths_policy.py
+            --self-test
+)
+set_tests_properties(V2_Unit_LlaminarPathsPolicySelfTest PROPERTIES
+    LABELS "V2;Unit;CPU;DeviceFree;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+foreach(paths_policy_gate IN ITEMS Unit Integration)
+    add_test(NAME V2_${paths_policy_gate}_LlaminarPathsPolicy
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/check_llaminar_paths_policy.py
+                --repo-root ${CMAKE_SOURCE_DIR}/../..
+    )
+    set(paths_policy_labels "V2;${paths_policy_gate};CPU;DeviceFree;SourcePolicy;Regression")
+    if(paths_policy_gate STREQUAL "Integration")
+        list(APPEND paths_policy_labels "ProductionTestPreflight")
+    endif()
+    set_tests_properties(V2_${paths_policy_gate}_LlaminarPathsPolicy PROPERTIES
+        LABELS "${paths_policy_labels}"
+        TIMEOUT 30
+    )
+endforeach()
+
 # Enforce the ProductionTestPreflight (0, 120]s timeout cap statically across all backends.
 add_test(NAME V2_Unit_ProductionPreflightTimeoutPolicySelfTest
     COMMAND ${Python3_EXECUTABLE}
@@ -11130,6 +11174,28 @@ add_v2_test(V2_Integration_NativeHostedMTPBoundedTransactionEvidence
     LABELS "V2;Integration;ProductionTestPreflight;MTP;PerfStats;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeHostedMTPBoundedTransactionEvidence)
+
+# Test: LlaminarPaths (~/.llaminar/ standard local saved-file path convention)
+add_executable(v2_unit_llaminar_paths unit/utils/Test__LlaminarPaths.cpp)
+target_include_directories(v2_unit_llaminar_paths PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(v2_unit_llaminar_paths
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_v2_test(V2_Unit_LlaminarPaths
+    COMMAND $<TARGET_FILE:v2_unit_llaminar_paths>
+    LABELS "V2;Unit;CPU;DeviceFree;Config;Paths;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+add_v2_test(V2_Integration_LlaminarPathsContract
+    COMMAND $<TARGET_FILE:v2_unit_llaminar_paths>
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Config;Paths;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_LlaminarPathsContract)
 
 # Response-admission ticket zero is a distinct original lifecycle, never a completed transaction.
 add_v2_test(V2_Integration_NativeHostedMTPContinuationAdmissionEvidence
@@ -31563,7 +31629,7 @@ add_v2_test(V2_Unit_ExpertTierWeightStream
 )
 add_v2_test(V2_Integration_ExpertTierCodedSourcePlanes
     COMMAND $<TARGET_FILE:v2_test_expert_tier_weight_stream>
-        --gtest_filter=ExpertTierWeightStream.CodedSourcePlanesRoundTripWithoutRequantization:ExpertTierWeightStream.CodedMidSuperblockChunksRetainExactPlanes:ExpertTierWeightStream.ResidentCodedCpuOriginRequiresSourceSuperblockBoundary:ExpertTierWeightStream.DirectCPUOriginalRootsAllFormatsPreserveIndependentStridesAndDirtyNeighbours:ExpertTierWeightStream.NativeCpuRectanglesUseOnlyLivePlanesAndIndependentRootStrides
+        --gtest_filter=ExpertTierWeightStream.CodedSourcePlanesRoundTripWithoutRequantization:ExpertTierWeightStream.CodedMidSuperblockChunksRetainExactPlanes:ExpertTierWeightStream.ResidentCodedCpuOriginRequiresSourceSuperblockBoundary:ExpertTierWeightStream.DirectCPUOriginalRootsAllFormatsPreserveIndependentStridesAndDirtyNeighbours:ExpertTierWeightStream.NativeCpuRectanglesUseOnlyLivePlanesAndIndependentRootStrides:ExpertTierWeightStream.PayloadHashMatchesPublishedXXH64
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MoE;Transfer;ByteExact;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ExpertTierCodedSourcePlanes)
@@ -49132,7 +49198,7 @@ elseif(HAVE_ROCM)
 else()
     add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CPU
         COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
-        LABELS "V2;Integration;CPU;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        LABELS "V2;Integration;CPU;AMX;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
         MPI_PROCS 1 NO_MODELS TIMEOUT 60
     )
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CPU)

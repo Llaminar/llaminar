@@ -468,7 +468,9 @@ namespace llaminar2
                     return true;
                 if (domain.world_ranks.size() > 1)
                     return true;
-                if (domain.scope == ExecutionDomainScope::NODE_LOCAL && domain.participants.size() > 1)
+                if ((domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                     domain.scope == ExecutionDomainScope::GLOBAL) &&
+                    domain.participants.size() > 1)
                     return true;
             }
             return false;

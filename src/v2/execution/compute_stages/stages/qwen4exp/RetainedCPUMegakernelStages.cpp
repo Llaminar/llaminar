@@ -22,6 +22,7 @@
  * TP/participant counts (zero hardcoded device counts or codebook mixes).
  */
 #include "RetainedCPUMegakernelStages.h"
+#include "RetainedCPUMoEHelpers.h"
 #include "RetainedCPUPrefetchHook.h"
 
 #include "collective/ITPContext.h"
@@ -374,7 +375,8 @@ namespace
                     desc_k_tiles.begin(), desc_k_tiles.begin() + num_descs,
                     [](int kt) { return kt > 1; });
                 if (all_direct_q8_subchunk && total_chunks > 0 &&
-                    total_chunks < 6 * nt && (any_k_partitioned || (total_chunks % nt) != 0))
+                    (isa >= ISALevel::AVX512 ||
+                     (total_chunks < 6 * nt && (any_k_partitioned || (total_chunks % nt) != 0))))
                 {
                     bool use_avx512 = false;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -960,76 +962,64 @@ namespace
                     }
                     return true;
                 }
-                if (proj.fp_weight_type == TensorType::BF16)
+                if (proj.fp_weight_type == TensorType::BF16 || proj.fp_weight_type == TensorType::FP16)
                 {
-                    alignas(64) float local_a[kMaxPrivateActivationFloats];
-                    const float *act_ptr = input_ptr;
-                    if (K <= kMaxPrivateActivationFloats)
-                    {
-                        staggeredCopyFloatsPrivate(input_ptr, local_a, K);
-                        act_ptr = local_a;
-                    }
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-                    if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
-                    {
-                        const int n_quads = N / 4;
-#pragma omp for schedule(static)
-                        for (int q = 0; q < n_quads; ++q)
+                    auto runHalfGemv = [&]<TensorType WT>() noexcept {
+                        alignas(64) float local_a[kMaxPrivateActivationFloats];
+                        const float *act_ptr = input_ptr;
+                        if (K <= kMaxPrivateActivationFloats)
                         {
-                            gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
-                                act_ptr, proj.fp_weight_data,
-                                static_cast<std::size_t>(q * 4) * static_cast<std::size_t>(K),
-                                K, output_ptr + q * 4);
+                            staggeredCopyFloatsPrivate(input_ptr, local_a, K);
+                            act_ptr = local_a;
                         }
-                        return true;
-                    }
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                        if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
+                        {
+                            const int n_quads = N / 4;
+#pragma omp for schedule(static)
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                gemm::dot_gpu_aligned_expert_1x4_avx512<WT, false, false>(
+                                    act_ptr, proj.fp_weight_data,
+                                    static_cast<std::size_t>(q * 4) * static_cast<std::size_t>(K),
+                                    K, output_ptr + q * 4);
+                            }
+                            return;
+                        }
+#endif
+#if defined(__AVX2__)
+                        if (isa >= ISALevel::AVX2 && (K % 256) == 0 && (N % 4) == 0)
+                        {
+                            const int n_quads = N / 4;
+#pragma omp for schedule(static)
+                            for (int q = 0; q < n_quads; ++q)
+                            {
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<WT, false, false>(
+                                    act_ptr, proj.fp_weight_data,
+                                    static_cast<std::size_t>(q * 4) * static_cast<std::size_t>(K),
+                                    K, output_ptr + q * 4);
+                            }
+                            return;
+                        }
 #endif
 #pragma omp for schedule(static)
-                    for (int col = 0; col < N; ++col)
-                    {
-                        output_ptr[col] = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
-                            act_ptr, proj.fp_weight_data,
-                            static_cast<std::size_t>(col) * static_cast<std::size_t>(K), K, isa);
-                    }
-                    return true;
-                }
-                if (proj.fp_weight_type == TensorType::FP16)
-                {
-                    alignas(64) float local_a[kMaxPrivateActivationFloats];
-                    const float *act_ptr = input_ptr;
-                    if (K <= kMaxPrivateActivationFloats)
-                    {
-                        staggeredCopyFloatsPrivate(input_ptr, local_a, K);
-                        act_ptr = local_a;
-                    }
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-                    if (isa >= ISALevel::AVX512 && (K % 256) == 0 && (N % 4) == 0)
-                    {
-                        const int n_quads = N / 4;
-#pragma omp for schedule(static)
-                        for (int q = 0; q < n_quads; ++q)
+                        for (int col = 0; col < N; ++col)
                         {
-                            gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
+                            output_ptr[col] = gemm::dot_gpu_aligned_expert_one_row<WT>(
                                 act_ptr, proj.fp_weight_data,
-                                static_cast<std::size_t>(q * 4) * static_cast<std::size_t>(K),
-                                K, output_ptr + q * 4);
+                                static_cast<std::size_t>(col) * static_cast<std::size_t>(K), K, isa);
                         }
-                        return true;
-                    }
-#endif
-#pragma omp for schedule(static)
-                    for (int col = 0; col < N; ++col)
-                    {
-                        output_ptr[col] = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
-                            act_ptr, proj.fp_weight_data,
-                            static_cast<std::size_t>(col) * static_cast<std::size_t>(K), K, isa);
-                    }
+                    };
+                    if (proj.fp_weight_type == TensorType::BF16)
+                        runHalfGemv.template operator()<TensorType::BF16>();
+                    else
+                        runHalfGemv.template operator()<TensorType::FP16>();
                     return true;
                 }
             }
         }
         // Safe serialized fallback for non-transposed or exotic floating engines (never 28 concurrent calls!).
-        OMP_SINGLE([&]() {
+        OMP_SINGLE_SERIALIZED([&]() {
             const bool ok_call = proj.engine->multiply_tensor(
                 input_tensor, output_tensor, 1, N, K, proj.transpose_b,
                 1.0f, 0.0f, nullptr, nullptr, -1, workspace);
@@ -1149,147 +1139,91 @@ namespace
                 cpu::retainedTeamBarrier();
                 return true;
             }
-            if (p0.fp_weight_type == TensorType::BF16)
+            if (p0.fp_weight_type == TensorType::BF16 || p0.fp_weight_type == TensorType::FP16)
             {
-                alignas(64) float local_a[kMaxPrivateActivationFloats];
-                const float *act_ptr = input_ptr;
-                if (K <= kMaxPrivateActivationFloats)
-                {
-                    staggeredCopyFloatsPrivate(input_ptr, local_a, K);
-                    act_ptr = local_a;
-                }
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-                if (isa >= ISALevel::AVX512 && (K % 256) == 0)
-                {
-                    const int tid = omp_get_thread_num();
-                    const int nt = std::max(1, omp_get_num_threads());
-                    const int base = total_n / nt;
-                    const int rem = total_n % nt;
-                    const int idx_begin = tid * base + std::min(tid, rem);
-                    const int idx_end = idx_begin + base + (tid < rem ? 1 : 0);
-                    int idx = idx_begin;
-                    while (idx < idx_end)
+                auto runPairedHalf = [&]<TensorType WT>() noexcept {
+                    alignas(64) float local_a[kMaxPrivateActivationFloats];
+                    const float *act_ptr = input_ptr;
+                    if (K <= kMaxPrivateActivationFloats)
                     {
-                        if (idx + 4 <= idx_end && idx + 4 <= N0)
-                        {
-                            gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
-                                act_ptr, p0.fp_weight_data,
-                                static_cast<std::size_t>(idx) * static_cast<std::size_t>(K),
-                                K, out0 + idx);
-                            idx += 4;
-                        }
-                        else if (idx >= N0 && idx + 4 <= idx_end)
-                        {
-                            const int c = idx - N0;
-                            gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
-                                act_ptr, p1.fp_weight_data,
-                                static_cast<std::size_t>(c) * static_cast<std::size_t>(K),
-                                K, out1 + c);
-                            idx += 4;
-                        }
-                        else if (idx < N0)
-                        {
-                            out0[idx] = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
-                                act_ptr, p0.fp_weight_data, static_cast<std::size_t>(idx) * static_cast<std::size_t>(K), K, isa);
-                            ++idx;
-                        }
-                        else
-                        {
-                            const int c = idx - N0;
-                            out1[c] = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
-                                act_ptr, p1.fp_weight_data, static_cast<std::size_t>(c) * static_cast<std::size_t>(K), K, isa);
-                            ++idx;
-                        }
+                        staggeredCopyFloatsPrivate(input_ptr, local_a, K);
+                        act_ptr = local_a;
                     }
-                    cpu::retainedTeamBarrier();
-                    return true;
-                }
+                    auto runQuads = [&](auto &&quad_fn) noexcept {
+                        const int tid = omp_get_thread_num();
+                        const int nt = std::max(1, omp_get_num_threads());
+                        const int base = total_n / nt;
+                        const int rem = total_n % nt;
+                        const int idx_begin = tid * base + std::min(tid, rem);
+                        const int idx_end = idx_begin + base + (tid < rem ? 1 : 0);
+                        int idx = idx_begin;
+                        while (idx < idx_end)
+                        {
+                            if (idx + 4 <= idx_end && idx + 4 <= N0)
+                            {
+                                quad_fn(p0.fp_weight_data, idx, out0 + idx);
+                                idx += 4;
+                            }
+                            else if (idx >= N0 && idx + 4 <= idx_end)
+                            {
+                                const int c = idx - N0;
+                                quad_fn(p1.fp_weight_data, c, out1 + c);
+                                idx += 4;
+                            }
+                            else if (idx < N0)
+                            {
+                                out0[idx] = gemm::dot_gpu_aligned_expert_one_row<WT>(
+                                    act_ptr, p0.fp_weight_data, static_cast<std::size_t>(idx) * static_cast<std::size_t>(K), K, isa);
+                                ++idx;
+                            }
+                            else
+                            {
+                                const int c = idx - N0;
+                                out1[c] = gemm::dot_gpu_aligned_expert_one_row<WT>(
+                                    act_ptr, p1.fp_weight_data, static_cast<std::size_t>(c) * static_cast<std::size_t>(K), K, isa);
+                                ++idx;
+                            }
+                        }
+                        cpu::retainedTeamBarrier();
+                    };
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if (isa >= ISALevel::AVX512 && (K % 256) == 0)
+                    {
+                        runQuads([&](const void *w, int row, float *dst) noexcept {
+                            gemm::dot_gpu_aligned_expert_1x4_avx512<WT, false, false>(
+                                act_ptr, w, static_cast<std::size_t>(row) * static_cast<std::size_t>(K), K, dst);
+                        });
+                        return;
+                    }
+#endif
+#if defined(__AVX2__)
+                    if (isa >= ISALevel::AVX2 && (K % 256) == 0)
+                    {
+                        runQuads([&](const void *w, int row, float *dst) noexcept {
+                            gemm::dot_gpu_aligned_expert_1x4_avx2<WT, false, false>(
+                                act_ptr, w, static_cast<std::size_t>(row) * static_cast<std::size_t>(K), K, dst);
+                        });
+                        return;
+                    }
 #endif
 #pragma omp for schedule(static)
-                for (int idx = 0; idx < total_n; ++idx)
-                {
-                    if (idx < N0)
-                        out0[idx] = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
-                            act_ptr, p0.fp_weight_data, static_cast<std::size_t>(idx) * static_cast<std::size_t>(K), K, isa);
-                    else
+                    for (int idx = 0; idx < total_n; ++idx)
                     {
-                        const int c = idx - N0;
-                        out1[c] = gemm::dot_gpu_aligned_expert_one_row<TensorType::BF16>(
-                            act_ptr, p1.fp_weight_data, static_cast<std::size_t>(c) * static_cast<std::size_t>(K), K, isa);
-                    }
-                }
-                return true;
-            }
-            if (p0.fp_weight_type == TensorType::FP16)
-            {
-                alignas(64) float local_a[kMaxPrivateActivationFloats];
-                const float *act_ptr = input_ptr;
-                if (K <= kMaxPrivateActivationFloats)
-                {
-                    staggeredCopyFloatsPrivate(input_ptr, local_a, K);
-                    act_ptr = local_a;
-                }
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-                if (isa >= ISALevel::AVX512 && (K % 256) == 0)
-                {
-                    const int tid = omp_get_thread_num();
-                    const int nt = std::max(1, omp_get_num_threads());
-                    const int base = total_n / nt;
-                    const int rem = total_n % nt;
-                    const int idx_begin = tid * base + std::min(tid, rem);
-                    const int idx_end = idx_begin + base + (tid < rem ? 1 : 0);
-                    int idx = idx_begin;
-                    while (idx < idx_end)
-                    {
-                        if (idx + 4 <= idx_end && idx + 4 <= N0)
-                        {
-                            gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
-                                act_ptr, p0.fp_weight_data,
-                                static_cast<std::size_t>(idx) * static_cast<std::size_t>(K),
-                                K, out0 + idx);
-                            idx += 4;
-                        }
-                        else if (idx >= N0 && idx + 4 <= idx_end)
-                        {
-                            const int c = idx - N0;
-                            gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
-                                act_ptr, p1.fp_weight_data,
-                                static_cast<std::size_t>(c) * static_cast<std::size_t>(K),
-                                K, out1 + c);
-                            idx += 4;
-                        }
-                        else if (idx < N0)
-                        {
-                            out0[idx] = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
+                        if (idx < N0)
+                            out0[idx] = gemm::dot_gpu_aligned_expert_one_row<WT>(
                                 act_ptr, p0.fp_weight_data, static_cast<std::size_t>(idx) * static_cast<std::size_t>(K), K, isa);
-                            ++idx;
-                        }
                         else
                         {
                             const int c = idx - N0;
-                            out1[c] = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
+                            out1[c] = gemm::dot_gpu_aligned_expert_one_row<WT>(
                                 act_ptr, p1.fp_weight_data, static_cast<std::size_t>(c) * static_cast<std::size_t>(K), K, isa);
-                            ++idx;
                         }
                     }
-                    cpu::retainedTeamBarrier();
-                    return true;
-                }
-#endif
-#pragma omp for schedule(static) nowait
-                for (int idx = 0; idx < total_n; ++idx)
-                {
-                    if (idx < N0)
-                        out0[idx] = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
-                            act_ptr, p0.fp_weight_data, static_cast<std::size_t>(idx) * static_cast<std::size_t>(K), K, isa);
-                    else
-                    {
-                        const int c = idx - N0;
-                        out1[c] = gemm::dot_gpu_aligned_expert_one_row<TensorType::FP16>(
-                            act_ptr, p1.fp_weight_data, static_cast<std::size_t>(c) * static_cast<std::size_t>(K), K, isa);
-                    }
-                }
-                cpu::retainedTeamBarrier();
+                };
+                if (p0.fp_weight_type == TensorType::BF16)
+                    runPairedHalf.template operator()<TensorType::BF16>();
+                else
+                    runPairedHalf.template operator()<TensorType::FP16>();
                 return true;
             }
         }
@@ -1598,6 +1532,9 @@ namespace
                     local_up_gate_.resize(static_cast<size_t>(4 * (read_op_.hidden / tp_degree_)));
                 }
             }
+            if (!tp_sharded_up_ && up_.n == 4 * read_op_.hidden &&
+                cpu::qwen4exp::canUseLinearFull4ZUp1xCPU(read_op_.hidden, CPUExecutionGeometry::local().cache.private_l2_bytes))
+                local_up_gate_.resize(static_cast<size_t>(4 * read_op_.hidden));
         }
 
         void appendMemberNames(std::vector<std::string> &members, const CPUHCRegionNodes &r)
@@ -2016,13 +1953,19 @@ namespace
                 }
                 const bool inject_ok = !inject_params_ || inject_is_fp32 || inject_is_q8;
 
-                if (inject_ok && cpu::native_quantised::nativeQuantisedUsesKPartitions(down_cfg.k_tiles))
+                const bool down_k_part = cpu::native_quantised::nativeQuantisedUsesKPartitions(down_cfg.k_tiles);
+                const bool down_q8_subchunk =
+                    !down_k_part && !tp_sharded_down_ &&
+                    down_packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
+                    !down_packed.is_superblock && !down_packed.is_asymmetric &&
+                    down_packed.usesSignedInt8SingleScale();
+                if (inject_ok && (down_k_part || down_q8_subchunk))
                 {
                     const int down_n = down_.n;
                     const int down_n_chunks = down_n / 64;
                     const int local_down_chunks = tp_sharded_down_ ? (down_n_chunks / tp_degree_) : down_n_chunks;
                     const int down_chunk_start = tp_sharded_down_ ? (tp_rank_ * local_down_chunks) : 0;
-                    const int down_k_tiles = down_cfg.k_tiles;
+                    const int down_k_tiles = down_k_part ? down_cfg.k_tiles : 1;
                     const int down_k_blocks = down_packed.blocks_per_row;
                     const int down_bpt = (down_k_blocks + down_k_tiles - 1) / down_k_tiles;
                     // When TP-sharded hc_down has fewer chunk*k_tile tasks than cores
@@ -2031,7 +1974,7 @@ namespace
                     // halfchunks so every core streams 100% linear 64-col cache lines across all
                     // 18 codebooks.
                     int down_k_sub = 1;
-                    if (tp_sharded_down_ && local_down_chunks * down_k_tiles < nt)
+                    if (down_k_part && tp_sharded_down_ && local_down_chunks * down_k_tiles < nt)
                     {
                         while (down_k_sub < 4 && local_down_chunks * down_k_tiles * down_k_sub < nt &&
                                (down_bpt / (down_k_sub * 2)) >= 4)
@@ -2067,57 +2010,101 @@ namespace
                         float *down_partials = partials.data();
                         const Q8_1Block *a_q8 = norm_q8_.data();
 
-                        auto run_down_task = [&](int task) noexcept {
-                            const int lc = task / eff_down_k_tiles;
-                            const int ekt = task % eff_down_k_tiles;
-                            const int kt = ekt / down_k_sub;
-                            const int sub = ekt % down_k_sub;
-                            const int chunk_idx = down_chunk_start + lc;
-                            const int tile_start = kt * down_bpt;
-                            const int tile_end = std::min(tile_start + down_bpt, down_k_blocks);
-                            const int tile_len = tile_end - tile_start;
-                            const int sub_len = (tile_len + down_k_sub - 1) / down_k_sub;
-                            const int kb_start = std::min(tile_start + sub * sub_len, tile_end);
-                            const int kb_end = std::min(kb_start + sub_len, tile_end);
-                            float *dest = down_partials + static_cast<size_t>(task) * 64u;
-                            if (kb_start >= kb_end)
+                        auto run_down_work = [&]() noexcept {
+                            if (down_q8_subchunk)
                             {
-                                std::memset(dest, 0, 64u * sizeof(float));
+                                const int tid = omp_get_thread_num();
+                                const int full_per_t = local_down_chunks / nt;
+                                const int rem_c = local_down_chunks - full_per_t * nt;
+                                for (int i = 0; i < full_per_t; ++i)
+                                {
+                                    const int lc = tid * full_per_t + i;
+                                    const int next_c = (i + 1 < full_per_t) ? (down_chunk_start + lc + 1) : -1;
+                                    float *dest = down_partials + static_cast<size_t>(lc) * 64u;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                                    if (use_avx512)
+                                        cpu::native_quantised::gemv_native_quantised_avx512_chunk_non_nibble<false>(
+                                            down_packed, a_q8, dest, down_chunk_start + lc, 0, down_k_blocks, false, 64, next_c);
+                                    else
+#endif
+                                        cpu::native_quantised::gemv_avx2_chunk_non_nibble(
+                                            down_packed, a_q8, dest, down_chunk_start + lc, 0, down_k_blocks, false, 64,
+                                            (next_c >= 0) ? (down_packed.interleavedBase() + down_packed.blockOffset(next_c, 0)) : nullptr);
+                                }
+                                if (rem_c > 0)
+                                {
+                                    const int tail_lc = full_per_t * nt, rem_sub = rem_c * 4;
+                                    const int tb = rem_sub / nt, tr = rem_sub % nt;
+                                    const int s0 = tid * tb + std::min(tid, tr);
+                                    const int s1 = s0 + tb + (tid < tr ? 1 : 0);
+                                    for (int s = s0; s < s1; ++s)
+                                    {
+                                        const int lc = tail_lc + (s / 4), z = s % 4;
+                                        float *dest = down_partials + static_cast<size_t>(lc) * 64u;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                                        if (use_avx512)
+                                            cpu::native_quantised::gemv_native_quantised_avx512_subchunk_q8(
+                                                down_packed, a_q8, dest, down_chunk_start + lc, z, 0, down_k_blocks);
+                                        else
+#endif
+                                            cpu::native_quantised::gemv_avx2_subchunk_q8(
+                                                down_packed, a_q8, dest, down_chunk_start + lc, z, 0, down_k_blocks);
+                                    }
+                                }
                                 return;
                             }
-                            if (use_avx512)
+#pragma omp for schedule(static, 1) nowait
+                            for (int task = 0; task < total_down_tasks; ++task)
                             {
+                                const int lc = task / eff_down_k_tiles;
+                                const int ekt = task % eff_down_k_tiles;
+                                const int kt = ekt / down_k_sub;
+                                const int sub = ekt % down_k_sub;
+                                const int chunk_idx = down_chunk_start + lc;
+                                const int tile_start = kt * down_bpt;
+                                const int tile_end = std::min(tile_start + down_bpt, down_k_blocks);
+                                const int tile_len = tile_end - tile_start;
+                                const int sub_len = (tile_len + down_k_sub - 1) / down_k_sub;
+                                const int kb_start = std::min(tile_start + sub * sub_len, tile_end);
+                                const int kb_end = std::min(kb_start + sub_len, tile_end);
+                                float *dest = down_partials + static_cast<size_t>(task) * 64u;
+                                if (kb_start >= kb_end)
+                                {
+                                    std::memset(dest, 0, 64u * sizeof(float));
+                                    continue;
+                                }
+                                if (use_avx512)
+                                {
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                                if (down_nibble)
-                                    cpu::native_quantised::gemv_native_quantised_avx512_chunk_native(
-                                        down_packed, a_q8, dest, chunk_idx, kb_start, kb_end, decode_lut_512);
-                                else
-                                    cpu::native_quantised::gemv_native_quantised_avx512_chunk_non_nibble(
-                                        down_packed, a_q8, dest, chunk_idx, kb_start, kb_end);
+                                    if (down_nibble)
+                                        cpu::native_quantised::gemv_native_quantised_avx512_chunk_native(
+                                            down_packed, a_q8, dest, chunk_idx, kb_start, kb_end, decode_lut_512);
+                                    else
+                                        cpu::native_quantised::gemv_native_quantised_avx512_chunk_non_nibble(
+                                            down_packed, a_q8, dest, chunk_idx, kb_start, kb_end);
 #endif
-                            }
-                            else if (down_nibble)
-                            {
-                                cpu::native_quantised::gemv_avx2_chunk_native(
-                                    down_packed, a_q8, dest, chunk_idx, kb_start, kb_end, decode_lut_256);
-                            }
-                            else
-                            {
-                                cpu::native_quantised::gemv_avx2_chunk_non_nibble(
-                                    down_packed, a_q8, dest, chunk_idx, kb_start, kb_end);
+                                }
+                                else if (down_nibble)
+                                {
+                                    cpu::native_quantised::gemv_avx2_chunk_native(
+                                        down_packed, a_q8, dest, chunk_idx, kb_start, kb_end, decode_lut_256);
+                                }
+                                else
+                                {
+                                    cpu::native_quantised::gemv_avx2_chunk_non_nibble(
+                                        down_packed, a_q8, dest, chunk_idx, kb_start, kb_end);
+                                }
                             }
                         };
 
-                        // Barrier #2: overlap K-partitioned hc_down with hc_inject (FP32 or Q8_0)!
+                        // Barrier #2: overlap hc_down with hc_inject (FP32 or Q8_0)!
+                        run_down_work();
                         if (inj_tasks > 0)
                         {
                             const float *w_inj = static_cast<const float *>(inject_.fp_weight_data);
                             const int inj_k = inject_.k;
                             const int tile_k = inj_k / gemm::kSkinnyFP32FixedKTiles;
                             float *inj_partials = partials.data() + inj_partials_off;
-#pragma omp for schedule(static, 1) nowait
-                            for (int task = 0; task < total_down_tasks; ++task)
-                                run_down_task(task);
 #pragma omp for schedule(static) nowait
                             for (int task = 0; task < inj_tasks; ++task)
                             {
@@ -2129,15 +2116,8 @@ namespace
                                         w_inj + static_cast<size_t>(col) * static_cast<size_t>(inj_k),
                                         tile * tile_k, (tile + 1) * tile_k, isa);
                             }
-                            cpu::retainedTeamBarrier();
                         }
-                        else
-                        {
-#pragma omp for schedule(static, 1) nowait
-                            for (int task = 0; task < total_down_tasks; ++task)
-                                run_down_task(task);
-                            cpu::retainedTeamBarrier();
-                        }
+                        cpu::retainedTeamBarrier();
                         hmark(2);
                         hmark(3);
 
@@ -2350,6 +2330,25 @@ namespace
                                             src32, post_quant->router_q8_dst[global_kb], 32);
                                     }
                                 };
+                                const auto quantize_post64 = [&](int global_c0, const float *tmp_mixed) noexcept {
+                                    if (!post_quant)
+                                        return;
+                                    const int global_kb = global_c0 / 32;
+                                    if (post_quant->two_term_primary_dst && post_quant->two_term_residual_dst)
+                                    {
+                                        quantize_post32(global_kb, tmp_mixed);
+                                        quantize_post32(global_kb + 1, tmp_mixed + 32);
+                                        return;
+                                    }
+                                    if (post_quant->single_q8_dst)
+                                        cpu::native_quantised::quantizeTwoActivationBlocks(
+                                            tmp_mixed, post_quant->single_q8_dst[global_kb],
+                                            post_quant->single_q8_dst[global_kb + 1], post_quant->single_q8_policy);
+                                    if (post_quant->router_q8_dst)
+                                        quantizeTwoRouterQ8Blocks(
+                                            tmp_mixed, post_quant->router_q8_dst[global_kb],
+                                            post_quant->router_q8_dst[global_kb + 1], isa);
+                                };
                                 const auto consume_slice = [&](int global_c0, int local_c0, int width,
                                                                const float (&gate4)[4][64], int gate_off,
                                                                bool do_quant) noexcept {
@@ -2359,42 +2358,14 @@ namespace
                                         global_c0, width, hidden, vectorWidth);
                                     if (do_quant && post_quant)
                                     {
-                                        const int global_kb = global_c0 / 32;
                                         if (width == 64)
-                                        {
-                                            if (post_quant->two_term_primary_dst && post_quant->two_term_residual_dst)
-                                            {
-                                                quantize_post32(global_kb, tmp_mixed);
-                                                quantize_post32(global_kb + 1, tmp_mixed + 32);
-                                            }
-                                            else
-                                            {
-                                                if (post_quant->single_q8_dst)
-                                                {
-                                                    cpu::native_quantised::quantizeTwoActivationBlocks(
-                                                        tmp_mixed,
-                                                        post_quant->single_q8_dst[global_kb],
-                                                        post_quant->single_q8_dst[global_kb + 1],
-                                                        post_quant->single_q8_policy);
-                                                }
-                                                if (post_quant->router_q8_dst)
-                                                    quantizeTwoRouterQ8Blocks(
-                                                        tmp_mixed,
-                                                        post_quant->router_q8_dst[global_kb],
-                                                        post_quant->router_q8_dst[global_kb + 1], isa);
-                                            }
-                                        }
+                                            quantize_post64(global_c0, tmp_mixed);
                                         else
-                                        {
-                                            quantize_post32(global_kb, tmp_mixed);
-                                        }
+                                            quantize_post32(global_c0 / 32, tmp_mixed);
                                     }
                                 };
                                 const bool use_full4z_branch_slice =
-                                    tp_sharded_up_ && use_avx512 &&
-                                    up_packed.codebook_id == native_quantised_formats::Q8_0.codebook_id &&
-                                    !up_packed.is_superblock && !up_packed.is_asymmetric &&
-                                    up_packed.usesSignedInt8SingleScale() &&
+                                    (use_avx512 || !tp_sharded_up_) &&
                                     4 * local_chunks_per_branch >= nt &&
                                     local_up_gate_.size() >= static_cast<size_t>(4 * local_chunks_per_branch * 64);
                                 if (use_full4z_branch_slice)
@@ -2405,41 +2376,43 @@ namespace
                                         std::span<const Q8_1Block>(up_r_ptr, static_cast<size_t>(up_bpr)),
                                         local_up_gate_.data(),
                                         branch_chunks, chunk_offset, local_chunks_per_branch,
-                                        up_q8_private);
-                                    const int local_hidden = local_chunks_per_branch * 64;
-                                    float *const direct_mixed_slice =
-                                        ptrs.read_output + static_cast<size_t>(chunk_offset) * 64u;
-                                    // Zero-barrier master ResidualRead across all 80 HC blocks:
-                                    // Thread 0 computes the 1024-float local slice (~0.6 us)
-                                    // directly into its recv slot before allgatherFloats (-80 full
-                                    // barriers/tok + zero cross-core L2 HitM on router/QKV!).
-                                    if (omp_get_thread_num() == 0)
+                                        up_q8_private, use_avx512);
+                                    if (tp_sharded_up_)
                                     {
-                                        alignas(64) float tmp_mixed[64];
-                                        for (int lc = 0; lc < local_chunks_per_branch; ++lc)
+                                        const int local_hidden = local_chunks_per_branch * 64;
+                                        float *const direct_mixed_slice =
+                                            ptrs.read_output + static_cast<size_t>(chunk_offset) * 64u;
+                                        if (omp_get_thread_num() == 0)
                                         {
-                                            const int local_c0 = lc * 64;
-                                            const int global_c0 = (chunk_offset + lc) * 64;
-                                            cpu::qwen4exp::computeHCResidualReadBlock64FromLocalGate(
-                                                local_up_gate_.data(), norm_in, tmp_mixed,
-                                                direct_mixed_slice + local_c0,
-                                                local_hidden, hidden, local_c0, global_c0);
+                                            alignas(64) float tmp_mixed[64];
+                                            for (int lc = 0; lc < local_chunks_per_branch; ++lc)
+                                            {
+                                                const int local_c0 = lc * 64;
+                                                const int global_c0 = (chunk_offset + lc) * 64;
+                                                cpu::qwen4exp::computeHCResidualReadBlock64FromLocalGate(
+                                                    local_up_gate_.data(), norm_in, tmp_mixed,
+                                                    direct_mixed_slice + local_c0,
+                                                    local_hidden, hidden, local_c0, global_c0);
+                                            }
                                         }
+                                        else if (idle_post_up_prefetch != nullptr)
+                                        {
+                                            idle_post_up_prefetch(
+                                                omp_get_thread_num(), std::max(1, omp_get_num_threads()),
+                                                idle_post_up_ctx);
+                                        }
+                                        const int local_b32 = local_chunks_per_branch * 2;
+                                        fused_deferred_local_mask = (local_b32 >= 64)
+                                            ? ~std::uint64_t{0}
+                                            : ((std::uint64_t{1} << local_b32) - 1u);
+                                        used_direct_mixed_allgather = true;
                                     }
-                                    else if (idle_post_up_prefetch != nullptr)
+                                    else
                                     {
-                                        // Warm the next consumer's first <=16 KiB weights in private L2
-                                        // while Thread 0 runs ResidualRead + 4 KiB allgatherFloats (~4.5 us
-                                        // of otherwise idle DDR4 channels across all 80 HC sites/tok!).
-                                        idle_post_up_prefetch(
-                                            omp_get_thread_num(), std::max(1, omp_get_num_threads()),
-                                            idle_post_up_ctx);
+                                        cpu::qwen4exp::applyHCUpLocalGateRead1xCPUInTeam(
+                                            local_up_gate_.data(), norm_in, ptrs.read_output,
+                                            branch_chunks, hidden, quantize_post64);
                                     }
-                                    const int local_b32 = local_chunks_per_branch * 2;
-                                    fused_deferred_local_mask = (local_b32 >= 64)
-                                        ? ~std::uint64_t{0}
-                                        : ((std::uint64_t{1} << local_b32) - 1u);
-                                    used_direct_mixed_allgather = true;
                                 }
                                 else
                                 {
@@ -3218,7 +3191,7 @@ namespace
                     post_quant.two_term_policy = projs_[0].native_engine->packedWeights().numerical_policy;
                     post_quant.two_term_failed = &q8_corr_failed_;
                     post_quant.keep_mixed_cached = a_is_float || b_is_float;
-                    if (decl_.proj.k <= 2048)
+                    if (decl_.proj.k <= 4096)
                         post_quant.defer_remote_quant = true;
                 }
                 else if (want_fused_mixed_q8)
@@ -3226,7 +3199,7 @@ namespace
                     post_quant.single_q8_dst = mixed_q8_.data();
                     post_quant.single_q8_policy = r.shared_native_policy;
                     post_quant.keep_mixed_cached = a_is_float || b_is_float;
-                    if (decl_.proj.k <= 2048)
+                    if (decl_.proj.k <= 4096)
                         post_quant.defer_remote_quant = true;
                 }
                 const bool pass_post_quant = want_fused_two_term_qkv || want_fused_mixed_q8;
@@ -3256,8 +3229,8 @@ namespace
                     // identity instead of re-reading mixed_ptr and re-quantizing 80 K32 blocks.
                     bool mixed_q8_ready = post_quant.fused_completed;
                     CPUProjectionNumericalPolicy mixed_q8_policy = r.shared_native_policy;
-                    alignas(64) Q8_1Block local_mixed_p[64];
-                    alignas(64) Q8_1Block local_mixed_r[64];
+                    alignas(64) Q8_1Block local_mixed_p[128];
+                    alignas(64) Q8_1Block local_mixed_r[128];
                     const Q8_1Block *active_mixed_q8 = mixed_q8_.data();
                     bool active_mixed_private = false;
                     bool qkv_skipped_barrier = false;
@@ -3278,7 +3251,8 @@ namespace
                                 const Q8_1Block *p_src = mixed_q8_.data();
                                 const Q8_1Block *r_src = mixed_residual_q8_.data();
                                 bool use_private_tt = false;
-                                if (post_quant.deferred_remote_blocks > 0 && qkv_bpr_i <= 64)
+                                if (post_quant.deferred_remote_blocks > 0 && qkv_bpr_i <= 128 &&
+                                    post_quant.deferred_local_blocks * 2 <= 64)
                                 {
                                     // Zero-barrier private L1d completion of remote TP Q8 blocks:
                                     // saves 1 full 28-core barrier + 2x L2 HitM copies per GDN layer!
@@ -3391,7 +3365,8 @@ namespace
                             mixed_q8_policy = projs_[0].native_engine->packedWeights().numerical_policy;
                         }
                     }
-                    else if (post_quant.deferred_remote_blocks > 0 && mixed_q8_ready && decl_.proj.k <= 2048)
+                    else if (post_quant.deferred_remote_blocks > 0 && mixed_q8_ready && decl_.proj.k <= 4096 &&
+                             post_quant.deferred_local_blocks * 2 <= 64)
                     {
                         const int bpr_i = decl_.proj.k / 32;
                         const int local_b32 = post_quant.deferred_local_blocks * 2;
@@ -4338,7 +4313,7 @@ namespace
                 {
                     post_quant.single_q8_dst = mixed_q8_.data();
                     post_quant.single_q8_policy = shared_policy;
-                    if (decl_.qkv.k <= 2048)
+                    if (decl_.qkv.k <= 4096)
                         post_quant.defer_remote_quant = true;
                 }
                 const cpu::native_quantised::CPUNativeQuantisedPackedWeights *const qsa_q_pf_packed =
@@ -4394,10 +4369,11 @@ namespace
                 {
                     if (native_count > 0)
                     {
-                        alignas(64) Q8_1Block local_qsa_q8[64];
+                        alignas(64) Q8_1Block local_qsa_q8[128];
                         const Q8_1Block *qsa_q8_ptr = mixed_q8_.data();
                         bool qsa_q8_private = false;
-                        if (post_quant.deferred_remote_blocks > 0 && post_quant.fused_completed && decl_.qkv.k <= 2048)
+                        if (post_quant.deferred_remote_blocks > 0 && post_quant.fused_completed && decl_.qkv.k <= 4096 &&
+                            post_quant.deferred_local_blocks * 2 <= 64)
                         {
                             const int bpr_i = decl_.qkv.k / 32;
                             const int local_b32 = post_quant.deferred_local_blocks * 2;
@@ -4598,7 +4574,7 @@ namespace
                     }
                     else
                     {
-                        OMP_SINGLE([&]() {
+                        OMP_SINGLE_SERIALIZED([&]() {
                             if (!fallback_kv_append_stage_.execute(ctx))
                             {
                                 ok.store(false, std::memory_order_relaxed);
@@ -4861,50 +4837,6 @@ namespace
         std::optional<SharedExpertGateStage::Params> shared_gate;
     };
 
-    inline void applySharedGateAddSlice(
-        float *shared_row,
-        const float *residual_row,
-        float *combined_row,
-        float gate,
-        int count,
-        ISALevel isa) noexcept
-    {
-        int j = 0;
-#if defined(__AVX512F__)
-        if (isa >= ISALevel::AVX512)
-        {
-            const __m512 vgate = _mm512_set1_ps(gate);
-            for (; j + 16 <= count; j += 16)
-            {
-                const __m512 gated = _mm512_mul_ps(vgate, _mm512_loadu_ps(shared_row + j));
-                _mm512_storeu_ps(shared_row + j, gated);
-                _mm512_storeu_ps(combined_row + j,
-                                 _mm512_add_ps(_mm512_loadu_ps(residual_row + j), gated));
-            }
-        }
-#endif
-#if defined(__AVX2__)
-        if (isa >= ISALevel::AVX2)
-        {
-            const __m256 vgate = _mm256_set1_ps(gate);
-            for (; j + 8 <= count; j += 8)
-            {
-                const __m256 gated = _mm256_mul_ps(vgate, _mm256_loadu_ps(shared_row + j));
-                _mm256_storeu_ps(shared_row + j, gated);
-                _mm256_storeu_ps(combined_row + j,
-                                 _mm256_add_ps(_mm256_loadu_ps(residual_row + j), gated));
-            }
-        }
-#endif
-        (void)isa;
-        for (; j < count; ++j)
-        {
-            const float gated = gate * shared_row[j];
-            shared_row[j] = gated;
-            combined_row[j] = residual_row[j] + gated;
-        }
-    }
-
     class RetainedCPUFFNStage final : public IComputeStage, public IWorkspaceConsumer, public ICPURetainedIdlePrefetch
     {
     public:
@@ -4963,19 +4895,31 @@ namespace
                 meta_.workspace_reqs.buffers.push_back(
                     {kCPUMegakernelFFNRoutedScratch, routed_scratch_layout_.total_bytes, 64});
 
-                // Pre-cast all prepared routed expert engines once at graph construction
-                // (eliminates 30 * 28 = 840 dynamic_casts per layer on the hot path!).
-                const size_t nexp = static_cast<size_t>(rt.num_experts);
-                routed_gate_native_.resize(nexp, nullptr);
-                routed_up_native_.resize(nexp, nullptr);
-                routed_down_native_.resize(nexp, nullptr);
-                for (size_t e = 0; e < nexp; ++e)
+                ssd_routed_ = (rt.cpu_expert_storage_cache != nullptr &&
+                               rt.layer_idx >= 0 &&
+                               rt.cpu_expert_storage_cache->managesLayer(rt.layer_idx));
+                if (!ssd_routed_)
                 {
-                    routed_gate_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_gate_gemm[e]);
-                    routed_up_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_up_gemm[e]);
-                    routed_down_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_down_gemm[e]);
+                    const size_t nexp = static_cast<size_t>(rt.num_experts);
+                    routed_expert_mask_ = rt.expert_mask;
+                    has_partial_expert_mask_ =
+                        !routed_expert_mask_.empty() &&
+                        std::any_of(routed_expert_mask_.begin(), routed_expert_mask_.end(),
+                                    [](bool v) { return !v; });
+                    cpu_apportioned_endpoint_ = rt.cpu_apportioned_residency_endpoint;
+                    routed_gate_native_.resize(nexp, nullptr);
+                    routed_up_native_.resize(nexp, nullptr);
+                    routed_down_native_.resize(nexp, nullptr);
+                    for (size_t e = 0; e < nexp; ++e)
+                    {
+                        if (has_partial_expert_mask_ && !routed_expert_mask_[e])
+                            continue;
+                        routed_gate_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_gate_gemm[e]);
+                        routed_up_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_up_gemm[e]);
+                        routed_down_native_[e] = dynamic_cast<CPUNativeQuantisedGemmKernel *>(rt.prepared_down_gemm[e]);
+                    }
+                    rebuildCachedMoERowEntries(std::max(1, omp_get_max_threads()), activeISALevel());
                 }
-                rebuildCachedMoERowEntries(std::max(1, omp_get_max_threads()), activeISALevel());
             }
         }
 
@@ -5025,7 +4969,7 @@ namespace
 
         CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
         {
-            return CPURetainedTeamMode::CollectiveTeam;
+            return ssd_routed_ ? CPURetainedTeamMode::None : CPURetainedTeamMode::CollectiveTeam;
         }
 
         void prefetchIdleDuringPredecessor(
@@ -5040,6 +4984,34 @@ namespace
             (void)ctx;
             const ISALevel cur_isa = activeISALevel();
             const int cur_threads = std::max(1, omp_get_max_threads());
+            if (cpu_apportioned_endpoint_ && decl_.routed)
+            {
+                cpu_apportioned_retained_lease_ = cpu_apportioned_endpoint_->acquireLatest();
+                if (cpu_apportioned_retained_lease_ &&
+                    cpu_apportioned_retained_lease_->containsModelLayer(decl_.routed->layer_idx) &&
+                    cpu_apportioned_retained_lease_->epoch != cpu_apportioned_epoch_)
+                {
+                    const auto &layer = cpu_apportioned_retained_lease_->layerForModelLayer(decl_.routed->layer_idx);
+                    const size_t nexp = static_cast<size_t>(decl_.router.num_experts);
+                    if (layer.resident_mask.size() == nexp && layer.experts.size() == nexp)
+                    {
+                        routed_expert_mask_ = layer.resident_mask;
+                        has_partial_expert_mask_ = std::any_of(
+                            routed_expert_mask_.begin(), routed_expert_mask_.end(), [](bool v) { return !v; });
+                        routed_gate_native_.resize(nexp, nullptr);
+                        routed_up_native_.resize(nexp, nullptr);
+                        routed_down_native_.resize(nexp, nullptr);
+                        for (size_t e = 0; e < nexp; ++e)
+                        {
+                            routed_gate_native_[e] = routed_expert_mask_[e] ? dynamic_cast<CPUNativeQuantisedGemmKernel *>(layer.experts[e].gate().get()) : nullptr;
+                            routed_up_native_[e] = routed_expert_mask_[e] ? dynamic_cast<CPUNativeQuantisedGemmKernel *>(layer.experts[e].up().get()) : nullptr;
+                            routed_down_native_[e] = routed_expert_mask_[e] ? dynamic_cast<CPUNativeQuantisedGemmKernel *>(layer.experts[e].down().get()) : nullptr;
+                        }
+                        rebuildCachedMoERowEntries(cur_threads, cur_isa);
+                        cpu_apportioned_epoch_ = cpu_apportioned_retained_lease_->epoch;
+                    }
+                }
+            }
             hc_.preparePrefetchPlan(cur_threads);
             const bool cur_detail =
                 PerfStatsCollector::isDomainEnabled("mk_sub") ||
@@ -5157,12 +5129,18 @@ namespace
                 r.routed_splitk_ptr = reinterpret_cast<float *>(slab + routed_scratch_layout_.splitk_offset);
                 r.routed_splitk_cap = CPUNativeQuantisedGemmKernel::kStandaloneMoESplitKScratchFloats;
 
-                const int expected_workers = std::max(1, omp_get_max_threads());
-                if (cached_moe_workers_ != expected_workers || cached_moe_isa_ != r.isa)
-                    rebuildCachedMoERowEntries(expected_workers, r.isa);
+                if (!ssd_routed_)
+                {
+                    const int expected_workers = std::max(1, omp_get_max_threads());
+                    if (cached_moe_workers_ != expected_workers || cached_moe_isa_ != r.isa)
+                        rebuildCachedMoERowEntries(expected_workers, r.isa);
+                }
             }
 
             r.fuse_shared_into_routed =
+                !ssd_routed_ &&
+                !has_partial_expert_mask_ &&
+                !cpu_apportioned_endpoint_ &&
                 decl_.routed.has_value() &&
                 r.shared_all_native &&
                 r.sh_inter == decl_.routed->expert_intermediate &&
@@ -5254,6 +5232,9 @@ namespace
             const bool parallel_router_q8 = (router_q8_dst != nullptr);
 
             auto &routed_plan = team_routed_plan_;
+            CpuRoutedExpertStorageCache::SplitExpertAcquisition ssd_split{};
+            bool ssd_has_hits = false;
+            bool ssd_has_misses = false;
             const bool detail_timing = res.detail_timing;
             using Clock = std::chrono::steady_clock;
             std::array<Clock::time_point, 7> ts{};
@@ -5311,8 +5292,10 @@ namespace
                     ok.store(false, std::memory_order_relaxed);
                 std::array<int, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> local_experts;
                 std::array<float, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> local_weights;
+                std::array<float, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> local_owned_weights;
                 const CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan *active_routed_plan = &routed_plan;
                 const float *active_selected_weights = selected_weights.data();
+                int active_local_k = top_k;
                 mark(1);
 
                 // 2. MoE Router GEMV + Softmax Top-K + canonical router Q8_1 publication.
@@ -5447,13 +5430,16 @@ namespace
                         if (isa >= ISALevel::AVX512 && (d_model % 256) == 0)
                         {
                             for (; le + 4 <= le_end; le += 4)
-                            {
-                                const int e0 = expert_base + le;
                                 gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::FP16, false, false>(
-                                    act_ptr, router_gate_data,
-                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
-                                    d_model, logits_dst + le);
-                            }
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
+                        }
+#endif
+#if defined(__AVX2__)
+                        if (isa == ISALevel::AVX2 && (d_model % 256) == 0)
+                        {
+                            for (; le + 4 <= le_end; le += 4)
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::FP16, false, false>(
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
                         }
 #endif
                         for (; le < le_end; ++le)
@@ -5480,13 +5466,16 @@ namespace
                         if (isa >= ISALevel::AVX512 && (d_model % 256) == 0)
                         {
                             for (; le + 4 <= le_end; le += 4)
-                            {
-                                const int e0 = expert_base + le;
                                 gemm::dot_gpu_aligned_expert_1x4_avx512<TensorType::BF16, false, false>(
-                                    act_ptr, router_gate_data,
-                                    static_cast<std::size_t>(e0) * static_cast<std::size_t>(d_model),
-                                    d_model, logits_dst + le);
-                            }
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
+                        }
+#endif
+#if defined(__AVX2__)
+                        if (isa == ISALevel::AVX2 && (d_model % 256) == 0)
+                        {
+                            for (; le + 4 <= le_end; le += 4)
+                                gemm::dot_gpu_aligned_expert_1x4_avx2<TensorType::BF16, false, false>(
+                                    act_ptr, router_gate_data, static_cast<std::size_t>(expert_base + le) * static_cast<std::size_t>(d_model), d_model, logits_dst + le);
                         }
 #endif
                         for (; le < le_end; ++le)
@@ -5657,14 +5646,25 @@ namespace
                             const auto &rparams = *decl_.routed;
                             const int inter = rparams.expert_intermediate;
                             const size_t act_blocks_per_route = static_cast<size_t>(inter) / Q8_1Block::BLOCK_SIZE;
+                            int local_k = 0;
+                            std::array<int, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> owned_experts;
+                            for (int k = 0; k < top_k; ++k)
+                            {
+                                const int eid = local_experts[static_cast<size_t>(k)];
+                                if (has_partial_expert_mask_ && !routed_expert_mask_[static_cast<size_t>(eid)])
+                                    continue;
+                                owned_experts[static_cast<size_t>(local_k)] = eid;
+                                local_owned_weights[static_cast<size_t>(local_k)] = local_weights[static_cast<size_t>(k)];
+                                ++local_k;
+                            }
                             bool all_ok = (router_q8_dst != nullptr);
                             if (cached_uniform_entries_valid_)
                             {
                                 // Ultra-compact 24B/expert lookup (6 KiB/layer = 240 KiB across all 40 layers,
                                 // L2-hot!) instead of scattered 128B RowEntry tables (3.84 MiB L3 thrash!).
-                                for (int r = 0; all_ok && r < top_k; ++r)
+                                for (int r = 0; all_ok && r < local_k; ++r)
                                 {
-                                    const auto &cw = cached_compact_weights_[static_cast<size_t>(local_experts[static_cast<size_t>(r)])];
+                                    const auto &cw = cached_compact_weights_[static_cast<size_t>(owned_experts[static_cast<size_t>(r)])];
                                     if (!cw.gate || !cw.up || !cw.down)
                                     {
                                         all_ok = false;
@@ -5689,9 +5689,9 @@ namespace
                             }
                             else
                             {
-                                for (int r = 0; all_ok && r < top_k; ++r)
+                                for (int r = 0; all_ok && r < local_k; ++r)
                                 {
-                                    const size_t eid = static_cast<size_t>(local_experts[static_cast<size_t>(r)]);
+                                    const size_t eid = static_cast<size_t>(owned_experts[static_cast<size_t>(r)]);
                                     if (!cached_gate_entries_[eid].weights || !cached_up_entries_[eid].weights ||
                                         !cached_down_entries_[eid].weights)
                                     {
@@ -5712,14 +5712,14 @@ namespace
                                     de.output = routed_down_ptr + static_cast<size_t>(r) * static_cast<size_t>(d_model);
                                 }
                             }
-                            size_t planned_routes = static_cast<size_t>(top_k);
+                            size_t planned_routes = static_cast<size_t>(local_k);
                             if (all_ok && fuse_shared_into_routed)
                             {
                                 const Q8_1Block *sh_q8 =
                                     (shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                                         ? router_q8_dst
                                         : shared_in_q8_.data();
-                                const size_t sr = static_cast<size_t>(top_k);
+                                const size_t sr = static_cast<size_t>(local_k);
                                 auto &ge = local_routed_plan.gate_plans[2 * sr];
                                 auto &ue = local_routed_plan.gate_plans[2 * sr + 1];
                                 auto &de = local_routed_plan.down_plans[sr];
@@ -5734,14 +5734,16 @@ namespace
                                 de.output = shared_out_ptr;
                                 planned_routes = sr + 1u;
                             }
-                            if (!all_ok || !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
-                                               local_routed_plan, planned_routes, d_model, inter,
-                                               cur_workers_rt, isa, routed_splitk_cap))
+                            if (!all_ok || (planned_routes > 0 &&
+                                            !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
+                                                local_routed_plan, planned_routes, d_model, inter,
+                                                cur_workers_rt, isa, routed_splitk_cap)))
                             {
                                 ok.store(false, std::memory_order_relaxed);
                             }
                             active_routed_plan = &local_routed_plan;
-                            active_selected_weights = local_weights.data();
+                            active_selected_weights = local_owned_weights.data();
+                            active_local_k = local_k;
                         }
                     }
                     else
@@ -5827,12 +5829,37 @@ namespace
                             const bool use_cached = cached_moe_valid_ &&
                                                     cached_moe_workers_ == cur_workers &&
                                                     cached_moe_isa_ == isa;
-                            if (use_cached)
+                            int local_k = 0;
+                            std::array<int, kDeviceMoEMaxTopK> owned_experts{};
+                            for (int k = 0; k < top_k; ++k)
+                            {
+                                const int eid = selected_experts[static_cast<size_t>(k)];
+                                if (has_partial_expert_mask_ && !routed_expert_mask_[static_cast<size_t>(eid)])
+                                    continue;
+                                owned_experts[static_cast<size_t>(local_k)] = eid;
+                                team_selected_owned_weights_[static_cast<size_t>(local_k)] = selected_weights[static_cast<size_t>(k)];
+                                ++local_k;
+                            }
+                            team_selected_local_k_ = local_k;
+                            if (ssd_routed_)
+                            {
+                                if (!cpu::qwen4exp_moe::startSSDMoESplitAcquireAndPlanOneRow(
+                                        rparams.cpu_expert_storage_cache.get(), rparams.layer_idx, mixed_ptr,
+                                        std::span<const int>(selected_experts.data(), static_cast<size_t>(top_k)),
+                                        published_router_q8, routed_gate_ptr, routed_up_ptr,
+                                        routed_swiglu_q8_ptr, routed_down_ptr, d_model, inter,
+                                        cur_workers, isa, routed_splitk_cap,
+                                        ssd_split, routed_plan, ssd_has_hits, ssd_has_misses))
+                                {
+                                    ok.store(false, std::memory_order_relaxed);
+                                }
+                            }
+                            else if (use_cached)
                             {
                                 bool all_ok = true;
-                                for (int r = 0; r < top_k; ++r)
+                                for (int r = 0; r < local_k; ++r)
                                 {
-                                    const size_t eid = static_cast<size_t>(selected_experts[static_cast<size_t>(r)]);
+                                    const size_t eid = static_cast<size_t>(owned_experts[static_cast<size_t>(r)]);
                                     if (!cached_gate_entries_[eid].weights || !cached_up_entries_[eid].weights ||
                                         !cached_down_entries_[eid].weights)
                                     {
@@ -5852,14 +5879,14 @@ namespace
                                     de.input = routed_swiglu_q8_ptr + static_cast<size_t>(r) * act_blocks_per_route;
                                     de.output = routed_down_ptr + static_cast<size_t>(r) * static_cast<size_t>(d_model);
                                 }
-                                size_t planned_routes = static_cast<size_t>(top_k);
+                                size_t planned_routes = static_cast<size_t>(local_k);
                                 if (all_ok && fuse_shared_into_routed)
                                 {
                                     const Q8_1Block *sh_q8 =
                                         (shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                                             ? published_router_q8
                                             : shared_in_q8_.data();
-                                    const size_t sr = static_cast<size_t>(top_k);
+                                    const size_t sr = static_cast<size_t>(local_k);
                                     auto &ge = routed_plan.gate_plans[2 * sr];
                                     auto &ue = routed_plan.gate_plans[2 * sr + 1];
                                     auto &de = routed_plan.down_plans[sr];
@@ -5874,9 +5901,10 @@ namespace
                                     de.output = shared_out_ptr;
                                     planned_routes = sr + 1u;
                                 }
-                                if (!all_ok || !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
-                                                   routed_plan, planned_routes, d_model, inter,
-                                                   cur_workers, isa, routed_splitk_cap))
+                                if (!all_ok || (planned_routes > 0 &&
+                                                !CPUNativeQuantisedGemmKernel::finalizeStandaloneMoEOneRowPlan(
+                                                    routed_plan, planned_routes, d_model, inter,
+                                                    cur_workers, isa, routed_splitk_cap)))
                                 {
                                     ok.store(false, std::memory_order_relaxed);
                                 }
@@ -5887,9 +5915,9 @@ namespace
                                 std::array<Projection, 2 * CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> gate_up{};
                                 std::array<Projection, CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan::kMaxRoutes> down{};
                                 bool all_native = true;
-                                for (int r = 0; r < top_k; ++r)
+                                for (int r = 0; r < local_k; ++r)
                                 {
-                                    const size_t eid = static_cast<size_t>(selected_experts[static_cast<size_t>(r)]);
+                                    const size_t eid = static_cast<size_t>(owned_experts[static_cast<size_t>(r)]);
                                     auto *g_eng = routed_gate_native_[eid];
                                     auto *u_eng = routed_up_native_[eid];
                                     auto *d_eng = routed_down_native_[eid];
@@ -5914,14 +5942,14 @@ namespace
                                         .output = routed_down_ptr + static_cast<size_t>(r) * static_cast<size_t>(d_model),
                                         .rows = 1, .n = d_model, .ldc = d_model};
                                 }
-                                size_t planned_routes = static_cast<size_t>(top_k);
+                                size_t planned_routes = static_cast<size_t>(local_k);
                                 if (all_native && fuse_shared_into_routed)
                                 {
                                     const Q8_1Block *sh_q8 =
                                         (shared_in_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
                                             ? published_router_q8
                                             : shared_in_q8_.data();
-                                    const size_t sr = static_cast<size_t>(top_k);
+                                    const size_t sr = static_cast<size_t>(local_k);
                                     gate_up[2 * sr] = Projection{
                                         .kernel = shared_gate_.native_engine,
                                         .input_q8 = sh_q8,
@@ -5940,12 +5968,13 @@ namespace
                                     planned_routes = sr + 1u;
                                 }
                                 if (!all_native ||
-                                    !CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
-                                        routed_plan,
-                                        std::span(gate_up).first(2u * planned_routes),
-                                        std::span(down).first(planned_routes),
-                                        d_model, inter, cur_workers, isa,
-                                        routed_splitk_cap))
+                                    (planned_routes > 0 &&
+                                     !CPUNativeQuantisedGemmKernel::prepareStandaloneMoEOneRowPlan(
+                                         routed_plan,
+                                         std::span(gate_up).first(2u * planned_routes),
+                                         std::span(down).first(planned_routes),
+                                         d_model, inter, cur_workers, isa,
+                                         routed_splitk_cap)))
                                 {
                                     ok.store(false, std::memory_order_relaxed);
                                 }
@@ -5953,6 +5982,11 @@ namespace
                         }
                     };
                     OMP_SINGLE(finalize_routing);
+                    if (decl_.routed)
+                    {
+                        active_local_k = team_selected_local_k_;
+                        active_selected_weights = team_selected_owned_weights_.data();
+                    }
                     }
                 }
                 mark(3);
@@ -5997,9 +6031,18 @@ namespace
                         // Gate/Up barrier, eliminating a full 28-core OpenMP barrier + cross-core HitM.
                         const auto down_policy = shared_down_.native_engine->packedWeights().numerical_policy;
                         const int sh_chunks = (sh_inter + 63) / 64;
-                        constexpr int kMaxLocalSharedSwiGLUInter = 512;
+                        constexpr int kMaxLocalSharedSwiGLUInter = 1024;
+                        static const size_t l1d_bytes = []() noexcept -> size_t {
+                            const auto &obs = cpu_cache_observation();
+                            const size_t l1 = obs.private_l1d_bytes ? static_cast<size_t>(obs.private_l1d_bytes)
+                                                                    : static_cast<size_t>(cpu_l1_cache_size());
+                            return std::max<size_t>(16u * 1024u, l1 > 0 ? l1 : size_t{32u * 1024u});
+                        }();
+                        const int l1_inter_cap = std::min(
+                            kMaxLocalSharedSwiGLUInter,
+                            static_cast<int>(((l1d_bytes / 16u) / sizeof(Q8_1Block)) * 32u));
                         const bool fuse_local_shared_swiglu =
-                            (sh_inter > 0 && sh_inter <= kMaxLocalSharedSwiGLUInter &&
+                            (sh_inter > 0 && sh_inter <= l1_inter_cap &&
                              (sh_inter % 64) == 0 && omp_get_num_threads() > 1);
                         const Q8_1Block *shared_down_q8_ptr = shared_swiglu_q8_.data();
                         alignas(64) Q8_1Block local_shared_swiglu_q8[kMaxLocalSharedSwiGLUInter / 32];
@@ -6061,7 +6104,8 @@ namespace
                             .bias = nullptr,
                             .N = d_model,
                             .policy_n = shared_down_.policy_n};
-                        runNativeQuantisedBundleInTeam(shared_down_q8_ptr, &d_desc, 1, partials);
+                        runNativeQuantisedBundleInTeam(
+                            shared_down_q8_ptr, &d_desc, 1, partials, fuse_local_shared_swiglu);
                     }
                     else
                     {
@@ -6100,14 +6144,17 @@ namespace
                 // 4. Optional singleton-CPU Routed Expert Standalone MoE + SharedExpertGate (all in the same team!).
                 if (ok.load(std::memory_order_relaxed) && decl_.routed)
                 {
-                    if (!CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
-                            *active_routed_plan,
-                            std::span<Q8_1Block>(routed_swiglu_q8_ptr, routed_swiglu_q8_count),
-                            routed_splitk_ptr, routed_splitk_cap))
+                    if ((!ssd_routed_ && (active_local_k > 0 || fuse_shared_into_routed)) || ssd_has_hits)
                     {
-                        ok.store(false, std::memory_order_relaxed);
+                        if (!CPUNativeQuantisedGemmKernel::executePreparedStandaloneMoEOneRowInTeam(
+                                *active_routed_plan,
+                                std::span<Q8_1Block>(routed_swiglu_q8_ptr, routed_swiglu_q8_count),
+                                routed_splitk_ptr, routed_splitk_cap))
+                        {
+                            ok.store(false, std::memory_order_relaxed);
+                        }
                     }
-                    else
+                    if (ok.load(std::memory_order_relaxed) && (!ssd_routed_ || !ssd_has_misses))
                     {
                         mark(5);
                         // Parallel weighted route accumulation + fused SharedExpertGate in 64-float strips
@@ -6125,66 +6172,52 @@ namespace
                         {
                             const int off = s * kStrip;
                             const int len = std::min(kStrip, d_model - off);
-#if defined(__AVX512F__)
-                            if (isa >= ISALevel::AVX512 && len == 64)
+                            const float *route_ptrs[16];
+                            for (int r = 0; r < active_local_k; ++r)
                             {
-                                __m512 acc0 = _mm512_setzero_ps();
-                                __m512 acc1 = _mm512_setzero_ps();
-                                __m512 acc2 = _mm512_setzero_ps();
-                                __m512 acc3 = _mm512_setzero_ps();
-                                for (int r = 0; r < top_k; ++r)
-                                {
-                                    const __m512 vw = _mm512_set1_ps(active_selected_weights[static_cast<size_t>(r)]);
-                                    const float *src = routed_down_ptr +
-                                                       static_cast<size_t>(r) * static_cast<size_t>(d_model) + off;
-                                    acc0 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + 0), acc0);
-                                    acc1 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + 16), acc1);
-                                    acc2 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + 32), acc2);
-                                    acc3 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + 48), acc3);
-                                }
-                                _mm512_storeu_ps(routed_out + off + 0, acc0);
-                                _mm512_storeu_ps(routed_out + off + 16, acc1);
-                                _mm512_storeu_ps(routed_out + off + 32, acc2);
-                                _mm512_storeu_ps(routed_out + off + 48, acc3);
-                                if (combined_out)
-                                {
-                                    const __m512 vg = _mm512_set1_ps(shared_gate_scalar);
-                                    const __m512 g0 = _mm512_mul_ps(vg, _mm512_loadu_ps(shared_out_ptr + off + 0));
-                                    const __m512 g1 = _mm512_mul_ps(vg, _mm512_loadu_ps(shared_out_ptr + off + 16));
-                                    const __m512 g2 = _mm512_mul_ps(vg, _mm512_loadu_ps(shared_out_ptr + off + 32));
-                                    const __m512 g3 = _mm512_mul_ps(vg, _mm512_loadu_ps(shared_out_ptr + off + 48));
-                                    _mm512_storeu_ps(shared_out_ptr + off + 0, g0);
-                                    _mm512_storeu_ps(shared_out_ptr + off + 16, g1);
-                                    _mm512_storeu_ps(shared_out_ptr + off + 32, g2);
-                                    _mm512_storeu_ps(shared_out_ptr + off + 48, g3);
-                                    _mm512_storeu_ps(combined_out + off + 0, _mm512_add_ps(acc0, g0));
-                                    _mm512_storeu_ps(combined_out + off + 16, _mm512_add_ps(acc1, g1));
-                                    _mm512_storeu_ps(combined_out + off + 32, _mm512_add_ps(acc2, g2));
-                                    _mm512_storeu_ps(combined_out + off + 48, _mm512_add_ps(acc3, g3));
-                                }
-                                continue;
+                                route_ptrs[r] = routed_down_ptr +
+                                                static_cast<size_t>(r) * static_cast<size_t>(d_model) + off;
                             }
-#endif
-                            std::fill_n(routed_out + off, len, 0.0f);
-                            for (int r = 0; r < top_k; ++r)
-                            {
-                                const float *src = routed_down_ptr +
-                                                   static_cast<size_t>(r) * static_cast<size_t>(d_model) + off;
-                                primitives::vec_axpy(routed_out + off, src, active_selected_weights[static_cast<size_t>(r)], len);
-                            }
-                            if (combined_out)
-                            {
-                                applySharedGateAddSlice(
-                                    shared_out_ptr + off, routed_out + off, combined_out + off,
-                                    shared_gate_scalar, len, isa);
-                            }
+                            cpu::qwen4exp_moe::fusedWeightedRouteFoldAndSharedGateSlice(
+                                route_ptrs, active_selected_weights, active_local_k,
+                                routed_out + off,
+                                combined_out ? (shared_out_ptr + off) : nullptr,
+                                combined_out ? (combined_out + off) : nullptr,
+                                shared_gate_scalar, len, isa);
                         }
                         cpu::retainedTeamBarrier();
                     }
                 }
+                if (cpu_apportioned_endpoint_)
+                {
+                    if (!ok.load(std::memory_order_relaxed))
+                        cpu::retainedTeamBarrier();
+                    if (omp_get_thread_num() == 0)
+                        cpu_apportioned_retained_lease_.reset();
+                }
                 mark(6);
             };
             OMP_LAYER_PARALLEL(run_team(););
+
+            if (ssd_routed_)
+            {
+                ssd_split.ready_hits.release();
+                if (ok.load(std::memory_order_relaxed) && ssd_has_misses && decl_.routed)
+                {
+                    if (!cpu::qwen4exp_moe::drainSSDMoEMicroWavesOneRow(
+                            ssd_split.pending_misses,
+                            std::span<const int>(selected_experts.data(), static_cast<size_t>(top_k)),
+                            std::span<const float>(selected_weights.data(), static_cast<size_t>(top_k)),
+                            published_router_q8, routed_gate_ptr, routed_up_ptr,
+                            routed_swiglu_q8_ptr, routed_swiglu_q8_count,
+                            routed_down_ptr, routed_out, shared_out_ptr, combined_out,
+                            shared_gate_scalar, routed_splitk_ptr, routed_splitk_cap,
+                            d_model, decl_.routed->expert_intermediate, isa))
+                    {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                }
+            }
 
             if (!already_in_team || omp_get_thread_num() == 0)
             {
@@ -6278,6 +6311,8 @@ namespace
         CPUMoEKernel *team_cpu_moe_kernel_ = nullptr;
         std::array<int, kDeviceMoEMaxTopK> team_selected_experts_{};
         std::array<float, kDeviceMoEMaxTopK> team_selected_weights_{};
+        std::array<float, kDeviceMoEMaxTopK> team_selected_owned_weights_{};
+        int team_selected_local_k_ = 0;
         const Q8_1Block *team_published_router_q8_ = nullptr;
         float team_shared_gate_scalar_ = 0.0f;
         CPUNativeQuantisedGemmKernel::StandaloneMoEOneRowPlan team_routed_plan_{};
@@ -6312,6 +6347,8 @@ namespace
             bool all_ok = true;
             for (size_t e = 0; e < nexp; ++e)
             {
+                if (has_partial_expert_mask_ && !routed_expert_mask_[e])
+                    continue;
                 if (!routed_gate_native_[e] || !routed_up_native_[e] || !routed_down_native_[e])
                 {
                     all_ok = false;
@@ -6350,29 +6387,28 @@ namespace
             if (all_ok && nexp > 0)
             {
                 auto sameMeta = [](const CachedRowEntry &a, const CachedRowEntry &b) noexcept {
-                    return a.tile == b.tile &&
-                           a.part_range == b.part_range &&
-                           a.blocks == b.blocks &&
-                           a.partitions == b.partitions &&
-                           a.isa == b.isa &&
+                    return a.tile == b.tile && a.part_range == b.part_range && a.blocks == b.blocks &&
+                           a.partitions == b.partitions && a.isa == b.isa &&
                            std::memcmp(&a.lut, &b.lut, sizeof(a.lut)) == 0;
                 };
-                bool uniform = true;
-                for (size_t e = 1; e < nexp; ++e)
+                size_t first_owned = nexp;
+                for (size_t e = 0; e < nexp; ++e)
+                    if (!has_partial_expert_mask_ || routed_expert_mask_[e]) { first_owned = e; break; }
+                bool uniform = (first_owned < nexp);
+                for (size_t e = first_owned + 1; uniform && e < nexp; ++e)
                 {
-                    if (!sameMeta(cached_gate_entries_[0], cached_gate_entries_[e]) ||
-                        !sameMeta(cached_up_entries_[0], cached_up_entries_[e]) ||
-                        !sameMeta(cached_down_entries_[0], cached_down_entries_[e]))
-                    {
+                    if (has_partial_expert_mask_ && !routed_expert_mask_[e])
+                        continue;
+                    if (!sameMeta(cached_gate_entries_[first_owned], cached_gate_entries_[e]) ||
+                        !sameMeta(cached_up_entries_[first_owned], cached_up_entries_[e]) ||
+                        !sameMeta(cached_down_entries_[first_owned], cached_down_entries_[e]))
                         uniform = false;
-                        break;
-                    }
                 }
                 if (uniform)
                 {
-                    cached_uniform_gate_tmpl_ = cached_gate_entries_[0];
-                    cached_uniform_up_tmpl_ = cached_up_entries_[0];
-                    cached_uniform_down_tmpl_ = cached_down_entries_[0];
+                    cached_uniform_gate_tmpl_ = cached_gate_entries_[first_owned];
+                    cached_uniform_up_tmpl_ = cached_up_entries_[first_owned];
+                    cached_uniform_down_tmpl_ = cached_down_entries_[first_owned];
                     cached_uniform_entries_valid_ = true;
                 }
             }
@@ -6402,6 +6438,11 @@ namespace
         AlignedVector<float> shared_up_buf_;
         AlignedVector<float> shared_swiglu_fp32_;
         CPUMegakernelFFNRoutedLayout routed_scratch_layout_{};
+        std::vector<bool> routed_expert_mask_;
+        bool has_partial_expert_mask_ = false;
+        std::shared_ptr<MoEOverlayParticipantResidency> cpu_apportioned_endpoint_;
+        MoEOverlayParticipantBankLease cpu_apportioned_retained_lease_;
+        uint64_t cpu_apportioned_epoch_ = 0;
         std::vector<CPUNativeQuantisedGemmKernel *> routed_gate_native_;
         std::vector<CPUNativeQuantisedGemmKernel *> routed_up_native_;
         std::vector<CPUNativeQuantisedGemmKernel *> routed_down_native_;
@@ -6426,6 +6467,7 @@ namespace
         int cached_moe_workers_ = 0;
         ISALevel cached_moe_isa_ = ISALevel::Scalar;
         bool cached_moe_valid_ = false;
+        bool ssd_routed_ = false;
         size_t required_partials_floats_ = 0;
         size_t max_rounded_a_floats_ = 0;
         AlignedVector<std::byte> fallback_routed_scratch_;
@@ -6773,7 +6815,13 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
     using Primitive = Qwen4ExpPrimitiveStage;
     const std::string router_name = layerPrefix + "moe_routing";
     const std::string shared_name = layerPrefix + "shared_expert_ffn";
-    const std::string routed_name = layerPrefix + "moe_expert_ffn";
+    std::string routed_name = layerPrefix + "moe_expert_ffn";
+    if (!graph.getNode(routed_name))
+    {
+        const std::string overlay_fast_name = layerPrefix + "moe_expert_ffn_overlay_fast";
+        if (graph.getNode(overlay_fast_name))
+            routed_name = overlay_fast_name;
+    }
     const std::string gate_name = layerPrefix + "shared_expert_gate";
 
     const auto *router_node = graph.getNode(router_name);
@@ -6851,25 +6899,39 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
             [&](const std::string &dep) {
                 return dep == read_name || dep == router_name || dep == shared_name || dep == routed_name;
             });
-        const bool all_experts_local_native =
+        const bool expert_mask_ok =
+            rp.expert_mask.empty() || rp.expert_mask.size() == static_cast<size_t>(rt.num_experts);
+        const bool has_partial_mask =
+            !rp.expert_mask.empty() &&
+            std::any_of(rp.expert_mask.begin(), rp.expert_mask.end(), [](bool v) { return !v; });
+        const bool common_routed_ok =
             rp.device_id == rt.device_id && rp.seq_len == 1 && rp.d_model == rt.d_model &&
             rp.num_experts == rt.num_experts && rp.top_k == rt.top_k &&
             rp.input == rt.input && rp.output != nullptr &&
             rp.canonical_route_contributions == nullptr &&
             (rp.local_expert_count == -1 || rp.local_expert_count == rt.num_experts) &&
-            rp.expert_mask.empty() && rp.replica_set.num_replicated == 0 &&
+            expert_mask_ok && rp.replica_set.num_replicated == 0 &&
             !rp.force_decode_equivalent_verifier_prefill &&
+            CPUNativeQuantisedGemmKernel::supportsStandaloneMoEOneRowInTeam(
+                rp.d_model, rp.expert_intermediate, static_cast<size_t>(rt.top_k));
+        bool all_experts_local_native =
+            common_routed_ok &&
             rp.prepared_gate_gemm.size() == static_cast<size_t>(rt.num_experts) &&
             rp.prepared_up_gemm.size() == static_cast<size_t>(rt.num_experts) &&
-            rp.prepared_down_gemm.size() == static_cast<size_t>(rt.num_experts) &&
-            CPUNativeQuantisedGemmKernel::supportsStandaloneMoEOneRowInTeam(
-                rp.d_model, rp.expert_intermediate, static_cast<size_t>(rt.top_k)) &&
-            std::all_of(rp.prepared_gate_gemm.begin(), rp.prepared_gate_gemm.end(),
-                [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; }) &&
-            std::all_of(rp.prepared_up_gemm.begin(), rp.prepared_up_gemm.end(),
-                [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; }) &&
-            std::all_of(rp.prepared_down_gemm.begin(), rp.prepared_down_gemm.end(),
-                [](ITensorGemm *e) { return dynamic_cast<CPUNativeQuantisedGemmKernel *>(e) != nullptr; });
+            rp.prepared_down_gemm.size() == static_cast<size_t>(rt.num_experts);
+        for (size_t e = 0; all_experts_local_native && e < static_cast<size_t>(rt.num_experts); ++e)
+        {
+            if (has_partial_mask && !rp.expert_mask[e])
+                continue;
+            all_experts_local_native =
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(rp.prepared_gate_gemm[e]) != nullptr &&
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(rp.prepared_up_gemm[e]) != nullptr &&
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(rp.prepared_down_gemm[e]) != nullptr;
+        }
+        const bool ssd_routed_local_native =
+            common_routed_ok && !has_partial_mask && !rp.cpu_apportioned_residency_endpoint &&
+            cpu::qwen4exp_moe::isSSDRoutedLayerNativeQuantised(rp.cpu_expert_storage_cache.get(), rp.layer_idx) &&
+            rp.cpu_expert_storage_cache->maxBatchPinSlots(rp.layer_idx) >= static_cast<size_t>(rt.top_k);
         const bool gate_ok =
             gp.device_id == rt.device_id && gp.seq_len == 1 && gp.d_model == rt.d_model &&
             gp.execution_role == SharedExpertGateStage::ExecutionRole::ReplicatedOwner &&
@@ -6877,7 +6939,7 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
             gp.shared_output == sh.output && gp.routed_residual == rp.output &&
             gp.combined_output != nullptr;
 
-        if (routed_deps_ok && gate_deps_ok && all_experts_local_native && gate_ok)
+        if (routed_deps_ok && gate_deps_ok && (all_experts_local_native || ssd_routed_local_native) && gate_ok)
         {
             // The fused one-row plan evaluates plain SwiGLU after the Qwen4Exp
             // low-rank HC mixer; no model using that mixer declares an operand limit.

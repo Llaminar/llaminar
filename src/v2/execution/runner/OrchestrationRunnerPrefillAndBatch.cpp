@@ -75,6 +75,12 @@ namespace llaminar2
         for (const auto &binding : moe_pipeline_stage_bindings_)
             if (const auto &owner = binding->owners().host_maintenance; owner)
                 owner->notify({.phase = phase, .completed_logical_tokens = completed_logical_tokens});
+        if (phase == MoEOverlayInferenceProgressPhase::Prefill)
+        {
+            // The transaction layer may have reported the chunks of this prompt one by one.
+            const auto reported = host_retired_prefill_tokens_.exchange(0u, std::memory_order_acq_rel);
+            completed_logical_tokens -= std::min(completed_logical_tokens, reported);
+        }
         if (!moe_expert_overlay_maintenance_service_ ||
             completed_logical_tokens == 0u)
         {
@@ -120,17 +126,27 @@ namespace llaminar2
          * root-authoritative schedule at the minimum admitted capacity, so the
          * request hot path only reads that typed contract.
          */
-        const auto buckets = overlay_schedule.enabled()
+        auto buckets = overlay_schedule.enabled()
                                  ? overlay_schedule.bucket_rows
                                  : rawPrefillGraphBucketsForResidentCapacity(
                                        exec.prefill_graph_bucket_sizes,
                                        plan_.runtime.resident_graph_rows,
                                        exec.prefill_graph_min_seq);
+        if (plan_.primary_device.isCPU() && buckets.empty() &&
+            plan_.runtime.resident_graph_rows > 0)
+        {
+            buckets = prefillGraphBucketSizes(plan_.runtime.resident_graph_rows);
+        }
         const bool long_bucketed_prefill =
             exec.gpu_graphs &&
             exec.prefill_graph_buckets &&
             !buckets.empty() &&
             token_count > buckets.back();
+        const bool cpu_exceeds_activation_capacity =
+            plan_.primary_device.isCPU() &&
+            plan_.runtime.resident_graph_rows > 0 &&
+            token_count > plan_.runtime.resident_graph_rows &&
+            !buckets.empty();
         const bool overlay_scheduled_prefill =
             exec.gpu_graphs && exec.prefill_graph_buckets &&
             overlay_schedule.enabled() && !buckets.empty() &&
@@ -138,6 +154,74 @@ namespace llaminar2
         const bool native_captured_prefill =
             local_executes_physical_buckets && exec.gpu_graphs &&
             exec.prefill_graph_buckets && !buckets.empty();
+
+        const auto safeClusterInventory = [&]() -> std::shared_ptr<const ClusterInventory> {
+            if (!mpi_ctx_ || mpi_ctx_->communicator() == MPI_COMM_NULL)
+                return nullptr;
+            try
+            {
+                return mpi_ctx_->clusterInventory();
+            }
+            catch (const std::logic_error &)
+            {
+                return nullptr;
+            }
+        };
+        const std::shared_ptr<const ClusterInventory> cross_host_tp_inventory =
+            (plan_.primary_device.isCPU() &&
+             plan_.usesGlobalTP() &&
+             !plan_.usesPipelineParallel() &&
+             prompt_atomic_spans_.empty())
+                ? safeClusterInventory()
+                : nullptr;
+        const bool cross_host_cpu_tp =
+            cross_host_tp_inventory &&
+            cross_host_tp_inventory->node_count > 1;
+        const int cross_host_tp_world =
+            cross_host_tp_inventory ? cross_host_tp_inventory->world_size : 0;
+        // UPIBackend::exchangeSmallRankPipelinedBytes pipelines 2..4 rank TCP transfers in 1 MiB
+        // full-duplex fragments, avoiding TCP window stalls without multiplying MoE expert reloads.
+        const bool cross_host_tp_pipelined_p2p = (cross_host_tp_world >= 2 && cross_host_tp_world <= 4);
+        const std::size_t cross_host_tp_wire_bytes =
+            (config_.tp_allreduce_precision_override == "fp16" ||
+             config_.tp_allreduce_precision_override == "bf16")
+                ? sizeof(std::uint16_t)
+                : sizeof(float);
+        const int cross_host_cpu_tp_chunk =
+            (cross_host_cpu_tp && !buckets.empty() && planning_model_metadata_)
+                ? resolveCrossHostCPUTPPrefillChunkRealTokens(
+                      planning_model_metadata_->memoryProfile().d_model,
+                      buckets,
+                      token_count,
+                      (plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()) ||
+                      (model_ctx_ && model_ctx_->architecture() == kDeepSeekV4Architecture &&
+                       deepseek4::requiresExactMappedWidths(config_.moe_routed_expert_plan.get()))
+                          ? PrefillChunkWidthPolicy::ExactRetained
+                          : PrefillChunkWidthPolicy::RetainedPadding,
+                      cross_host_tp_wire_bytes,
+                      cross_host_tp_pipelined_p2p)
+                : 0;
+        const bool all_pp_stages_cpu = [&]() -> bool {
+            if (!plan_.usesPipelineParallel())
+                return false;
+            if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
+            {
+                const auto &stages = global->topology().stages;
+                if (stages.size() < 2u)
+                    return false;
+                return std::all_of(stages.begin(), stages.end(), [](const auto &stage) {
+                    return !stage.devices.empty() &&
+                           std::all_of(stage.devices.begin(), stage.devices.end(),
+                                       [](const auto &member) { return !member.toLocalDeviceId().is_gpu(); });
+                });
+            }
+            return plan_.primary_device.isCPU() && plan_.local_pp_layer_boundaries.size() >= 3u;
+        }();
+        const bool hosted_cpu_pp_chunked =
+            all_pp_stages_cpu &&
+            token_count >= 128 &&
+            !buckets.empty() &&
+            prompt_atomic_spans_.empty();
 
         /*
          * A native serving family is captured with a device-resident chunk
@@ -149,8 +233,9 @@ namespace llaminar2
          * independently choose the same bucket without the immutable
          * materializer binding, so setup executables could never match runtime.
          */
-        if (long_bucketed_prefill || overlay_scheduled_prefill ||
-            native_captured_prefill)
+        if (long_bucketed_prefill || cpu_exceeds_activation_capacity ||
+            overlay_scheduled_prefill || native_captured_prefill ||
+            cross_host_cpu_tp_chunk > 0 || hosted_cpu_pp_chunked)
         {
             if (!runner_->supportsPrefillChunkSchedule(token_count))
             {
@@ -175,6 +260,8 @@ namespace llaminar2
             // Model-declared atomic spans (image blocks) of this request.
             policy.atomic_spans = prompt_atomic_spans_;
             std::vector<int> pp_stage_layers;
+            std::vector<double> pp_stage_compute_weights;
+            bool hosted_cpu_pp = false;
             if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
             {
                 if (global->originalRankPipelineReady())
@@ -184,6 +271,48 @@ namespace llaminar2
                     for (const auto &stage : stages)
                         pp_stage_layers.push_back(stage.layerCount());
                 }
+                else if (all_pp_stages_cpu &&
+                         !global->requiresOriginalRankGPUTransport() &&
+                         global->topology().stages.size() >= 2u)
+                {
+                    hosted_cpu_pp = true;
+                    const auto &stages = global->topology().stages;
+                    pp_stage_layers.reserve(stages.size());
+                    const auto inv = safeClusterInventory();
+                    auto rank_cores = [&](int rank_id) -> double {
+                        if (!inv) return 0.0;
+                        for (const auto &r : inv->ranks)
+                            if (r.rank == rank_id && r.cpu_cores > 0)
+                                return static_cast<double>(r.cpu_cores);
+                        return 0.0;
+                    };
+                    bool all_weights_valid = (inv != nullptr);
+                    if (all_weights_valid)
+                        pp_stage_compute_weights.reserve(stages.size());
+                    for (const auto &stage : stages)
+                    {
+                        pp_stage_layers.push_back(stage.layerCount());
+                        if (all_weights_valid)
+                        {
+                            double w = 0.0;
+                            if (stage.is_global_tp && !stage.participating_ranks.empty())
+                            {
+                                for (const int r : stage.participating_ranks)
+                                    w += rank_cores(r);
+                            }
+                            else if (stage.owning_rank >= 0)
+                            {
+                                w = rank_cores(stage.owning_rank);
+                            }
+                            if (w > 0.0)
+                                pp_stage_compute_weights.push_back(w);
+                            else
+                                all_weights_valid = false;
+                        }
+                    }
+                    if (!all_weights_valid)
+                        pp_stage_compute_weights.clear();
+                }
             }
             else if (plan_.local_pp_layer_boundaries.size() >= 3u)
             {
@@ -192,8 +321,31 @@ namespace llaminar2
                 for (std::size_t i = 0; i + 1u < bounds.size(); ++i)
                     pp_stage_layers.push_back(bounds[i + 1u] - bounds[i]);
             }
-            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
-                pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
+            if (hosted_cpu_pp &&
+                policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
+                policy.fixed_chunk_real_tokens == 0 &&
+                policy.adaptive_max_chunk_real_tokens == 0 &&
+                policy.atomic_spans.empty())
+            {
+                const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+                    pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy,
+                    pp_stage_compute_weights);
+                if (balanced_chunk > 0)
+                    policy.fixed_chunk_real_tokens = balanced_chunk;
+            }
+            else if (cross_host_cpu_tp_chunk > 0 &&
+                     policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
+                     policy.fixed_chunk_real_tokens == 0 &&
+                     policy.adaptive_max_chunk_real_tokens == 0 &&
+                     policy.atomic_spans.empty())
+            {
+                policy.fixed_chunk_real_tokens = cross_host_cpu_tp_chunk;
+            }
+            else
+            {
+                policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                    pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
+            }
 
             PrefillChunkSchedule chunk_schedule = planPrefillChunkSchedule(policy);
             if (!chunk_schedule)
@@ -769,14 +921,18 @@ namespace llaminar2
             original_pipeline && original_pipeline->originalRankPipelineReady();
         if (coordinates_original_pipeline_prefix && !mpi_ctx_)
             return setError("Original pipeline prefix admission has no original MPI context");
+        const bool runner_supports_mtp_decode =
+            runner_ && runner_->mtpDecodeUnsupportedReason().empty();
         const bool owns_mtp_continuation_authority =
             active_mtp.enabled &&
+            runner_supports_mtp_decode &&
             mtp_participation != MTPRankParticipation::ExpertTransactionFollower &&
             mtp_participation != MTPRankParticipation::OriginalPipelineFollower;
         const bool prefix_cache_enabled =
             plan_prefix.enabled || config_prefix.enabled;
         const bool mtp_full_hit_requires_terminal_hidden =
             active_mtp.enabled &&
+            runner_supports_mtp_decode &&
             active_mtp.require_terminal_hidden_for_full_hit;
         prefix_request_summary_ = {};
         prefix_request_summary_.enabled = prefix_cache_enabled;
@@ -955,6 +1111,7 @@ namespace llaminar2
                 prefix_request_summary_.admission_placement_epochs =
                     coordinated_hit.placement_epochs;
                 if (active_mtp.enabled &&
+                    runner_supports_mtp_decode &&
                     coordinated_hit.requires_terminal_hidden &&
                     matched_tokens > 0 &&
                     matched_tokens < static_cast<int>(prompt_tokens.size()) &&

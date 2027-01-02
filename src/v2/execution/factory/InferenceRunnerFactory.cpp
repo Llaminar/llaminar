@@ -32,6 +32,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -2728,21 +2729,39 @@ namespace llaminar2
         }
 
         // This unchanged GlobalTP family has no complete local endpoint vector.
-        // QueryInterval is only admitted by the exact local-owner construction.
-        // Never reinterpret its CPU placeholders as actual GPU membership.
-        if((retained_assignment && retained_assignment->kvHeadCoveragePolicy()==KVHeadCoveragePolicy::QueryInterval) ||
+        // QueryInterval is only admitted by the exact local-owner construction,
+        // except for DeepSeek-V4 CPU Global TP whose retained assignment is
+        // already bound by DeepSeekV4TensorParallelGeometry::bindParticipants
+        // over CPU endpoints (replicated single MQA latent + whole-group Q).
+        const bool deepseek_v4_cpu_global_tp =
+            graph_config.deepseek_v4 && graph_config.default_device.is_cpu() &&
+            retained_assignment && retained_assignment->worldSize() == degree &&
+            retained_assignment->validate() &&
+            retained_assignment->forRank(device_idx).device.is_cpu();
+        if(!deepseek_v4_cpu_global_tp &&
+           ((retained_assignment && retained_assignment->kvHeadCoveragePolicy()==KVHeadCoveragePolicy::QueryInterval) ||
             (graph_config.tp_source_declaration &&
-             graph_config.tp_source_declaration->coverage()==KVHeadCoveragePolicy::QueryInterval))
+             graph_config.tp_source_declaration->coverage()==KVHeadCoveragePolicy::QueryInterval)))
             throw std::invalid_argument("QueryInterval cannot be rebound through GlobalTP placeholder membership");
         // Equal split: build a TensorParallelConfig based on domain degree
         std::vector<DeviceId> dummy_devices(degree, DeviceId::cpu());
-        auto tp_config = TensorParallelConfig::equalSplit(
-            degree,
-            graph_config.n_heads,
-            graph_config.n_kv_heads,
-            graph_config.d_ff,
-            graph_config.vocab_size,
-            dummy_devices);
+        auto tp_config = [&]() {
+            if (graph_config.deepseek_v4)
+            {
+                if (retained_assignment && retained_assignment->worldSize() == degree && retained_assignment->validate())
+                    return *retained_assignment;
+                const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_config.deepseek_v4);
+                return DeepSeekV4TensorParallelGeometry::partition(geom, degree)
+                    .bindParticipants(dummy_devices, graph_config.d_ff, graph_config.vocab_size);
+            }
+            return TensorParallelConfig::equalSplit(
+                degree,
+                graph_config.n_heads,
+                graph_config.n_kv_heads,
+                graph_config.d_ff,
+                graph_config.vocab_size,
+                dummy_devices);
+        }();
         const auto &assignment = tp_config.forRank(device_idx);
 
         graph_config.tp_config = std::make_shared<TensorParallelConfig>(tp_config);
@@ -3005,7 +3024,13 @@ namespace llaminar2
         const TensorParallelConfig *tp_config,
         int current_rank)
     {
-        if(tp_config->kvHeadCoveragePolicy()==KVHeadCoveragePolicy::QueryInterval)
+        const bool deepseek_v4_cpu_global_tp =
+            graph_config.deepseek_v4 && graph_config.default_device.is_cpu() &&
+            tp_config->validate() &&
+            current_rank >= 0 && current_rank < tp_config->worldSize() &&
+            tp_config->forRank(current_rank).device.is_cpu();
+        if(!deepseek_v4_cpu_global_tp &&
+           tp_config->kvHeadCoveragePolicy()==KVHeadCoveragePolicy::QueryInterval)
             throw std::invalid_argument("QueryInterval requires an authenticated rank-local GPU participant context");
         const DeviceShardingAssignment &assignment = tp_config->forRank(current_rank);
 
@@ -3060,13 +3085,21 @@ namespace llaminar2
         const int world_size = mpi_ctx->world_size();
 
         std::vector<DeviceId> devices(world_size, graph_config.default_device);
-        auto tp_config = TensorParallelConfig::equalSplit(
-            world_size,
-            graph_config.n_heads,
-            graph_config.n_kv_heads,
-            graph_config.d_ff,
-            graph_config.vocab_size,
-            devices);
+        auto tp_config = [&]() {
+            if (graph_config.deepseek_v4)
+            {
+                const auto geom = DeepSeekV4MemoryGeometry::fromConfig(*graph_config.deepseek_v4);
+                return DeepSeekV4TensorParallelGeometry::partition(geom, world_size)
+                    .bindParticipants(devices, graph_config.d_ff, graph_config.vocab_size);
+            }
+            return TensorParallelConfig::equalSplit(
+                world_size,
+                graph_config.n_heads,
+                graph_config.n_kv_heads,
+                graph_config.d_ff,
+                graph_config.vocab_size,
+                devices);
+        }();
         const auto &assignment = tp_config.forRank(current_rank);
 
         graph_config.tp_config = std::make_shared<TensorParallelConfig>(tp_config);
@@ -3082,8 +3115,8 @@ namespace llaminar2
                   << ", local_n_kv_heads=" << graph_config.local_n_kv_heads << "/" << graph_config.n_kv_heads
                   << " (rank " << current_rank << "/" << world_size << ")");
 
-        // FFN dimension (equal split)
-        if (graph_config.d_ff % world_size != 0)
+        // FFN dimension (equal split; DeepSeek-V4 uses whole-group/block-aligned assignments)
+        if (!graph_config.deepseek_v4 && graph_config.d_ff % world_size != 0)
         {
             LOG_ERROR("[InferenceRunner] d_ff (" << graph_config.d_ff
                                                  << ") not divisible by world_size (" << world_size << ")");
@@ -3096,8 +3129,8 @@ namespace llaminar2
                   << "d_ff_local=" << graph_config.d_ff_local << "/" << graph_config.d_ff
                   << " (rank " << current_rank << "/" << world_size << ")");
 
-        // Vocab/LM head (equal split)
-        if (graph_config.vocab_size % world_size != 0)
+        // Vocab/LM head (equal split; DeepSeek-V4 allows remainder vocab shards)
+        if (!graph_config.deepseek_v4 && graph_config.vocab_size % world_size != 0)
         {
             LOG_ERROR("[InferenceRunner] vocab_size (" << graph_config.vocab_size
                                                        << ") not divisible by world_size (" << world_size << ")");
@@ -3446,24 +3479,24 @@ namespace llaminar2
             const auto *dense_domain = findDenseMoEDomain(
                 overlay_plan,
                 overlay_plan.effectiveBaseModelDomain());
-            const bool node_local_dense_tp =
+            const bool cross_rank_dense_tp =
                 dense_domain &&
-                dense_domain->scope ==
-                    ExecutionDomainScope::NODE_LOCAL &&
+                (dense_domain->scope == ExecutionDomainScope::NODE_LOCAL ||
+                 dense_domain->scope == ExecutionDomainScope::GLOBAL) &&
                 overlay_plan.continuation_domain_spec
                         .effectiveDensePolicy() ==
                     DenseParallelPolicy::TensorParallel &&
                 static_cast<int>(dense_domain->ranks.size()) ==
                     mpi_ctx->world_size();
-            if (!node_local_dense_tp)
+            if (!cross_rank_dense_tp)
             {
                 LOG_ERROR(
                     "[InferenceRunner] A participant-local ExpertOverlay dense "
                     "graph requires a rank-local graph MPI context. Publish "
                     "cross-rank sparse collectives through "
                     "moe_expert_overlay_mpi_ctx. The only multi-rank dense "
-                    "exception is an explicit NodeTP continuation domain "
-                    "covering this communicator.");
+                    "exception is an explicit NodeTP or GlobalTP continuation "
+                    "domain covering this communicator.");
                 return nullptr;
             }
 
@@ -3589,6 +3622,11 @@ namespace llaminar2
         {
             graph_config.n_layers = config.pp_stage_config->layerCount();
             graph_config.pp_layer_offset = config.pp_stage_config->first_layer;
+            if (graph_config.moe.num_experts > 0)
+            {
+                graph_config.moe.decode_histogram_token_boundary_layer =
+                    graph_config.pp_layer_offset + graph_config.n_layers - 1;
+            }
             LOG_DEBUG("[InferenceRunner] PP stage graph config: layers=["
                       << config.pp_stage_config->first_layer << ", "
                       << config.pp_stage_config->last_layer << ")"
@@ -3672,7 +3710,9 @@ namespace llaminar2
         // Another participant may republish the same logical assignment while
         // this builder validates it. Keep its physical owner through construction.
         const auto tp_config_owner = weight_mgr ? weight_mgr->tensorParallelConfig() : nullptr;
-        const TensorParallelConfig *tp_config = tp_config_owner.get();
+        const TensorParallelConfig *tp_config = tp_config_owner
+                                                    ? tp_config_owner.get()
+                                                    : config.retained_tp_assignment.get();
 
         if (config.pp_stage_config && (!tp_ctx || tp_ctx->degree()==1) &&
             (!mpi_ctx || mpi_ctx->world_size()==1))
@@ -4652,6 +4692,11 @@ namespace llaminar2
         {
             graph_config.n_layers = config.pp_stage_config->layerCount();
             graph_config.pp_layer_offset = config.pp_stage_config->first_layer;
+            if (graph_config.moe.num_experts > 0)
+            {
+                graph_config.moe.decode_histogram_token_boundary_layer =
+                    graph_config.pp_layer_offset + graph_config.n_layers - 1;
+            }
         }
 
         // Check for TP configuration (LOCAL or GLOBAL)
@@ -4667,6 +4712,8 @@ namespace llaminar2
         const auto prepared_owner=std::dynamic_pointer_cast<ModelContext>(model_ctx);
         const auto prepared_assignment=prepared_owner && prepared_owner->concreteWeightManager()
             ?prepared_owner->concreteWeightManager()->tensorParallelConfig():nullptr;
+        const TensorParallelConfig *effective_tp_assignment =
+            prepared_assignment ? prepared_assignment.get() : config.retained_tp_assignment.get();
         if (local_tp_ctx && local_tp_ctx->degree() > 1 && !graph_config.dense_tp_enabled)
         {
             if (!bindLocalTPContextWithoutDenseSharding(graph_config, local_tp_ctx, tp_device_idx))
@@ -4676,7 +4723,7 @@ namespace llaminar2
         }
         else if (local_tp_ctx && local_tp_ctx->degree() > 1)
         {
-            if (!applyLocalTPAssignment(graph_config, local_tp_ctx, tp_device_idx,prepared_assignment.get(),
+            if (!applyLocalTPAssignment(graph_config, local_tp_ctx, tp_device_idx,effective_tp_assignment,
                     TPAssignmentConstruction::InitialDeclarationBeforeMaterialization,
                     mainTPPlacement(graph_config, config.moe_routed_expert_plan.get()),
                     *model_ctx))
@@ -4688,7 +4735,7 @@ namespace llaminar2
         {
             // Injected global TP context (from DomainCommunicatorRegistry or test)
             // — apply equal-split assignment without auto-creating a world context.
-            if (!applyGlobalTPContextAssignment(graph_config, injected_global_tp_ctx, tp_device_idx,prepared_assignment.get()))
+            if (!applyGlobalTPContextAssignment(graph_config, injected_global_tp_ctx, tp_device_idx,effective_tp_assignment))
             {
                 return nullptr;
             }

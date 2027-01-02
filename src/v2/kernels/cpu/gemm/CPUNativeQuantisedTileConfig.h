@@ -620,4 +620,49 @@ namespace llaminar2::cpu::native_quantised
         return config;
     }
 
+    /**
+     * @brief Smooth 2D (`row_bands * total_full_chunks`) prefill work distribution across workers.
+     *
+     * When `base_bands * total_full_chunks` is small and not divisible by `workers`
+     * (e.g., QFN Gate/Up N=640 -> 10 chunks across 4 cores = 3/3/2/2 = 83.3% load balance),
+     * increasing `row_bands` up to `min(max_balance_bands, m / balance_min_band)` balances
+     * per-worker tasks whenever it cuts max-worker load by at least 8% while keeping each
+     * band large enough for full microkernel tiles.
+     */
+    [[nodiscard]] inline int selectBalancedPrefillRowBands(
+        int total_full_chunks,
+        int workers,
+        int m,
+        int base_bands,
+        int min_band,
+        int balance_min_band,
+        int max_balance_bands = 4) noexcept
+    {
+        if (total_full_chunks <= 0)
+            return 1;
+        const int max_by_rows = std::max(1, m / std::max(1, min_band));
+        int best = std::clamp(base_bands, 1, max_by_rows);
+        if (workers <= 1)
+            return best;
+        const int max_bal = std::min(max_balance_bands, std::max(1, m / std::max(1, balance_min_band)));
+        const int base_tasks = best * total_full_chunks;
+        if (best >= max_bal || (base_tasks % workers) == 0 || base_tasks >= workers * 6)
+            return best;
+        int best_max = (base_tasks + workers - 1) / workers;
+        for (int cand = best + 1; cand <= max_bal; ++cand)
+        {
+            const int tasks = cand * total_full_chunks;
+            const int cand_max = (tasks + workers - 1) / workers;
+            if (static_cast<std::int64_t>(cand_max) * best * 100 <=
+                static_cast<std::int64_t>(best_max) * cand * 92)
+            {
+                best = cand;
+                best_max = cand_max;
+                if ((tasks % workers) == 0)
+                    break;
+            }
+        }
+        return best;
+    }
+
 } // namespace llaminar2::cpu::native_quantised

@@ -562,17 +562,15 @@ namespace llaminar2
     {
         if (!stream || !commands || !completions || !cursors || !capacity ||
             !maximum_bytes ||
-            (run != MappedTransferServiceRun::CapturedInterval &&
+            (!mappedTransferServiceIsCaptured(run) &&
              run != MappedTransferServiceRun::FinitePass) ||
-            (run == MappedTransferServiceRun::CapturedInterval && !wake) ||
+            !wake ||
             cudaPeekAtLastError() != cudaSuccess)
             return false;
         // Four independent 64-lane unit groups expose enough outstanding reads
         // for mapped-host upload without adding service CTAs/SMs. Native repack
         // launches still use one unit per CTA and the exact same arithmetic.
-        const auto blocks = run == MappedTransferServiceRun::CapturedInterval
-            ? kMappedTransferCapturedServiceBlocks : static_cast<unsigned>(capacity < 4u ? capacity : 4u);
-        mappedTransferServiceKernel<CUDAQueuedTransferPayload><<<blocks, 256u, 0u,
+        mappedTransferServiceKernel<CUDAQueuedTransferPayload><<<kMappedTransferServiceBlocks, 256u, 0u,
             reinterpret_cast<cudaStream_t>(stream)>>>(
                 commands, completions, cursors, capacity, maximum_bytes, wake, run);
         return cudaGetLastError() == cudaSuccess;

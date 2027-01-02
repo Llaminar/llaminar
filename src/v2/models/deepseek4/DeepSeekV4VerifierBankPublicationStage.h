@@ -91,6 +91,9 @@ public:
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override { return GraphLaunchPreparationPolicy::CaptureOnly; }
     /** @brief Publish the accepted original input prefix on the actual owner. */
     bool execute(IDeviceContext *context) override;
+    /** @return CPU accepted-bank publication is a single-threaded memcpy pass inside the retained team. */
+    CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+    { return device().is_cpu() ? CPURetainedTeamMode::MasterSingle : CPURetainedTeamMode::None; }
     /** @return Existing typed speculative state-publication lane. */
     ComputeStageType type() const override { return ComputeStageType::MTP_SPEC_STATE_PUBLICATION; }
     /** @return Distinct profiler name for the target bank edge. */

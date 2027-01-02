@@ -2145,8 +2145,8 @@ struct ServingGeometry
         int max_window_size = static_cast<int>(
             moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens);
         float window_growth_factor = 1.5f;
-        uint64_t migration_payoff_horizon_tokens =
-            moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens;
+        /** Tokens over which a move must pay off; 0 derives them from completed inference steps. */
+        uint64_t migration_payoff_horizon_tokens = 0u;
         uint32_t migration_transfer_slots =
             moe_rebalance_policy::kDefaultMigrationTransferSlots;
         std::optional<uint32_t> migration_execution_streams;

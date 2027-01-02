@@ -115,7 +115,9 @@ namespace llaminar2
             for(const auto& domain:plan.domains)
                 if(domain.routed_compute_policy==RoutedExpertComputePolicy::TensorSharded && !domain.participants.empty() &&
                    (domain.participants.size()>1 || domain.participants.front().isGPU()) &&
-                   (domain.scope != (domain.participants.front().isCPU() ? ExecutionDomainScope::NODE_LOCAL : ExecutionDomainScope::RANK_LOCAL) ||
+                   ((domain.participants.front().isCPU()
+                        ? (domain.scope != ExecutionDomainScope::NODE_LOCAL && domain.scope != ExecutionDomainScope::GLOBAL)
+                        : (domain.scope != ExecutionDomainScope::RANK_LOCAL)) ||
                     domain.routed_phase_policy!=RoutedExpertPhasePolicy::Uniform ||
                     domain.routed_decode_assignment_policy!=RoutedExpertAssignmentPolicy::StaticOwner ||
                     domain.routed_prefill_assignment_policy!=RoutedExpertAssignmentPolicy::StaticOwner))
@@ -2140,6 +2142,11 @@ namespace llaminar2
             migration_cost_rows; ///< Dense source/destination complete-target slots, not physical participant IDs.
         std::optional<PlacementDemandForecast> forecast;
         std::vector<uint64_t> last_moved_generation;
+        std::array<MoEOverlayServiceTimeScale, kExpertHistogramProductionSourceCount> service_scale; ///< Real per predicted time.
+        std::array<uint64_t, kExpertHistogramProductionSourceCount> scaled_steps{};       ///< Last measurement that entered it,
+        std::array<uint64_t, kExpertHistogramProductionSourceCount> scaled_step_tokens{}; ///< and its step size.
+        MoEOverlayDemandHistory demand_history; ///< Shows how long a demand has lasted.
+        uint64_t scaled_generation = 0; ///< Last demand window that the two members above have seen.
 
         /** @param target Actual whole/cohort word. @return Checked internal execution-vertex index. */
         size_t targetIndex(MoEOverlayRouteTarget target) const {

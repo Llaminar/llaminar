@@ -2,9 +2,9 @@
 
 - **Issue:** [#171](https://github.com/Llaminar/llaminar/issues/171)
 - **Model:** DeepSeek-V4-Flash-Vision-Exp, UD-Q8_K_XL, text only. Two H100 NVL and two sockets Xeon Gold 6530
-- **Current `master`:** `e8fa8551d` (2027-01-02, contains #157, #161 and #162). Without step 1a it cannot start this placement (fact 9)
+- **Current `master`:** `1dfb6f407` (2027-01-02, contains #148, #157, #161 and #162), merged into the branch of #173. Without step 1a it cannot start this placement (fact 9)
 - **Measured so far on:** `4d2014614`, the last commit before #162, built with AMX
-- **Status:** steps 0, 1 and 1a done, step 5 decided (not built). Step 2 in progress. Nothing is merged into `master` yet
+- **Status:** steps 0, 1 and 1a done, step 5 decided (not built), steps 2 to 4 built and in their last measurements. Nothing is merged into `master` yet
 
 | Branch | Worktree | Content |
 |---|---|---|
@@ -53,15 +53,12 @@ Step 1 has since shown that movement does have a cost of its own in decode, whic
 
 ### Open pull requests
 
-Checked on 2027-01-02. Both are open.
+- **#148** was merged on 2027-01-02 (`1dfb6f407`) and merged into the branch of #173 without conflicts (`b32c6fb3d`).
+  Everything measured on that merge is marked as such. Older results are from before it.
+- **#160** (DeepSeek-V4.1) is an open draft. It changes `MoEOverlayCapacityResolver.cpp`, one more reason not to build step 5
+  here, and `ResolvedRankOrchestration.cpp`, which #172 also needs.
 
-- **#148** (`df607e040`) conflicts with `master` in three files. Its faster CPU kernels hardly change the possible gain (see the
-  pilot), so nothing waits for it. It does not contain #162. Once it does, it needs step 1a for this placement.
-- **#160** (DeepSeek-V4.1) is a draft. It shares no file with step 1a.
-- Both change `MoEOverlayCapacityResolver.cpp`, one more reason not to build step 5 here. Both also change
-  `ResolvedRankOrchestration.cpp`, which #172 needs for admission.
-
-If one of them merges, merge `master` and repeat only what it affects. After #148 that is one round of arms A, B and C.
+If `master` moves again, merge it and repeat only what it affects.
 
 ## 3. Results so far
 
@@ -190,60 +187,68 @@ Only prefill is over the limit. Kernels per layer in the largest prefill graph:
 Fusing changes the speed of the fixed arm too. Steps 2 to 6 therefore compare on the fused build. One round of arms A, B and C
 on it is the new reference.
 
-### Step 2: remove the cost of checking, then price moves with measurements
+### Step 2: make movement cheap, then price it with measurements
 
-- **Where the 0.8 ms per token come from: the idle transfer service, not the checks.** With movement on, each GPU graph
-  contains a small kernel that waits for transfers. While idle it kept reading two words of host memory per transfer lane.
-  Decode seconds per 1,024 tokens, one run of four requests each:
+**State:** built and working. The final numbers come from step 6.
 
-  | Run | Seconds | Shows |
-  |---|---|---|
-  | Movement off | 23.1 to 23.2 | Reference |
-  | On, 84 empty proposals | 23.9 to 24.0 | The cost |
-  | On, no proposal at all | 23.9 to 24.0 | Checks and proposals are not the cause |
-  | On, no proposal, without the service | 23.1 to 23.3 | The service is the cause |
-  | On, no proposal, its GPU block reserved but the service not running | 23.1 to 23.3 | The reserved block is free |
-  | Off and on with 28 instead of 32 threads | 23.4 to 23.5 and 24.1 | The limit of 64 CPUs is not the main cause |
+**What was wrong, in order of weight**
 
-- **Fix (written, being tested):** the idle service reads one doorbell word and its stop word, and looks at the lanes only
-  after a ring.
-- Stop moving when the placement has settled. Small differences between experts must not cause endless swaps.
+| Finding | Before | After | Change |
+|---|---|---|---|
+| A wave of 64 moves was slow, on one CPU thread | 2.0 s | 0.6 s | |
+| - payloads to the second rank were hashed byte by byte (FNV-1a) | 850 ms | 125 ms | XXH64, 32 bytes per step |
+| - planning built the complete placement once per tried swap | 750 ms | 95 ms | Trials use only the edges, the placement is built once |
+| The idle transfer service slowed decode by 3.4%, without any move | 23.9 s per 1,024 tokens | 23.4 s (off: 23.3 s, same binary) | It reads one doorbell word, and leaves a decode graph that has nothing to transfer |
+| One decode step per wave stalled, up to 190 ms instead of 21 ms | almost the whole cost of a wave in decode | measured in step 6 | A transfer pass outside the graph now leaves when inference starts, and takes one processor instead of four |
+| The price of a move was a guess | see below | measured | `MoEOverlayMovementPace.h` |
 
-- **Count the gain over the work already seen.** Today a gain counts for 256 tokens, although one prompt here has up to
-  32,000. Use the tokens each phase has processed so far, so that moving becomes more willing as work continues.
-- **Report prefill progress per chunk.** Today it is reported once per prompt, so a prompt of 32,000 tokens cannot cause a
-  move for 18 s.
-- Replace "transfer / 12" with the slowdown seen on real steps that overlap a transfer.
-  `MoEOverlayInferenceInterferenceProbe` was built for this, with a baseline and a concurrent mode, but I found no
-  production code that arms it.
-- Replace the derived time per token with the observed one: elapsed time divided by all routed tokens completed, per
-  phase.
-- Use one shared calculation for the host and device authorities, and delete the replaced constants.
-- Before enough samples exist, use the calibrated transfer cost and say so in the status output.
+Ruled out as the cause of the idle cost: checks and empty proposals, the reserved GPU block, and the limit of 64 CPUs. Ruled
+out as the cause of the cost while moving: sharing cores with the compute threads (30 instead of 32 threads save 4% of the decode time and 1% of the whole run).
 
-**Tests:** replay of recorded windows through the production policy, covering accept, reject, reset, and a change of
-speed. Registered in `ProductionTestPreflight`.
+**How the stall was found:** a run with constant movement logged every decode step and every stage of its 224 waves (on the
+merge of #148). Steps in the first stage of a wave, while the experts are copied, took 68 ms on average instead of 21. Steps
+during preparation, publication and after the wave took 23 to 25 ms. Copies start between two tokens as a
+pass of their own. That pass held its processors until everything was copied, while the next step already ran its own transfer
+service, and the decode kernels need all processors but one. The cause was read from the code. That the fix removes the stall
+still has to be measured.
 
-**Done when** dynamic movement without moves is as fast as movement off, B is no worse than A on every workload, and the
+**How a move is priced now**
+
+- **Gain:** the prediction of the service model, times two measured factors.
+  - *How much of it is real.* The model overstates savings by a factor of about 10 to 30, because most of a step does not
+    depend on the placement. The planner relates its predictions to measured step times, separately for prefill and decode.
+  - *How long the demand has lasted.* The gain counts for the calls that the move has missed so far, minus two standard
+    deviations. A changed topic starts anew, alternating topics never add up, and a lucky short window counts for nothing.
+- **Cost:** the extra time of steps beside a wave, compared with undisturbed steps of the same size and phase. Until the first
+  measurement, the complete calibrated transfer time counts. After eight disturbed steps of a size, movement waits for an
+  undisturbed one.
+- **Gone from the host planner:** "transfer / 12", 3.5 ms per publication, the derived time per token with its 1 ms
+  minimum, and the fixed horizon of 256 tokens. `--moe-migration-payoff-horizon-tokens` still sets a fixed horizon.
+- **Limit:** the GPU-resident controllers of placements without CPU experts keep these constants. They see no step times,
+  and this host cannot test them.
+
+**Why waves are not more frequent in prefill:** a placement may change only between graph runs, and a prefill chunk is one
+graph. So one wave per chunk is the maximum.
+
+**Tests:** `V2_Integration_MoEOverlayMovementPaceReplay` and `V2_Integration_MoEMeasuredMovementPricingReplay`, both in
+`ProductionTestPreflight`, as is `V2_Integration_MappedTransferFinitePassGivesWay_CUDA`, which interrupts a copy and checks every
+byte. The first two replay recorded step times and demand windows for 1, 4 and 8 requests: lasting demand moves its
+experts sooner with more requests and then settles, a fitting placement stays, and mixed topics are not swapped back and forth.
+
+**Done when** dynamic movement without moves is as fast as movement off (done), B is no worse than A on every workload, and the
 predicted cost matches the measured cost.
 
-### Step 3: pacing
+### Step 3: pacing (part of the pricing)
 
-Needed: many moves slow decode by 18 to 25%.
-
-- Limit the bytes of a wave so that it slows an overlapping step by at most 2% (proposed limit).
-- Build on the existing limit of cycles per wave. No second scheduler.
-- Move many experts during long prefill and few during decode. The runs above support this for both.
+No separate limit was needed. A move in decode costs about as much as in prefill but gains far less per token, so the price
+alone makes waves rare in decode and frequent in prefill.
 
 ### Step 4: several requests
 
-- The observed time per token from step 2 already covers this: with more requests, tokens arrive faster, so a move
-  has less time per token to pay off. No separate factor for the number of requests.
-- Add replay tests for 1, 4 and 8 requests: same domain converges, mixed domains do not swap back and forth.
-- **The end-to-end test is blocked by fact 3.** Serving DeepSeek-V4 with CPU experts through the paged session is its
-  own project: the existing hosted kernel (`postAttentionHostedRowsFlowKernel`) is for one GPU with whole experts, and the
-  serving loop on the GPU refuses CPU work. It is issue
-  #172, with its own plan and PR, on top of this work. The end-to-end test with several requests belongs there.
+- **Planner: done.** A step is compared only with steps of the same token count, so eight requests in one step are not
+  mistaken for a slowdown. More requests bring the same demand faster, so the same move pays sooner. No separate factor for
+  the number of requests. Replay tests for 1, 4 and 8 requests are registered (step 2).
+- **End to end: in #172** (PR #175, on top of this one), because the server could not run this placement before.
 
 ### Step 5: layer quotas that follow demand (not built)
 
@@ -261,7 +266,7 @@ on the GPUs (192 per layer on average, script `quotas.py`):
 | decode | changing | 86.8% | 86.7% | -0.1 |
 
 The best case is +1.0 point (changes are computed before rounding), and two of six cases get worse. The estimate counts
-calls and does not measure time. It would also have to wait for #148 and #160, which are both open and change the
+calls and does not measure time. It would also have to wait for #160, which is open and changes the
 capacity resolver.
 
 ### Step 6: final proof
@@ -277,8 +282,8 @@ capacity resolver.
 
 | PR | Content | Shared files with open work |
 |---|---|---|
-| #173 | Everything for #171, one commit series per step | `DeepSeekV4Graph.cpp` with #148 |
-| #172 | Serving, on top of #173 | `ResolvedRankOrchestration.cpp` with #148 and #160 |
+| #173 | Everything for #171, one commit series per step | none known |
+| #172 | Serving, on top of #173 | `ResolvedRankOrchestration.cpp` with #160 |
 
 - **One PR for #171**, because its steps build on each other and are measured together.
 - **#173 can be merged after step 1a already**, if `master` should run this placement again before the rest is done. The

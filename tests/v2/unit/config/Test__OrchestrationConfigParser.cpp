@@ -300,10 +300,7 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_EmptyArgs_ReturnsDefaults)
         config.moe_rebalance.max_window_size,
         static_cast<int>(
             moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens));
-    EXPECT_EQ(
-        config.moe_rebalance.migration_payoff_horizon_tokens,
-        moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens);
-    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 256u);
+    EXPECT_EQ(config.moe_rebalance.migration_payoff_horizon_tokens, 0u) << "0 derives the horizon from inference";
     EXPECT_EQ(
         config.moe_rebalance.migration_transfer_slots,
         moe_rebalance_policy::kDefaultMigrationTransferSlots);
@@ -2591,7 +2588,7 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_InvalidMoEConfig_Throws)
         ArgvHelper args{
             "llaminar2",
             "--moe-migration-payoff-horizon-tokens",
-            "0"};
+            "-1"};
         OrchestrationConfigParser parser;
         EXPECT_THROW(
             parser.parseArgs(args.argc(), args.argv()),

@@ -204,6 +204,41 @@ enum class TeamPlacement
 [[nodiscard]] inline bool inActiveParallelRegion() noexcept { return teamPlacement() == TeamPlacement::Active; }
 
 /**
+ * @brief Thread-local flag indicating all threads of an active retained OpenMP
+ *        team collectively entered the current stage (CollectiveTeam mode).
+ *
+ * Kernels that may also be invoked on Thread 0 alone from MasterSingle stages
+ * (e.g. CPUEmbeddingKernelT) stay strictly serial inside an enclosing parallel
+ * region unless every worker has entered a @ref ScopedCollectiveWorkshare.
+ */
+inline bool &collectiveWorkshareFlag() noexcept
+{
+    thread_local bool active = false;
+    return active;
+}
+
+[[nodiscard]] inline bool inCollectiveWorkshare() noexcept
+{
+    return inLexicalWorkshare() && collectiveWorkshareFlag();
+}
+
+/** @brief RAII scope entered by every worker in a CollectiveTeam stage. */
+struct ScopedCollectiveWorkshare
+{
+    bool previous;
+    ScopedCollectiveWorkshare() noexcept : previous(collectiveWorkshareFlag())
+    {
+        collectiveWorkshareFlag() = true;
+    }
+    ~ScopedCollectiveWorkshare() noexcept
+    {
+        collectiveWorkshareFlag() = previous;
+    }
+    ScopedCollectiveWorkshare(const ScopedCollectiveWorkshare &) = delete;
+    ScopedCollectiveWorkshare &operator=(const ScopedCollectiveWorkshare &) = delete;
+};
+
+/**
  * @brief Admit useful work or complete an empty retained-team invocation.
  * @param useful Whether immutable original publications admit any useful work.
  * @return The supplied decision, after empty retained members rendezvous.
@@ -457,6 +492,32 @@ enum class TeamPlacement
         {                                               \
             code_fn();                                  \
         }                                               \
+    } while (0)
+
+/**
+ * @brief Execute a serialized single-thread fallback that may itself invoke
+ *        OMP_WORKSHARE_REGION or #pragma omp for inside a retained OpenMP team.
+ *
+ * Plain OMP_SINGLE keeps `inLexicalWorkshare() == true` while only one thread
+ * enters the region; any worksharing construct inside `code_fn` would then bind
+ * to the outer team and deadlock. Wrapping `code_fn` in a 1-thread nested
+ * serialized parallel region (`num_threads(1)`) binds inner worksharing cleanly
+ * to that single thread without spawning or waking extra workers.
+ */
+#define OMP_SINGLE_SERIALIZED(code_fn)                                \
+    do                                                                \
+    {                                                                 \
+        if (::llaminar::v2::inLexicalWorkshare())                     \
+        {                                                             \
+            _Pragma("omp single")                                     \
+            {                                                         \
+                _Pragma("omp parallel num_threads(1)") { code_fn(); } \
+            }                                                         \
+        }                                                             \
+        else                                                          \
+        {                                                             \
+            code_fn();                                                \
+        }                                                             \
     } while (0)
 
 /**

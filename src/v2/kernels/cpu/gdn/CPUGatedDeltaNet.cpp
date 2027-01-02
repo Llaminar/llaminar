@@ -24,6 +24,7 @@
 #include "CPUGatedDeltaNet.h"
 #include "../CPURetainedTeamBarrier.h"
 #include "CPUFixedEpochGDN.h"
+#include "../../../backends/CPUExecutionGeometry.h"
 #include "../../../utils/CPUFeatures.h"
 #include "../../../utils/OpenMPUtils.h"
 #include "../../../utils/PerfStatsCollector.h"
@@ -445,144 +446,6 @@ namespace llaminar2
     }
 
     // =========================================================================
-    // Preprocessing helpers
-    // =========================================================================
-
-    void CPUGatedDeltaNet::computeGates(
-        const float *alpha, const float *beta_raw,
-        const float *A_log, const float *dt_bias,
-        float *g_out, float *beta_sig_out,
-        int seq_len, int n_heads)
-    {
-        for (int t = 0; t < seq_len; ++t)
-        {
-            for (int h = 0; h < n_heads; ++h)
-            {
-                const int idx = t * n_heads + h;
-
-                const float x = alpha[idx] + dt_bias[h];
-                const float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
-                // GGUF stores -exp(A_log), so use it directly as the decay coefficient.
-                // g = -exp(A_log) * softplus(alpha + dt_bias) = stored_value * softplus(...)
-                g_out[idx] = A_log[h] * sp;
-
-                beta_sig_out[idx] = 1.0f / (1.0f + std::exp(-beta_raw[idx]));
-            }
-        }
-    }
-
-    // Named ISA implementations: l2normalize_vec (single vector)
-    static void l2normalize_vec_scalar(float *vec, int head_dim, float eps)
-    {
-        float norm_sq = 0.0f;
-        for (int d = 0; d < head_dim; ++d)
-            norm_sq += vec[d] * vec[d];
-        const float inv_norm = 1.0f / std::sqrt(norm_sq + eps);
-        for (int d = 0; d < head_dim; ++d)
-            vec[d] *= inv_norm;
-    }
-
-#if defined(__AVX2__)
-    static void l2normalize_vec_avx2(float *vec, int head_dim, float eps)
-    {
-        const int hd_vec = head_dim & ~7;
-        __m256 vsum = _mm256_setzero_ps();
-        int d = 0;
-        for (; d < hd_vec; d += 8)
-        {
-            __m256 vv = _mm256_loadu_ps(vec + d);
-            vsum = _mm256_fmadd_ps(vv, vv, vsum);
-        }
-        __m128 hi = _mm256_extractf128_ps(vsum, 1);
-        __m128 lo = _mm256_castps256_ps128(vsum);
-        lo = _mm_add_ps(lo, hi);
-        lo = _mm_hadd_ps(lo, lo);
-        lo = _mm_hadd_ps(lo, lo);
-        float norm_sq = _mm_cvtss_f32(lo);
-        for (; d < head_dim; ++d)
-            norm_sq += vec[d] * vec[d];
-
-        const float inv_norm = 1.0f / std::sqrt(norm_sq + eps);
-        const __m256 vinv = _mm256_set1_ps(inv_norm);
-        d = 0;
-        for (; d < hd_vec; d += 8)
-            _mm256_storeu_ps(vec + d, _mm256_mul_ps(_mm256_loadu_ps(vec + d), vinv));
-        for (; d < head_dim; ++d)
-            vec[d] *= inv_norm;
-    }
-#endif
-
-#if defined(__AVX512F__)
-    static void l2normalize_vec_avx512(float *vec, int head_dim, float eps)
-    {
-        const int hd_vec = head_dim & ~15;
-        __m512 vsum = _mm512_setzero_ps();
-        int d = 0;
-        for (; d < hd_vec; d += 16)
-        {
-            __m512 vv = _mm512_loadu_ps(vec + d);
-            vsum = _mm512_fmadd_ps(vv, vv, vsum);
-        }
-        float norm_sq = _mm512_reduce_add_ps(vsum);
-        for (; d < head_dim; ++d)
-            norm_sq += vec[d] * vec[d];
-
-        const float inv_norm = 1.0f / std::sqrt(norm_sq + eps);
-        const __m512 vinv = _mm512_set1_ps(inv_norm);
-        d = 0;
-        for (; d < hd_vec; d += 16)
-            _mm512_storeu_ps(vec + d, _mm512_mul_ps(_mm512_loadu_ps(vec + d), vinv));
-        for (; d < head_dim; ++d)
-            vec[d] *= inv_norm;
-    }
-#endif
-
-#if LLAMINAR_COMPILED_WITH_NEON
-    using neon_gdn::norm_sq_avx2_program;
-    using neon_gdn::scale_rows;
-
-    /** @brief NEON in-place L2 normalization with the AVX2 reduction program. */
-    static void l2normalize_vec_neon(float *vec, int head_dim, float eps)
-    {
-        const float inv_norm = 1.0f / std::sqrt(norm_sq_avx2_program(vec, head_dim) + eps);
-        scale_rows(vec, vec, head_dim, inv_norm);
-    }
-#endif
-
-// Stubs for when ISA is unavailable at compile time
-#if !defined(__AVX2__)
-    static void l2normalize_vec_avx2(float *vec, int head_dim, float eps)
-    {
-        l2normalize_vec_scalar(vec, head_dim, eps);
-    }
-#endif
-#if !defined(__AVX512F__)
-    static void l2normalize_vec_avx512(float *vec, int head_dim, float eps)
-    {
-        l2normalize_vec_avx2(vec, head_dim, eps);
-    }
-#endif
-
-    static inline void l2normalize_vec(float *vec, int head_dim, float eps)
-    {
-        ISA_DISPATCH_VOID(l2normalize_vec, vec, head_dim, eps);
-    }
-
-    void CPUGatedDeltaNet::l2normalize(float *data, int seq_len, int n_heads, int head_dim)
-    {
-        constexpr float eps = 1e-6f;
-
-        for (int t = 0; t < seq_len; ++t)
-        {
-            for (int h = 0; h < n_heads; ++h)
-            {
-                float *vec = data + t * n_heads * head_dim + h * head_dim;
-                l2normalize_vec(vec, head_dim, eps);
-            }
-        }
-    }
-
-    // =========================================================================
     // Named ISA implementations: QK preprocessing helpers
     // (shared between recurrent_step and chunk_forward)
     // =========================================================================
@@ -675,6 +538,9 @@ namespace llaminar2
 #endif
 
 #if LLAMINAR_COMPILED_WITH_NEON
+    using neon_gdn::norm_sq_avx2_program;
+    using neon_gdn::scale_rows;
+
     /** @brief NEON Q (fused scale) and K L2 normalization, AVX2 program. */
     static void gdn_preprocess_qk_l2norm_neon(
         const float *q_src, const float *k_src,
@@ -757,21 +623,20 @@ namespace llaminar2
 // Stubs for when ISA is unavailable at compile time
 #if !defined(__AVX2__)
     static void gdn_preprocess_qk_scale_avx2(
-        const float *q_src, const float * /*k_src*/,
+        const float *q_src, const float *k_src,
         float *q_dst, float *k_dst,
         int dim, float scale)
     {
-        (void)k_dst;
-        gdn_preprocess_qk_scale_scalar(q_src, nullptr, q_dst, k_dst, dim, scale);
+        gdn_preprocess_qk_scale_scalar(q_src, k_src, q_dst, k_dst, dim, scale);
     }
 #endif
 #if !defined(__AVX512F__)
     static void gdn_preprocess_qk_scale_avx512(
-        const float *q_src, const float * /*k_src*/,
-        float *q_dst, float * /*k_dst*/,
+        const float *q_src, const float *k_src,
+        float *q_dst, float *k_dst,
         int dim, float scale)
     {
-        gdn_preprocess_qk_scale_avx2(q_src, nullptr, q_dst, nullptr, dim, scale);
+        gdn_preprocess_qk_scale_avx2(q_src, k_src, q_dst, k_dst, dim, scale);
     }
 #endif
 
@@ -796,6 +661,19 @@ namespace llaminar2
         }
     }
 
+    void CPUGatedDeltaNet::invalidateSharedCaptureState() noexcept
+    {
+        shared_valid_ = false;
+        shared_preserved_initial_bank_ = nullptr;
+        shared_preserved_slots_ = nullptr;
+        merged_decode_stripe_exp_valid_ = false;
+    }
+
+    void CPUGatedDeltaNet::invalidateSharedCaptureStateTeam() noexcept
+    {
+        OMP_SINGLE([&]() { invalidateSharedCaptureState(); });
+    }
+
     bool CPUGatedDeltaNet::recurrent_step(
         const float *q, const float *k, const float *v,
         const float *alpha, const float *beta_raw,
@@ -803,7 +681,7 @@ namespace llaminar2
         float *output, float *state,
         int n_heads, int d_k, int d_v, bool use_qk_l2norm)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (!q || !k || !v || !alpha || !beta_raw || !A_log || !dt_bias || !output || !state ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
@@ -816,9 +694,17 @@ namespace llaminar2
             byteRangesOverlap(state, static_cast<size_t>(layout.floats()) * sizeof(float),
                 verifier_state_capture_, shared_slot_floats_ * sizeof(float))))
             return false;
-        if (capture && !prepareShared(1,1,n_heads,d_k,d_v)) return false;
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
-            static_cast<double>(n_heads), "recurrence", "cpu");
+        OMP_SINGLE([&]() {
+            team_prep_ok_ = true;
+            if (capture && !prepareShared(1, 1, n_heads, d_k, d_v))
+            {
+                team_prep_ok_ = false;
+                return;
+            }
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
+                static_cast<double>(n_heads), "recurrence", "cpu");
+        });
+        if (capture && !team_prep_ok_) return false;
         const float scale = 1.0f / std::sqrt(static_cast<float>(d_k));
         const bool observe_epoch = beginEpochCounterObservations();
         auto &observations = epoch_counter_observations_;
@@ -860,12 +746,18 @@ namespace llaminar2
             }
         };
         OMP_WORKSHARE_REGION(work);
-        if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (capture)
+        if (observe_epoch || capture)
         {
-            shared_valid_ = true;
-            shared_preserved_initial_bank_ = state;
-            shared_preserved_slots_ = shared_slots_;
+            OMP_SINGLE([&]() {
+                if (observe_epoch)
+                    publishEpochCounterObservations(d_k, d_v);
+                if (capture)
+                {
+                    shared_valid_ = true;
+                    shared_preserved_initial_bank_ = state;
+                    shared_preserved_slots_ = shared_slots_;
+                }
+            });
         }
         return true;
     }
@@ -878,7 +770,7 @@ namespace llaminar2
         int seq_len, int n_heads, int d_k, int d_v,
         int chunk_size, bool use_qk_l2norm)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (n_heads <= 0 || d_k <= 0 || d_v <= 0 || d_k > 512 || d_v > 512)
             return false;
         const int state_floats = CPUGDNStateLayout(n_heads, d_k, d_v).floats();
@@ -928,7 +820,7 @@ namespace llaminar2
         int global_v_head_offset, int chunk_size,
         bool use_qk_l2norm)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (!merged_qkv || seq_len <= 0 || n_k_heads <= 0 ||
             n_heads <= 0 || d_k <= 0 || d_v <= 0)
         {
@@ -1087,7 +979,7 @@ namespace llaminar2
         int n_heads, int d_k, int d_v, bool use_qk_l2norm,
         const int *host_request_seq_lens)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         // Not a member: every thread of a calling team runs this function.
         HostRequestRows request_rows;
         if (!alpha || !beta_raw || !A_log || !dt_bias || !output || !state || !host_request_seq_lens ||
@@ -1113,31 +1005,49 @@ namespace llaminar2
                     byteRangesOverlap(slot_state, static_cast<size_t>(layout.floats())*sizeof(float), shared_slots_, shared_slot_floats_*sizeof(float))))
                     return false;
         }
-        else
-        {
-            if (!ensureRequestStateBank(request_count, layout.floats(), state)) return false;
-            for (int request = 0; request < request_count; ++request)
-                if (!layout.valid(request_state_bank_.data() + static_cast<size_t>(request)*layout.floats())) return false;
-        }
-        auto request_state = [&](int request) -> float * {
-            return row_states ? (*row_states)[static_cast<size_t>(request)]
-                              : request_state_bank_.data() + static_cast<size_t>(request)*layout.floats();
-        };
         const bool capture = verifier_state_capture_ != nullptr;
         if (capture && (!shared_slots_ || verifier_state_capture_!=shared_slots_))
             throw std::invalid_argument("CPU GDN production verifier requires bound shared epoch slots; dense snapshots require explicit serialization API");
         if (capture && (verifier_state_capture_rows_ < seq_len || verifier_state_capture_size_ < layout.floats())) return false;
         const bool shared_capture=capture && shared_slots_;
-        if (shared_capture && !prepareShared(request_count,request_rows.width(),n_heads,d_k,d_v)) return false;
-        ensureScratch(seq_len, n_heads, n_heads, d_k);
+        OMP_SINGLE([&]() {
+            team_prep_ok_ = true;
+            if (!row_states)
+            {
+                if (!ensureRequestStateBank(request_count, layout.floats(), state))
+                {
+                    team_prep_ok_ = false;
+                    return;
+                }
+                for (int request = 0; request < request_count; ++request)
+                {
+                    if (!layout.valid(request_state_bank_.data() + static_cast<size_t>(request)*layout.floats()))
+                    {
+                        team_prep_ok_ = false;
+                        return;
+                    }
+                }
+            }
+            if (shared_capture && !prepareShared(request_count,request_rows.width(),n_heads,d_k,d_v))
+            {
+                team_prep_ok_ = false;
+                return;
+            }
+            ensureScratch(seq_len, n_heads, n_heads, d_k);
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
+                static_cast<double>(live_rows*n_heads), "recurrence", "cpu");
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_request_batched_grouped_calls", 1.0,
+                "prefill", "cpu", {{"request_count", std::to_string(request_count)},
+                {"request_row_width", std::to_string(request_rows.width())}, {"execution_policy", "request_head_fixed_epoch"}});
+        });
+        if (!team_prep_ok_) return false;
+        auto request_state = [&](int request) -> float * {
+            return row_states ? (*row_states)[static_cast<size_t>(request)]
+                              : request_state_bank_.data() + static_cast<size_t>(request)*layout.floats();
+        };
         const int qk_stride = n_heads*d_k, output_stride = n_heads*d_v;
         const float scale = 1.0f/std::sqrt(static_cast<float>(d_k));
         std::atomic<bool> failed{false};
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
-            static_cast<double>(live_rows*n_heads), "recurrence", "cpu");
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_request_batched_grouped_calls", 1.0,
-            "prefill", "cpu", {{"request_count", std::to_string(request_count)},
-            {"request_row_width", std::to_string(request_rows.width())}, {"execution_policy", "request_head_fixed_epoch"}});
         const bool observe_epoch = beginEpochCounterObservations();
         auto &observations = epoch_counter_observations_;
         // Each member keeps its returned local choice through publication;
@@ -1216,14 +1126,19 @@ namespace llaminar2
         OMP_WORKSHARE_REGION(work);
         if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
         if (failed.load(std::memory_order_relaxed)) return false;
-        if (shared_capture)
+        if (shared_capture || (!capture && !row_states))
         {
-            shared_valid_ = true;
-            shared_rows_strided_ = request_rows.strided();
-            shared_preserved_initial_bank_ = row_states ? nullptr : request_state_bank_.data();
-            shared_preserved_slots_ = row_states ? nullptr : shared_slots_;
+            OMP_SINGLE([&]() {
+                if (shared_capture)
+                {
+                    shared_valid_ = true;
+                    shared_rows_strided_ = request_rows.strided();
+                    shared_preserved_initial_bank_ = row_states ? nullptr : request_state_bank_.data();
+                    shared_preserved_slots_ = row_states ? nullptr : shared_slots_;
+                }
+                if (!capture && !row_states) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
+            });
         }
-        if (!capture && !row_states) std::memcpy(state,request_state_bank_.data(),static_cast<size_t>(layout.floats())*sizeof(float));
         return true;
     }
 
@@ -1317,7 +1232,7 @@ namespace llaminar2
         int max_snapshot_rows,
         InputStateDisposition input_state_disposition)
     {
-        invalidateSharedCaptureState();
+        invalidateSharedCaptureStateTeam();
         if (!input.q || !input.k || !input.v || !input.layout_name ||
             input.q_row_stride <= 0 || input.k_row_stride <= 0 ||
             input.v_row_stride <= 0 || input.n_k_heads <= 0 ||
@@ -1339,7 +1254,6 @@ namespace llaminar2
         const int state_floats = static_cast<int>(state_floats_wide);
         const bool capture_state_snapshots = state_snapshots != nullptr;
         const bool shared_capture = capture_state_snapshots && state_snapshots==shared_slots_;
-        if (shared_capture) invalidateSharedCaptureState();
         if (capture_state_snapshots &&
             (snapshot_stride_floats < state_floats ||
              max_snapshot_rows < seq_len))
@@ -1379,9 +1293,7 @@ namespace llaminar2
             }
         }
 
-        if (shared_capture && !prepareShared(1,seq_len,n_heads,d_k,d_v)) return false;
         const int prepared_qk_heads = std::min(input.n_k_heads, n_heads);
-        ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
         const bool use_v_slice_parallel =
             !capture_state_snapshots &&
             seq_len >= 16 &&
@@ -1389,18 +1301,32 @@ namespace llaminar2
             d_v >= 128 &&
             (d_v % 64) == 0;
         const int prefill_max_epochs = (seq_len + CPUGDNStateLayout::kPeriod - 1) / CPUGDNStateLayout::kPeriod + 1;
-        if (use_v_slice_parallel)
-        {
-            const size_t x_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(d_k);
-            const size_t c_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(CPUGDNStateLayout::kPeriod);
-            const size_t f_need = static_cast<size_t>(n_heads) * static_cast<size_t>(prefill_max_epochs);
-            if (prefill_x_scratch_.size() < x_need) prefill_x_scratch_.resize(x_need);
-            if (prefill_coeff_scratch_.size() < c_need) prefill_coeff_scratch_.resize(c_need);
-            if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
-        }
+        OMP_SINGLE([&]() {
+            team_prep_ok_ = true;
+            if (shared_capture && !prepareShared(1, seq_len, n_heads, d_k, d_v))
+            {
+                team_prep_ok_ = false;
+                return;
+            }
+            ensureScratch(seq_len, prepared_qk_heads, n_heads, d_k);
+            if (use_v_slice_parallel)
+            {
+                const size_t x_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(d_k);
+                const size_t c_need = static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len) * static_cast<size_t>(CPUGDNStateLayout::kPeriod);
+                const size_t f_need = static_cast<size_t>(n_heads) * static_cast<size_t>(prefill_max_epochs);
+                if (prefill_x_scratch_.size() < x_need) prefill_x_scratch_.resize(x_need);
+                if (prefill_coeff_scratch_.size() < c_need) prefill_coeff_scratch_.resize(c_need);
+                if (prefill_subnormal_flags_.size() < f_need) prefill_subnormal_flags_.resize(f_need);
+            }
+        });
+        if (shared_capture && !team_prep_ok_)
+            return false;
 
-        PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
-            static_cast<double>(seq_len * n_heads), "recurrence", "cpu");
+        if (omp_get_thread_num() == 0)
+        {
+            PerfStatsCollector::addCounter("kernel", "cpu_gdn_epoch_readout_rows",
+                static_cast<double>(seq_len * n_heads), "recurrence", "cpu");
+        }
 
         const float scale_val = 1.0f / std::sqrt(static_cast<float>(d_k));
         constexpr float l2_eps = 1e-6f;
@@ -1413,6 +1339,8 @@ namespace llaminar2
         const int active_or_requested_workers = omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads();
         const int whole_head_worker_count = std::min(active_or_requested_workers, n_heads);
 
+        if (omp_get_thread_num() == 0)
+        {
         if (capture_state_snapshots)
         {
             PerfStatsCollector::addCounter(
@@ -1452,6 +1380,7 @@ namespace llaminar2
                  {"active_or_requested_workers", std::to_string(active_or_requested_workers)},
                  {"whole_head_worker_count", std::to_string(whole_head_worker_count)},
                  {"arithmetic_order", "serial_decode_per_head"}});
+        }
         }
 
         const bool observe_epoch = beginEpochCounterObservations();
@@ -1626,8 +1555,9 @@ namespace llaminar2
                 // Build an LPT-ordered slice list: subnormal-risk heads run FIRST with adaptive
                 // column width (8-col when 1 head is subnormal; 16-col when >=2 heads are subnormal
                 // for 2-ZMM flushTileSubnormalSafe<2> ILP); ordinary heads derive `normal_cols`
-                // dynamically from runtime private L1d (`d_k * cols * sizeof(float) <= 40%` of L1d)
-                // so slice_matrix fits comfortably in L1d across 32/48/64 KiB cores.
+                // dynamically from runtime private L1d (`d_k * cols * sizeof(float) <= 68%` of L1d)
+                // so 48 KiB+ cores unlock 64-col 4-ZMM `flushCompactTile<SIMD512, 4>` ILP (32 KiB
+                // slice_matrix) while 32 KiB cores stay at 32-col (16 KiB).
                 struct VSliceTask { int head; int v_begin; int v_end; bool is_first_slice; };
                 thread_local std::vector<VSliceTask> slice_tasks;
                 slice_tasks.clear();
@@ -1636,7 +1566,7 @@ namespace llaminar2
                     ? static_cast<size_t>(cache_obs.private_l1d_bytes)
                     : static_cast<size_t>(cpu_l1_cache_size());
                 const size_t priv_l1d = raw_l1d > 0 ? raw_l1d : size_t{32u * 1024u};
-                const size_t l1d_budget = (priv_l1d * 40u) / 100u;
+                const size_t l1d_budget = (priv_l1d * 68u) / 100u;
                 const size_t bytes_per_col = static_cast<size_t>(std::max(1, d_k)) * sizeof(float);
                 int normal_cols = 16;
                 for (int cand : {64, 32, 16})
@@ -1753,25 +1683,27 @@ namespace llaminar2
          * preserving the process-wide team for the next captured CPU stage.
          */
         OMP_WORKSHARE_REGION(do_work);
-        if (observe_epoch) OMP_SINGLE([&]() { publishEpochCounterObservations(d_k, d_v); });
-        if (shared_capture)
+        if (observe_epoch || shared_capture)
         {
-            shared_valid_ = true;
-            if (input_state_disposition == InputStateDisposition::PreserveInitialState)
-            {
-                shared_preserved_initial_bank_ = state;
-                shared_preserved_slots_ = shared_slots_;
-            }
-            else
-            {
-                shared_preserved_initial_bank_ = nullptr;
-                shared_preserved_slots_ = nullptr;
-            }
+            OMP_SINGLE([&]() {
+                if (observe_epoch)
+                    publishEpochCounterObservations(d_k, d_v);
+                if (shared_capture)
+                {
+                    shared_valid_ = true;
+                    if (input_state_disposition == InputStateDisposition::PreserveInitialState)
+                    {
+                        shared_preserved_initial_bank_ = state;
+                        shared_preserved_slots_ = shared_slots_;
+                    }
+                    else
+                    {
+                        shared_preserved_initial_bank_ = nullptr;
+                        shared_preserved_slots_ = nullptr;
+                    }
+                }
+            });
         }
-
-#if defined(__AVX512F__)
-#undef GDN_PREFETCH_S
-#endif
 
         return true;
     }
@@ -1806,82 +1738,15 @@ namespace llaminar2
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
     namespace
     {
-        /** @brief Magic-number branchless-subnormal IEEE-754 RNE FP64->FP32 kept in FP64 (zero vrndscale, zero calls). */
+        /** @brief Delegate to shared 0-ULP Magic-RNE helpers in CPUFixedEpochGDN.h. */
         [[gnu::always_inline]] inline __m512d roundToFP32AsDoubleFast(__m512d d) noexcept
         {
-            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
-            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
-            const __m512i di = _mm512_castpd_si512(d);
-            const __m512i absd = _mm512_and_si512(di, kAbsMask);
-            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(absd, _mm512_set1_epi64(0x3810000000000000LL));
-            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(absd, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
-            if (__builtin_expect(is_huge != 0, 0))
-            {
-                const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
-                if (is_sub == 0)
-                    return d_norm;
-                const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
-                const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
-                const __m512d r_sub = _mm512_castsi512_pd(
-                    _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
-                                    _mm512_and_si512(di, kSignMask)));
-                return _mm512_mask_mov_pd(d_norm, is_sub, r_sub);
-            }
-            const __m512i lsb = _mm512_and_si512(_mm512_srli_epi64(di, 29), _mm512_set1_epi64(1));
-            const __m512d r_norm = _mm512_castsi512_pd(
-                _mm512_and_si512(_mm512_add_epi64(_mm512_add_epi64(di, _mm512_set1_epi64(0x0FFFFFFFLL)), lsb),
-                                 _mm512_set1_epi64(~0x1FFFFFFFLL)));
-            if (__builtin_expect(is_sub == 0, 1))
-                return r_norm;
-            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
-            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
-            const __m512d r_sub = _mm512_castsi512_pd(
-                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
-                                _mm512_and_si512(di, kSignMask)));
-            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+            return cpu_gdn_epoch::subnormal_safe_avx512::roundToFP32AsDouble(d);
         }
 
-        /** @brief Magic-number IEEE-754 RNE FP32-exact FMA in FP64 (2c integer-RNE normal, 8c magic-RNE subnormal). */
         [[gnu::always_inline]] inline __m512d fmaAsDoubleExactFast(__m512d da, __m512d db, __m512d dc) noexcept
         {
-            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
-            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
-            const __m512i kHalfBit = _mm512_set1_epi64(0x10000000LL);
-            const __m512d s = _mm512_fmadd_pd(da, db, dc);
-            const __m512i si = _mm512_castpd_si512(s);
-            const __m512i abs_s = _mm512_and_si512(si, kAbsMask);
-            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_s, _mm512_set1_epi64(0x3810000000000000LL));
-            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(abs_s, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
-            if (__builtin_expect((is_sub | is_huge) == 0, 1))
-            {
-                const __mmask8 tie = _mm512_cmpeq_epi64_mask(
-                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit);
-                if (__builtin_expect(tie != 0, 0))
-                    return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
-                return _mm512_castsi512_pd(
-                    _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
-            }
-            if (__builtin_expect(is_huge != 0, 0))
-                return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
-            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
-            const __m512d s_sub = _mm512_maskz_mov_pd(is_sub, s);
-            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(s_sub, kMagic), kMagic);
-            const __m512i err_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sub, r_sub_raw)), kAbsMask);
-            const __mmask8 tie_sub = static_cast<__mmask8>(
-                is_sub & _mm512_cmpeq_epi64_mask(err_abs, _mm512_set1_epi64(0x3690000000000000LL)));
-            const __mmask8 tie_norm = static_cast<__mmask8>(
-                static_cast<__mmask8>(~is_sub) & _mm512_cmpeq_epi64_mask(
-                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit));
-            if (__builtin_expect((tie_sub | tie_norm) != 0, 0))
-                return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleRTOFallback(da, db, dc);
-            const __m512d r_sub = _mm512_castsi512_pd(
-                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
-                                _mm512_and_si512(si, kSignMask)));
-            if (is_sub == 0xFF)
-                return r_sub;
-            const __m512d r_norm = _mm512_castsi512_pd(
-                _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
-            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
+            return cpu_gdn_epoch::subnormal_safe_avx512::fmaAsDoubleExact(da, db, dc);
         }
 
         /**
@@ -2115,11 +1980,13 @@ namespace llaminar2
         }
 
         /**
-         * @brief Prefetched 0-ULP-identical AVX-512 single-row projection over key-major `mat`.
+         * @brief Runtime cache-adaptive prefetched 0-ULP-identical AVX-512 single-row projection
+         *        over key-major `mat` (`Vectors` in `{1, 2, 4, 8}`).
          *
-         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD512, 1, Vectors>` bit-for-bit while
-         * issuing 128B-pair `j + 4` prefetches so 512B-strided state reads cross every 4 KiB page
-         * boundary cleanly without hardware-streamer drops (~2x faster non-flush GDN streaming).
+         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD512, 1, Vectors>` bit-for-bit.
+         * Using `Vectors == 8` (128 floats = 8 ZMMs, zero spills) streams an entire `d_v == 128`
+         * GDN head in ONE linear contiguous pass across all 64 KiB with cache-adaptive L2 (`T1`)
+         * or L1 (`T0`) 64B prefetching across 4 KiB page boundaries.
          */
         template <int Vectors>
         inline void projectPrecomputedTilePrefetchedAVX512(
@@ -2133,24 +2000,43 @@ namespace llaminar2
             int first,
             float *output) noexcept
         {
+            static const std::size_t kL2Bytes = CPUExecutionGeometry::local().cache.private_l2_bytes;
+            const bool use_t1 = (kL2Bytes >= std::size_t{1536u * 1024u});
+            const std::size_t target_bytes = use_t1 ? std::size_t{8192u}
+                                           : (kL2Bytes >= std::size_t{768u * 1024u}) ? std::size_t{4096u}
+                                                                                     : std::size_t{2048u};
+            const std::size_t row_bytes = std::max<std::size_t>(std::size_t{64u},
+                static_cast<std::size_t>(slice_cols) * sizeof(float));
+            const int pf_rows = std::clamp(
+                static_cast<int>((target_bytes + row_bytes / 2u) / row_bytes), 4, 24);
+
             __m512 sums[Vectors];
-#pragma GCC unroll 4
+#pragma GCC unroll 8
             for (int z = 0; z < Vectors; ++z)
                 sums[z] = _mm512_setzero_ps();
             for (int j = 0; j < kw; ++j)
             {
-                if (j + 4 < kw)
+                if (j + pf_rows < kw)
                 {
                     const char *pf_r = reinterpret_cast<const char *>(
-                        slice_matrix + static_cast<std::size_t>(j + 4) * static_cast<std::size_t>(slice_cols) + first);
-                    _mm_prefetch(pf_r, _MM_HINT_T0);
-                    if constexpr (Vectors >= 4)
-                        _mm_prefetch(pf_r + 128, _MM_HINT_T0);
+                        slice_matrix + static_cast<std::size_t>(j + pf_rows) * static_cast<std::size_t>(slice_cols) + first);
+                    if (use_t1)
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; ++z)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 64u, _MM_HINT_T1);
+                    }
+                    else
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; z += 2)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 64u, _MM_HINT_T0);
+                    }
                 }
                 const float *m_row =
                     slice_matrix + static_cast<std::size_t>(j) * static_cast<std::size_t>(slice_cols) + first;
                 const __m512 xj = _mm512_set1_ps(x[j]);
-#pragma GCC unroll 4
+#pragma GCC unroll 8
                 for (int z = 0; z < Vectors; ++z)
                     sums[z] = _mm512_fmadd_ps(_mm512_loadu_ps(m_row + z * 16), xj, sums[z]);
             }
@@ -2158,11 +2044,11 @@ namespace llaminar2
             {
                 const __m512 coeff = _mm512_set1_ps(c[p]);
                 const float *vp = v_rows[p] + first;
-#pragma GCC unroll 4
+#pragma GCC unroll 8
                 for (int z = 0; z < Vectors; ++z)
                     sums[z] = _mm512_fmadd_ps(coeff, _mm512_loadu_ps(vp + z * 16), sums[z]);
             }
-#pragma GCC unroll 4
+#pragma GCC unroll 8
             for (int z = 0; z < Vectors; ++z)
                 _mm512_storeu_ps(output + first + z * 16, sums[z]);
         }
@@ -2343,6 +2229,85 @@ namespace llaminar2
     } // namespace
 #endif
 
+#if defined(__AVX2__)
+    namespace
+    {
+        /**
+         * @brief Runtime cache-adaptive prefetched 0-ULP-identical AVX2 single-row projection
+         *        over key-major `mat` (`Vectors` in `{1, 4, 8}`).
+         *
+         * Matches `cpu_gdn_epoch::projectPrecomputedTile<SIMD256, 1, Vectors>` bit-for-bit.
+         * Using `Vectors == 8` (64 floats = 8 YMMs, zero spills) cuts passes over a `d_v == 128`
+         * GDN head from 4 strided passes down to 2 with cache-adaptive L2 (`T1`) / L1 (`T0`)
+         * 64B prefetching across 4 KiB page boundaries.
+         */
+        template <int Vectors>
+        inline void projectPrecomputedTilePrefetchedAVX2(
+            int kw,
+            int slice_cols,
+            const float *slice_matrix,
+            const float *const *v_rows,
+            const float *x,
+            const float *c,
+            int phase,
+            int first,
+            float *output) noexcept
+        {
+            static const std::size_t kL2Bytes = CPUExecutionGeometry::local().cache.private_l2_bytes;
+            const bool use_t1 = (kL2Bytes >= std::size_t{1536u * 1024u});
+            const std::size_t target_bytes = use_t1 ? std::size_t{8192u}
+                                           : (kL2Bytes >= std::size_t{512u * 1024u}) ? std::size_t{4096u}
+                                                                                     : std::size_t{2048u};
+            const std::size_t row_bytes = std::max<std::size_t>(std::size_t{64u},
+                static_cast<std::size_t>(slice_cols) * sizeof(float));
+            const int pf_rows = std::clamp(
+                static_cast<int>((target_bytes + row_bytes / 2u) / row_bytes), 4, 24);
+
+            __m256 sums[Vectors];
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+                sums[z] = _mm256_setzero_ps();
+            for (int j = 0; j < kw; ++j)
+            {
+                if (j + pf_rows < kw)
+                {
+                    const char *pf_r = reinterpret_cast<const char *>(
+                        slice_matrix + static_cast<std::size_t>(j + pf_rows) * static_cast<std::size_t>(slice_cols) + first);
+                    if (use_t1)
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; z += 2)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 32u, _MM_HINT_T1);
+                    }
+                    else
+                    {
+#pragma GCC unroll 8
+                        for (int z = 0; z < Vectors; z += 2)
+                            _mm_prefetch(pf_r + static_cast<std::size_t>(z) * 32u, _MM_HINT_T0);
+                    }
+                }
+                const float *m_row =
+                    slice_matrix + static_cast<std::size_t>(j) * static_cast<std::size_t>(slice_cols) + first;
+                const __m256 xj = _mm256_set1_ps(x[j]);
+#pragma GCC unroll 8
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm256_fmadd_ps(_mm256_loadu_ps(m_row + z * 8), xj, sums[z]);
+            }
+            for (int p = 0; p <= phase; ++p)
+            {
+                const __m256 coeff = _mm256_set1_ps(c[p]);
+                const float *vp = v_rows[p] + first;
+#pragma GCC unroll 8
+                for (int z = 0; z < Vectors; ++z)
+                    sums[z] = _mm256_fmadd_ps(coeff, _mm256_loadu_ps(vp + z * 8), sums[z]);
+            }
+#pragma GCC unroll 8
+            for (int z = 0; z < Vectors; ++z)
+                _mm256_storeu_ps(output + first + z * 8, sums[z]);
+        }
+    } // namespace
+#endif
+
     bool CPUGatedDeltaNet::executeMergedDecodeInTeam(
         const float *merged_qkv, int qkv_stride,
         const float *alpha, const float *beta_raw,
@@ -2443,6 +2408,7 @@ namespace llaminar2
                     const bool use_lpt_flush =
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
                         can_subnormal_avx512 && exp_cache_valid &&
+                        (nt >= 8 || nt > n_heads / 2) &&
                         (latched_phase + 1 == CPUGDNStateLayout::kPeriod) &&
                         (d_v == 128) && (d_k <= 128) && (n_heads <= kMaxMergedDecodeAtomicHeads);
 #else
@@ -2903,11 +2869,38 @@ namespace llaminar2
 #endif
                         if (!handled_subnormal_safe)
                         {
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
+                        if (is_flush && can_subnormal_avx512 && stripe_exp_cache_usable && d_k <= 128 &&
+                            ((v_end - v_begin) % 32) == 0 && (v_begin % 16) == 0)
+                        {
+                            float *const mat = initial + 1;
+                            for (int fi = v_begin; fi < v_end; fi += 32)
+                            {
+                                const std::uint32_t tile_min32 = projectAndFlushCleanTileAVX512<2, false>(
+                                    d_k, d_v, phase, fi, mat, k_rows, v_rows, decays, betas,
+                                    q_contracted, coeffs, out_head, false);
+                                if (stripe_exp_cache_usable)
+                                {
+                                    const std::int8_t enc = encode_stripe_exp(
+                                        cpu_gdn_epoch::subnormal_safe_avx512::minNonzeroExpFromAbs32(tile_min32));
+                                    for (int s8 = fi / 8; s8 < (fi + 32) / 8; ++s8)
+                                        merged_decode_strip8_min_exp_[head][s8] = enc;
+                                }
+                            }
+                            handled_subnormal_safe = true;
+                        }
+#endif
+                        }
+                        if (!handled_subnormal_safe)
+                        {
                         // Project disjoint [v_begin, v_end) directly on key-major `initial + 1` (row stride d_v).
                         int vi = v_begin;
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512BW__)
                         if (isa == ISALevel::AVX512)
                         {
+                            for (; vi + 128 <= v_end; vi += 128)
+                                projectPrecomputedTilePrefetchedAVX512<8>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                             for (; vi + 64 <= v_end; vi += 64)
                                 projectPrecomputedTilePrefetchedAVX512<4>(
                                     d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
@@ -2935,12 +2928,15 @@ namespace llaminar2
 #if defined(__AVX2__)
                         if (isa >= ISALevel::AVX2)
                         {
+                            for (; vi + 64 <= v_end; vi += 64)
+                                projectPrecomputedTilePrefetchedAVX2<8>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                             for (; vi + 32 <= v_end; vi += 32)
-                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD256, 1, 4>(
-                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                                projectPrecomputedTilePrefetchedAVX2<4>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                             for (; vi + 8 <= v_end; vi += 8)
-                                cpu_gdn_epoch::projectPrecomputedTile<cpu_gdn_epoch::SIMD256, 1, 1>(
-                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head, v_stride);
+                                projectPrecomputedTilePrefetchedAVX2<1>(
+                                    d_k, d_v, initial + 1, v_rows, q_contracted, coeffs, phase, vi, out_head);
                         }
 #endif
 #if LLAMINAR_COMPILED_WITH_NEON

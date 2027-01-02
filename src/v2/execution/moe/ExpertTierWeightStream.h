@@ -55,7 +55,7 @@ namespace llaminar2
         static constexpr uint32_t kMagic = 0x45545753u; // "ETWS"
         // Version 5: coded units carry live payload/code planes and one
         // header at each source-superblock boundary (including intersections).
-        static constexpr uint16_t kVersion = 5;
+        static constexpr uint16_t kVersion = 6;
 
         // Direction is explicit so CPU bytes cannot be replayed as GPU bytes.
         uint32_t magic = kMagic;
@@ -329,7 +329,7 @@ namespace llaminar2
     /**
      * @brief Compute the stable payload fingerprint used by chunk validation.
      * @param bytes Complete contiguous bytes in one chunk.
-     * @return FNV-1a hash carried by the chunk header.
+     * @return XXH64 hash carried by the chunk header, never zero.
      */
     [[nodiscard]] uint64_t expertTierWeightBytesHash(
         std::span<const uint8_t> bytes) noexcept;

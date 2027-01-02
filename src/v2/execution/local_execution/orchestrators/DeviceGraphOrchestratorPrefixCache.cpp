@@ -580,7 +580,7 @@ namespace llaminar2
 
     GraphCaptureAuxiliaryBranchFactory
     DeviceGraphOrchestrator::forwardGraphAuxiliaryBranchFactory(
-        DeviceId execution_device)
+        DeviceId execution_device, bool decode)
     {
         if (!moe_overlay_transfer_progress_epoch_)
             return {};
@@ -594,12 +594,13 @@ namespace llaminar2
         }
 
         // CUDA must enter progress from the graph root, not from a native queue
-        // that future inference observers can occupy. Its graph-private native
-        // timeline wait consumes no SM between the eager check and a real work
-        // notification; the terminal releases an otherwise idle wait without
-        // running copy work. ROCm's native SDMA authority intentionally returns
-        // an empty compute branch.
-        const auto factory = moe_overlay_transfer_progress_epoch_->graphBranchFactory();
+        // that future inference observers can occupy. A prefill chunk runs for
+        // seconds, so its worker stays until the terminal. A decode step is short
+        // and would pay for an idle worker with every token, so its worker leaves
+        // when no command is outstanding. ROCm's native SDMA authority
+        // intentionally returns an empty compute branch.
+        const auto factory = moe_overlay_transfer_progress_epoch_->graphBranchFactory(
+            decode ? MappedTransferServiceRun::CapturedWhileOutstanding : MappedTransferServiceRun::CapturedInterval);
         PerfStatsCollector::addCounter(
             "moe_overlay_residency",
             factory.valid() ? "mapped_transfer_progress_forward_branches"

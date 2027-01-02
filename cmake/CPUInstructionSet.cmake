@@ -75,7 +75,7 @@ function(llaminar_cpu_instruction_set processor requested flags_output definitio
             string(APPEND flags " -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni")
             set(avx512 1)
             if(isa STREQUAL "AMX")
-                string(APPEND flags " -mamx-tile -mamx-int8 -mamx-bf16")
+                string(APPEND flags " -mavx512vbmi -mavx512bitalg -mamx-tile -mamx-int8 -mamx-bf16")
                 set(amx 1)
             else()
                 set(amx 0)
@@ -169,8 +169,8 @@ int main()
         set(CMAKE_REQUIRED_FLAGS "${LLAMINAR_CPU_COMPILE_FLAGS}")
         check_cxx_source_compiles([=[
 #include <immintrin.h>
-#if !defined(__AMX_TILE__) || !defined(__AMX_INT8__) || !defined(__AMX_BF16__)
-#error "the declared AMX envelope does not define __AMX_TILE__, __AMX_INT8__, and __AMX_BF16__"
+#if !defined(__AVX512VBMI__) || !defined(__AVX512BITALG__) || !defined(__AMX_TILE__) || !defined(__AMX_INT8__) || !defined(__AMX_BF16__)
+#error "the declared AMX envelope does not define __AVX512VBMI__, __AVX512BITALG__, __AMX_TILE__, __AMX_INT8__, and __AMX_BF16__"
 #endif
 int main()
 {

@@ -1728,8 +1728,8 @@ namespace llaminar2
                         !std::equal(cohort->participants().begin(),cohort->participants().end(),row.shard_cohort->participants().begin()))
                         throw std::invalid_argument("CPU expert source layers changed original domain membership");
                 }
-                if(!cohort || domain.scope!=ExecutionDomainScope::NODE_LOCAL)
-                    throw std::invalid_argument("CPU joint serving requires positive original native fragments and NODE_LOCAL membership");
+                if(!cohort || (domain.scope!=ExecutionDomainScope::NODE_LOCAL && domain.scope!=ExecutionDomainScope::GLOBAL))
+                    throw std::invalid_argument("CPU joint serving requires positive original native fragments and NODE_LOCAL or GLOBAL membership");
                 std::vector<NativeCPUCollectiveProgram::Participant> members;
                 int original_node=-1;
                 for(const auto &member:cohort->participants()) {
@@ -1737,7 +1737,7 @@ namespace llaminar2
                         throw std::invalid_argument("CPU expert source contains foreign original rank");
                     const auto &rank=cluster_inventory_.ranks[static_cast<size_t>(member.world_rank)];
                     if(rank.rank!=member.world_rank || rank.cpu.numa_node!=member.address.numa_node ||
-                       (original_node>=0 && rank.node_id!=original_node))
+                       (domain.scope==ExecutionDomainScope::NODE_LOCAL && original_node>=0 && rank.node_id!=original_node))
                         throw std::invalid_argument("CPU expert source does not match original physical NODE_LOCAL/NUMA inventory");
                     original_node=rank.node_id;members.push_back({member.world_rank,member.address});
                 }
@@ -2372,9 +2372,11 @@ namespace llaminar2
                             .model_metadata = metadata,
                             .economy_policy =
                                 MoEOverlayMigrationEconomyPolicy{
+                                    // Device-resident controllers cannot observe step times.
                                     .payoff_horizon_tokens =
-                                        config_.moe_rebalance
-                                            .migration_payoff_horizon_tokens,
+                                        config_.moe_rebalance.migration_payoff_horizon_tokens != 0u
+                                            ? config_.moe_rebalance.migration_payoff_horizon_tokens
+                                            : moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens,
                                 },
                             .production_topology = production_topology,
                             .prepared_target_service_plan = prepared_target_service_plan,
@@ -4995,6 +4997,25 @@ namespace llaminar2
                         "Continuation retired-prefill progress exceeds the typed command sideband";
                 }
                 return false;
+            };
+        }
+
+        else if (config_.moe_rebalance.mode ==
+                     MoERebalanceRuntimeMode::Dynamic &&
+                 moe_expert_overlay_maintenance_service_ &&
+                 local_rank == source_rank)
+        {
+            /* A prompt of many chunks runs for seconds. The host authority prices movement from step times,
+             * so it needs the end of each chunk, not only the end of the prompt. */
+            retired_prefill_progress_sink =
+                [this](std::uint64_t completed_tokens, std::string *error) -> bool
+            {
+                if (error) error->clear();
+                host_retired_prefill_tokens_.fetch_add(completed_tokens, std::memory_order_acq_rel);
+                moe_expert_overlay_maintenance_service_->notifyInferenceProgress({
+                    .phase = MoEOverlayInferenceProgressPhase::Prefill,
+                    .completed_logical_tokens = completed_tokens});
+                return true;
             };
         }
 

@@ -521,7 +521,13 @@ namespace llaminar2
             // Model metadata
             int vocab_size = 0;              ///< Full vocabulary size
             int d_model = 0;                 ///< Hidden state dimension
+            int residual_width = 0;          ///< Full inter-stage residual trunk width (0 defaults to d_model)
             std::string architecture_name = "unknown";
+
+            [[nodiscard]] int effectiveResidualWidth() const noexcept
+            {
+                return residual_width > 0 ? residual_width : d_model;
+            }
 
             /// Same original shared owner as every local stage; raw mpi_ctx aliases it exactly for native rank transport.
             std::shared_ptr<IMPIContext> original_mpi_ctx;

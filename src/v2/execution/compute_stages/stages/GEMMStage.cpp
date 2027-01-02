@@ -587,7 +587,7 @@ namespace llaminar2
             (params_.verifier_row_range->physicalRows() == params_.m &&
              params_.verifier_row_range->capacity() == params_.m &&
              params_.verifier_row_range->countOwner() == nullptr);
-        if (params_.device_id.is_gpu() || params_.m != 1 ||
+        if (params_.device_id.is_gpu() || params_.m < 1 ||
             params_.projection_row_work || params_.request_rows ||
             !static_verifier_rows ||
             params_.gated_norm || params_.hc_branch_norm_input || params_.hc_down_output ||
@@ -602,20 +602,28 @@ namespace llaminar2
         {
             return CPURetainedTeamMode::None;
         }
-        const TensorType b_type = params_.B->native_type();
+        const auto *b_base = dynamic_cast<const TensorBase *>(params_.B);
+        if (!b_base)
+            return CPURetainedTeamMode::None;
+        const int effective_n =
+            !params_.output_range.empty() ? static_cast<int>(params_.output_range.size()) : params_.n;
+        const TensorType b_type = b_base->native_type();
         const bool is_native_quantised =
             native_quantised_formats::forQuantType(tensorTypeName(b_type)) != nullptr;
+        const bool is_floating_fp32_retained =
+            (b_type == TensorType::FP32) &&
+            (params_.m >= 2 ||
+             gemm::usesFixedTreeSkinnyFP32(
+                 effective_n,
+                 params_.k,
+                 effectiveTransposeBForWeight(b_base, effective_n, params_.k, params_.transpose_B)));
         const bool is_floating =
-            (b_type == TensorType::BF16 || b_type == TensorType::FP16 ||
-             (params_.m >= 2 && b_type == TensorType::FP32)) &&
+            (b_type == TensorType::BF16 || b_type == TensorType::FP16 || is_floating_fp32_retained) &&
             !params_.hc_residual_down &&
             params_.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8;
         if (!is_native_quantised && !is_floating)
             return CPURetainedTeamMode::None;
         if (is_native_quantised && !getWorkspace())
-            return CPURetainedTeamMode::None;
-        const auto *b_base = dynamic_cast<const TensorBase *>(params_.B);
-        if (!b_base)
             return CPURetainedTeamMode::None;
         if (params_.hc_residual_down &&
             params_.hc_residual_down->verifier_kernel_policy != LocalGPUExpertKernelPolicy::Generic)
@@ -695,8 +703,13 @@ namespace llaminar2
         if (auto *fp_kernel = dynamic_cast<gemm::FloatingPointGemmKernel *>(cached_gemm_))
         {
             const TensorType b_type = b_base->native_type();
-            if ((b_type != TensorType::BF16 && b_type != TensorType::FP16 &&
-                 !(params_.m >= 2 && b_type == TensorType::FP32)) ||
+            const bool fp32_ok =
+                (b_type == TensorType::FP32) &&
+                (params_.m >= 2 ||
+                 gemm::usesFixedTreeSkinnyFP32(
+                     effective_n, params_.k,
+                     effectiveTransposeBForWeight(b_base, effective_n, params_.k, params_.transpose_B)));
+            if ((b_type != TensorType::BF16 && b_type != TensorType::FP16 && !fp32_ok) ||
                 !validateMatrixExtent(a_base, "A", params_.m, params_.k) ||
                 !validateMatrixExtent(c_base, "C", params_.m, effective_n))
             {

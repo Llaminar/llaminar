@@ -76,13 +76,15 @@ std::array<GraphArenaStorageEntry, 7> makeDSparkCPUDraftFFNWorkspace(
 
 std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::string &predecessor,
     const std::string &prefix, std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar,
-    std::size_t layer, const BufferArena &arena)
+    std::size_t layer, const BufferArena &arena, int activeRows)
 {
     const auto &m = sidecar->manifest();
     const auto &g = m.block();
     const auto &policy = m.stagePolicy(layer);
     const auto device = sidecar->device();
-    const int rows = m.blockSize(), hidden = m.hidden();
+    const int arenaRows = m.blockSize(), hidden = m.hidden();
+    const int rows = activeRows > 0 ? activeRows : arenaRows;
+    require(rows > 0 && rows <= arenaRows, "draft FFN active rows must lie in [1, blockSize]");
     auto &store = *sidecar->manager_->preparedWeightStore();
     const auto &experts = sidecar->manager_->expertGemmRegistry();
 
@@ -93,7 +95,7 @@ std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::strin
         require(w->prepared && w->prepared->device == device && w->prepared->binding_id == w->binding_id && store.gemmKernel(*w->prepared),
                 "shared FFN must use its original prepared projection");
 
-    const auto f = [&](BufferId id, int width) { return root(arena, id, device, rows, width); };
+    const auto f = [&](BufferId id, int width) { return root(arena, id, device, arenaRows, width); };
     const auto trunk = f(B::DSPARK_TRUNK, g.hcWidth), mixes = f(B::DSPARK_HC_MIX, g.hcMix);
     const auto post = f(B::DSPARK_HC_POST, g.hc), comb = f(B::DSPARK_HC_COMB, g.hc * g.hc), norm = f(B::DSPARK_NORMALIZED, hidden);
     const auto routeIds = f(B::DSPARK_ROUTE_IDS, g.selectedExperts), routeWeights = f(B::DSPARK_ROUTE_WEIGHTS, g.selectedExperts);
@@ -210,21 +212,28 @@ std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::strin
 }
 
 std::string DSparkCPUDraftFFNGraph::appendBlocks(ComputeGraph &graph, const std::string &predecessor,
-    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const BufferArena &arena, const std::int32_t *step)
+    std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const BufferArena &arena,
+    const std::int32_t *step, int terminalActiveRows)
 {
     require(owner && owner->device().is_cpu() && graph.getNode(predecessor) && arena.isAllocated(),
             "complete CPU draft needs its original prepared owner, predecessor and arena");
     const auto &m = owner->manifest();
+    const int blockRows = m.blockSize();
+    const int lastLayerRows = (terminalActiveRows > 0 && !step) ? terminalActiveRows : blockRows;
+    require(lastLayerRows > 0 && lastLayerRows <= blockRows,
+            "terminal active draft rows must lie in [1, blockSize]");
     for (const auto &[id, spec] : makeDSparkCPUDraftFFNWorkspace(m, owner->device()))
         (void)root(arena, id, owner->device(), spec.shape[0], spec.shape[1]);
     auto edge = predecessor;
     // The FFN terminal joins both experts and retires the shared roots before
     // the next attention site reads its own immutable ring segment.
+    // Track 113 tight_rows: layers 0..stages-2 keep all blockRows; only the terminal layer trims to lastLayerRows.
     for (std::size_t layer = 0; layer < m.stages(); ++layer)
     {
         const auto prefix = "dspark.draft." + std::to_string(layer);
-        edge = DSparkCPUDraftAttentionGraph::append(graph, edge, prefix, owner, layer, arena, step);
-        edge = append(graph, edge, prefix, owner, layer, arena);
+        const int layerRows = (layer + 1u == m.stages()) ? lastLayerRows : blockRows;
+        edge = DSparkCPUDraftAttentionGraph::append(graph, edge, prefix, owner, layer, arena, step, layerRows);
+        edge = append(graph, edge, prefix, owner, layer, arena, layerRows);
     }
     return edge;
 }

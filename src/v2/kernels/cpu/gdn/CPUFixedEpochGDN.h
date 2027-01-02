@@ -662,23 +662,39 @@ namespace llaminar2::cpu_gdn_epoch
             return _mm256_mask_mov_ps(f_norm, is_sub, _mm256_castsi256_ps(sub_bits));
         }
 
-        /** @brief Exact IEEE-754 RNE rounding of FP64 lanes to FP32 kept in FP64 (fast normal path, zero traps). */
-        inline __m512d roundToFP32AsDouble(__m512d d) noexcept
+        /** @brief Magic-number branchless-subnormal IEEE-754 RNE FP64->FP32 kept in FP64 (zero vrndscale, zero traps). */
+        [[gnu::always_inline]] inline __m512d roundToFP32AsDouble(__m512d d) noexcept
         {
+            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
             const __m512i di = _mm512_castpd_si512(d);
-            const __m512i absd = _mm512_and_si512(di, _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL));
-            const __m512i abs_m1 = _mm512_add_epi64(absd, _mm512_set1_epi64(-1));
-            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_m1, _mm512_set1_epi64(0x380FFFFFFFFFFFFFLL));
+            const __m512i absd = _mm512_and_si512(di, kAbsMask);
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(absd, _mm512_set1_epi64(0x3810000000000000LL));
+            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(absd, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
+            if (__builtin_expect(is_huge != 0, 0))
+            {
+                const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
+                if (is_sub == 0)
+                    return d_norm;
+                const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
+                const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
+                const __m512d r_sub = _mm512_castsi512_pd(
+                    _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
+                                    _mm512_and_si512(di, kSignMask)));
+                return _mm512_mask_mov_pd(d_norm, is_sub, r_sub);
+            }
+            const __m512i lsb = _mm512_and_si512(_mm512_srli_epi64(di, 29), _mm512_set1_epi64(1));
+            const __m512d r_norm = _mm512_castsi512_pd(
+                _mm512_and_si512(_mm512_add_epi64(_mm512_add_epi64(di, _mm512_set1_epi64(0x0FFFFFFFLL)), lsb),
+                                 _mm512_set1_epi64(~0x1FFFFFFFLL)));
             if (__builtin_expect(is_sub == 0, 1))
-                return _mm512_cvtps_pd(_mm512_cvtpd_ps(d));
-            const __m512d d_sub = _mm512_mul_pd(
-                _mm512_roundscale_pd(_mm512_mul_pd(_mm512_maskz_mov_pd(is_sub, d), _mm512_set1_pd(0x1p+149)),
-                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
-                _mm512_set1_pd(0x1p-149));
-            if (is_sub == 0xFF)
-                return d_sub;
-            const __m512d d_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(static_cast<__mmask8>(~is_sub), d)));
-            return _mm512_mask_mov_pd(d_norm, is_sub, d_sub);
+                return r_norm;
+            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
+            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(_mm512_maskz_mov_pd(is_sub, d), kMagic), kMagic);
+            const __m512d r_sub = _mm512_castsi512_pd(
+                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
+                                _mm512_and_si512(di, kSignMask)));
+            return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
         }
 
         /** @brief Boldo-Melquiond Round-To-Odd exact FP32 FMA via Knuth TwoSum (zero double rounding). */
@@ -716,38 +732,46 @@ namespace llaminar2::cpu_gdn_epoch
             return roundToFP32AsDouble(s_rto);
         }
 
-        /** @brief Fast exact IEEE-754 RNE FP32 FMA in FP64 (zero-roundscale normal fast path + single-roundscale subnormal path). */
-        inline __m512d fmaAsDoubleExact(__m512d da, __m512d db, __m512d dc) noexcept
+        /** @brief Magic-number IEEE-754 RNE FP32-exact FMA in FP64 (2c integer-RNE normal, 8c magic-RNE subnormal). */
+        [[gnu::always_inline]] inline __m512d fmaAsDoubleExact(__m512d da, __m512d db, __m512d dc) noexcept
         {
+            const __m512i kAbsMask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+            const __m512i kSignMask = _mm512_set1_epi64(static_cast<std::int64_t>(0x8000000000000000ULL));
+            const __m512i kHalfBit = _mm512_set1_epi64(0x10000000LL);
             const __m512d s = _mm512_fmadd_pd(da, db, dc);
             const __m512i si = _mm512_castpd_si512(s);
-            const __m512i abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
-            const __m512i abs_s = _mm512_and_si512(si, abs_mask);
-            const __m512i abs_m1 = _mm512_add_epi64(abs_s, _mm512_set1_epi64(-1));
-            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_m1, _mm512_set1_epi64(0x380FFFFFFFFFFFFFLL));
-            if (__builtin_expect(is_sub == 0, 1))
+            const __m512i abs_s = _mm512_and_si512(si, kAbsMask);
+            const __mmask8 is_sub = _mm512_cmplt_epu64_mask(abs_s, _mm512_set1_epi64(0x3810000000000000LL));
+            const __mmask8 is_huge = _mm512_cmpge_epu64_mask(abs_s, _mm512_set1_epi64(0x47EFFFFFE0000000LL));
+            if (__builtin_expect((is_sub | is_huge) == 0, 1))
             {
                 const __mmask8 tie = _mm512_cmpeq_epi64_mask(
-                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), _mm512_set1_epi64(0x10000000LL));
-                if (__builtin_expect(tie == 0, 1))
-                    return _mm512_cvtps_pd(_mm512_cvtpd_ps(s));
-                return fmaAsDoubleRTOFallback(da, db, dc);
+                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit);
+                if (__builtin_expect(tie != 0, 0))
+                    return fmaAsDoubleRTOFallback(da, db, dc);
+                return _mm512_castsi512_pd(
+                    _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
             }
-            const __mmask8 not_sub = static_cast<__mmask8>(~is_sub);
-            const __m512d s_sc = _mm512_mul_pd(_mm512_maskz_mov_pd(is_sub, s), _mm512_set1_pd(0x1p+149));
-            const __m512d r_sc = _mm512_roundscale_pd(s_sc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            const __m512i diff_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sc, r_sc)), abs_mask);
-            const __mmask8 tie_sub = static_cast<__mmask8>(
-                is_sub & _mm512_cmpeq_epi64_mask(diff_abs, _mm512_set1_epi64(0x3FE0000000000000LL)));
-            const __mmask8 tie_norm = static_cast<__mmask8>(
-                not_sub & _mm512_cmpeq_epi64_mask(
-                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), _mm512_set1_epi64(0x10000000LL)));
-            if (__builtin_expect((tie_norm | tie_sub) != 0, 0))
+            if (__builtin_expect(is_huge != 0, 0))
                 return fmaAsDoubleRTOFallback(da, db, dc);
-            const __m512d r_sub = _mm512_mul_pd(r_sc, _mm512_set1_pd(0x1p-149));
+            const __m512d kMagic = _mm512_set1_pd(0x1.8p-97);
+            const __m512d s_sub = _mm512_maskz_mov_pd(is_sub, s);
+            const __m512d r_sub_raw = _mm512_sub_pd(_mm512_add_pd(s_sub, kMagic), kMagic);
+            const __m512i err_abs = _mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(s_sub, r_sub_raw)), kAbsMask);
+            const __mmask8 tie_sub = static_cast<__mmask8>(
+                is_sub & _mm512_cmpeq_epi64_mask(err_abs, _mm512_set1_epi64(0x3690000000000000LL)));
+            const __mmask8 tie_norm = static_cast<__mmask8>(
+                static_cast<__mmask8>(~is_sub) & _mm512_cmpeq_epi64_mask(
+                    _mm512_and_si512(si, _mm512_set1_epi64(0x1FFFFFFFLL)), kHalfBit));
+            if (__builtin_expect((tie_sub | tie_norm) != 0, 0))
+                return fmaAsDoubleRTOFallback(da, db, dc);
+            const __m512d r_sub = _mm512_castsi512_pd(
+                _mm512_or_si512(_mm512_and_si512(_mm512_castpd_si512(r_sub_raw), kAbsMask),
+                                _mm512_and_si512(si, kSignMask)));
             if (is_sub == 0xFF)
                 return r_sub;
-            const __m512d r_norm = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_maskz_mov_pd(not_sub, s)));
+            const __m512d r_norm = _mm512_castsi512_pd(
+                _mm512_and_si512(_mm512_add_epi64(si, kHalfBit), _mm512_set1_epi64(~0x1FFFFFFFLL)));
             return _mm512_mask_mov_pd(r_norm, is_sub, r_sub);
         }
 
@@ -960,7 +984,8 @@ namespace llaminar2::cpu_gdn_epoch
             const float *const *v_rows,
             const float *decays,
             const float *betas,
-            std::uint64_t &min_nonzero_abs64_out) noexcept
+            std::uint64_t &min_nonzero_abs64_out,
+            int col_off = 0) noexcept
         {
             const __m512d first_decay = _mm512_set1_pd(static_cast<double>(decays[0]));
             const __m512d neg_one = _mm512_set1_pd(-1.0);
@@ -971,7 +996,7 @@ namespace llaminar2::cpu_gdn_epoch
             for (int j = 0; j < kw; ++j)
             {
                 const __m512d key = _mm512_set1_pd(static_cast<double>(k_rows[0][j]));
-                double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols;
+                double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols + col_off;
 #pragma GCC unroll 4
                 for (int z = 0; z < Vecs64; ++z)
                 {
@@ -986,7 +1011,7 @@ namespace llaminar2::cpu_gdn_epoch
 #pragma GCC unroll 4
                 for (int z = 0; z < Vecs64; ++z)
                 {
-                    const __m512d vp = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(v_rows[p] + z * 8));
+                    const __m512d vp = cvtFP32ToFP64NoTrap(_mm256_loadu_ps(v_rows[p] + col_off + z * 8));
                     const __m512d diff = fmaAsDoubleExact(neg_one, sums[z], vp);
                     sums[z] = roundToFP32AsDouble(_mm512_mul_pd(diff, beta));
                 }
@@ -1001,7 +1026,7 @@ namespace llaminar2::cpu_gdn_epoch
                     {
                         const __m512d key = _mm512_set1_pd(static_cast<double>(k_rows[p][j]));
                         const __m512d next_key = _mm512_set1_pd(static_cast<double>(k_rows[p + 1][j]));
-                        double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols;
+                        double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols + col_off;
 #pragma GCC unroll 4
                         for (int z = 0; z < Vecs64; ++z)
                         {
@@ -1023,7 +1048,7 @@ namespace llaminar2::cpu_gdn_epoch
                     for (int j = 0; j < kw; ++j)
                     {
                         const __m512d key = _mm512_set1_pd(static_cast<double>(k_rows[p][j]));
-                        double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols;
+                        double *row = d_slice_matrix + static_cast<std::size_t>(j) * slice_cols + col_off;
 #pragma GCC unroll 4
                         for (int z = 0; z < Vecs64; ++z)
                         {
@@ -1206,7 +1231,7 @@ namespace llaminar2::cpu_gdn_epoch
 #if defined(__AVX2__)
         if (activeISALevel() >= ISALevel::AVX2)
         {
-            constexpr int v256 = Rows <= 2 ? 4 : 2;
+            constexpr int v256 = Rows <= 3 ? 4 : 2;
             for (; vi + v256 * 8 <= slice_cols; vi += v256 * 8)
                 projectPrecomputedTile<SIMD256, Rows, v256>(kw, slice_cols, slice_matrix, v_rows, x, c, phase, vi, output, output_stride);
             for (; vi + 8 <= slice_cols; vi += 8)
@@ -1492,10 +1517,20 @@ namespace llaminar2::cpu_gdn_epoch
                 if (in_fp64)
                 {
                     std::uint64_t min_nz64 = 0x7FF0000000000000ULL;
-                    if (slice_cols == 32)
-                        subnormal_safe_avx512::flushTileSubnormalSafe<4>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
-                    else if (slice_cols == 64)
-                        subnormal_safe_avx512::flushTileSubnormalSafe<8>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
+                    if (slice_cols >= 32)
+                    {
+                        // Flush 16 columns at a time (16 KiB FP64 working set, 4 ZMM accumulators)
+                        // so 32-col / 64-col ordinary slices transitioning to FP64 stay 100% L1d-resident
+                        // with zero ZMM register spills.
+                        for (int col_off = 0; col_off < slice_cols; col_off += 16)
+                        {
+                            std::uint64_t strip_min = 0x7FF0000000000000ULL;
+                            subnormal_safe_avx512::flushTileSubnormalSafe<2>(
+                                kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, strip_min, col_off);
+                            if (strip_min < min_nz64)
+                                min_nz64 = strip_min;
+                        }
+                    }
                     else if (slice_cols == 16)
                         subnormal_safe_avx512::flushTileSubnormalSafe<2>(kw, slice_cols, d_slice_matrix, k_rows, v_rows, decays, betas, min_nz64);
                     else
@@ -1618,116 +1653,6 @@ namespace llaminar2::cpu_gdn_epoch
                 .projection_groups = static_cast<std::uint64_t>(projection_groups),
                 .grouped_rows = static_cast<std::uint64_t>(grouped_rows),
                 .checkpoint_flushes = static_cast<std::uint64_t>(checkpoint_flushes)};
-    }
-
-    /**
-     * @brief Advance one independent value slice `[v_begin, v_end)` in core-private storage.
-     *
-     * Stages the head's `[kw x slice_cols]` checkpoint slice (`<= 32 KiB`) once from `initial + 1`
-     * into a core-private stack buffer, executes all epochs locally (eliminating cross-core MESIF
-     * coherency bouncing), and writes the terminal slice back to `working + 1` once. Preserves
-     * exact bit-for-bit FP32 arithmetic and IEEE subnormals.
-     */
-    inline CPUFixedEpochObservations runValueSlice(const CPUGDNStateLayout &layout, const float *initial, float *working,
-        const float *q, const float *k, const float *v, const float *decay, const float *beta,
-        int rows, int qk_stride, int v_stride, int gate_stride, float *output, int output_stride,
-        int v_begin, int v_end)
-    {
-        const int kw = layout.keyWidth();
-        const int vw = layout.valueWidth();
-        const int slice_cols = v_end - v_begin;
-        const CPUGDNStateLayout slice_layout(1, kw, slice_cols);
-        const int srf = slice_layout.recordFloats();
-
-        alignas(64) float slice_matrix[kMaxValueSliceKeyWidth * kMaxValueSliceCols];
-        alignas(64) float local_records[CPUGDNStateLayout::kPeriod * kMaxValueSliceRecordFloats];
-        alignas(64) float x[4 * 512], coefficients[4 * CPUGDNStateLayout::kPeriod];
-
-        // Stage initial checkpoint slice once from shared state into core-private L1d.
-        const float *src_mat = initial + 1;
-        for (int j = 0; j < kw; ++j)
-            std::memcpy(slice_matrix + static_cast<size_t>(j) * slice_cols,
-                src_mat + static_cast<size_t>(j) * vw + v_begin,
-                static_cast<size_t>(slice_cols) * sizeof(float));
-
-        int phase = static_cast<int>(initial[0]);
-        for (int p = 0; p < phase; ++p)
-        {
-            const float *src_rec = layout.record(initial, p);
-            float *dst_rec = local_records + static_cast<size_t>(p) * srf;
-            std::memcpy(dst_rec, src_rec, static_cast<size_t>(kw) * sizeof(float));
-            std::memcpy(dst_rec + kw, src_rec + kw + v_begin, static_cast<size_t>(slice_cols) * sizeof(float));
-            dst_rec[kw + slice_cols] = src_rec[kw + vw];
-            dst_rec[kw + slice_cols + 1] = src_rec[kw + vw + 1];
-        }
-
-        int projection_groups = 0, grouped_rows = 0, checkpoint_flushes = 0;
-        for (int first = 0; first < rows;)
-        {
-            const int count = std::min({4, rows - first, CPUGDNStateLayout::kPeriod - phase});
-            for (int r = 0; r < count; ++r)
-            {
-                const int row = first + r;
-                float *raw = local_records + static_cast<size_t>(phase + r) * srf;
-                std::memcpy(raw, k + static_cast<std::size_t>(row) * qk_stride, kw * sizeof(float));
-                std::memcpy(raw + kw, v + static_cast<std::size_t>(row) * v_stride + v_begin,
-                    static_cast<std::size_t>(slice_cols) * sizeof(float));
-                raw[kw + slice_cols] = decay[row * gate_stride];
-                raw[kw + slice_cols + 1] = beta[row * gate_stride];
-            }
-            const float *queries = q + static_cast<size_t>(first) * qk_stride;
-            switch (count)
-            {
-                case 1: contractQueries<1>(slice_layout, local_records, queries, qk_stride, phase, x, coefficients); break;
-                case 2: contractQueries<2>(slice_layout, local_records, queries, qk_stride, phase, x, coefficients); break;
-                case 3: contractQueries<3>(slice_layout, local_records, queries, qk_stride, phase, x, coefficients); break;
-                case 4: contractQueries<4>(slice_layout, local_records, queries, qk_stride, phase, x, coefficients); break;
-            }
-            float *out = output + static_cast<std::size_t>(first) * output_stride + v_begin;
-            switch (count)
-            {
-                case 1: projectRange<1>(slice_layout, slice_matrix, local_records, x, coefficients, phase, out, output_stride, 0, slice_cols); break;
-                case 2: projectRange<2>(slice_layout, slice_matrix, local_records, x, coefficients, phase, out, output_stride, 0, slice_cols); break;
-                case 3: projectRange<3>(slice_layout, slice_matrix, local_records, x, coefficients, phase, out, output_stride, 0, slice_cols); break;
-                case 4: projectRange<4>(slice_layout, slice_matrix, local_records, x, coefficients, phase, out, output_stride, 0, slice_cols); break;
-            }
-            ++projection_groups;
-            if (count > 1) grouped_rows += count;
-            if (phase + count == CPUGDNStateLayout::kPeriod)
-            {
-                // slice_matrix is already contiguous 16 KiB in L1d — flush in place with zero copy.
-#if defined(__AVX512F__)
-                if (activeISALevel() == ISALevel::AVX512 && slice_cols == 16)
-                    flushTile<SIMD512, 1>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
-                else if (activeISALevel() == ISALevel::AVX512 && slice_cols == 32)
-                    flushTile<SIMD512, 2>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
-                else
-#endif
-#if defined(__AVX2__)
-                if (activeISALevel() >= ISALevel::AVX2 && slice_cols == 32)
-                    flushTile<SIMD256, 4>(slice_layout, slice_matrix, local_records, 0, slice_matrix);
-                else
-#endif
-                    flushCheckpointRange(slice_layout, slice_matrix, local_records, slice_matrix, 0, slice_cols);
-                phase = 0;
-                ++checkpoint_flushes;
-            }
-            else
-                phase += count;
-            first += count;
-        }
-
-        // Publish final checkpoint slice once back to shared state.
-        float *dst_mat = working + 1;
-        for (int j = 0; j < kw; ++j)
-            std::memcpy(dst_mat + static_cast<size_t>(j) * vw + v_begin,
-                slice_matrix + static_cast<size_t>(j) * slice_cols,
-                static_cast<size_t>(slice_cols) * sizeof(float));
-
-        return {.heads = 1u,
-            .projection_groups = static_cast<std::uint64_t>(projection_groups),
-            .grouped_rows = static_cast<std::uint64_t>(grouped_rows),
-            .checkpoint_flushes = static_cast<std::uint64_t>(checkpoint_flushes)};
     }
 
     /**

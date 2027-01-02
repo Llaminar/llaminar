@@ -1348,6 +1348,14 @@ namespace llaminar2
                 lm_params.prepared_ref,
                 lm_params.serial_equivalent_partition_width,
                 lm_params.bias_tensor);
+        const char *lm_quant_name = lm_params.lm_head_weight
+            ? tensorTypeName(lm_params.lm_head_weight->native_type())
+            : nullptr;
+        const bool lm_is_native_quant =
+            lm_quant_name != nullptr &&
+            native_quantised_formats::forQuantType(lm_quant_name) != nullptr;
+        const bool lm_wider_than_q4_shadow =
+            cpu::lm_head_shadow::isNativeQuantWiderThanQ4Shadow(lm_quant_name);
         bool terminal_allgather_fused = false;
         const bool use_cpu_ordinary_shadow_screen =
             !device.is_gpu() &&
@@ -1363,16 +1371,18 @@ namespace llaminar2
             lm_params.lm_head_weight != nullptr &&
             lm_params.prepared_store != nullptr &&
             lm_params.prepared_ref.has_value() &&
-            native_quantised_formats::forQuantType(
-                tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr &&
+            lm_is_native_quant &&
             (!use_column_parallel ||
              (lm_terminal_collective != MTPTerminalLogitsCollective::None &&
               config_.tp_ctx != nullptr &&
               config_.tp_ctx->degree() > 1));
         if (use_cpu_ordinary_shadow_screen)
         {
+            const auto cpu_ordinary_mode = lm_wider_than_q4_shadow
+                ? cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified
+                : cpu::lm_head_shadow::CPULMHeadShadowMode::NativeCompactArgmax;
             lm_params.cpu_shadow_screen = LMHeadStage::CPUShadowScreenConfig{
-                .mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified),
+                .mode = static_cast<std::uint8_t>(cpu_ordinary_mode),
                 .gathered_logits = nullptr,
                 .gathered_logits_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                 .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
@@ -1394,8 +1404,7 @@ namespace llaminar2
                 lm_params.lm_head_weight != nullptr &&
                 lm_params.prepared_store != nullptr &&
                 lm_params.prepared_ref.has_value() &&
-                native_quantised_formats::forQuantType(
-                    tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr;
+                lm_wider_than_q4_shadow;
             lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
                 .pairs_output = buffers_.logits,
                 .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
@@ -1818,6 +1827,14 @@ namespace llaminar2
                     lm_params.prepared_ref,
                     lm_params.serial_equivalent_partition_width,
                     lm_params.bias_tensor);
+            const char *lm_quant_name = lm_params.lm_head_weight
+                ? tensorTypeName(lm_params.lm_head_weight->native_type())
+                : nullptr;
+            const bool lm_is_native_quant =
+                lm_quant_name != nullptr &&
+                native_quantised_formats::forQuantType(lm_quant_name) != nullptr;
+            const bool lm_wider_than_q4_shadow =
+                cpu::lm_head_shadow::isNativeQuantWiderThanQ4Shadow(lm_quant_name);
             bool terminal_allgather_fused = false;
             const bool use_cpu_ordinary_shadow_screen =
                 !device.is_gpu() &&
@@ -1833,16 +1850,18 @@ namespace llaminar2
                 lm_params.lm_head_weight != nullptr &&
                 lm_params.prepared_store != nullptr &&
                 lm_params.prepared_ref.has_value() &&
-                native_quantised_formats::forQuantType(
-                    tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr &&
+                lm_is_native_quant &&
                 (!use_column_parallel ||
                  (lm_terminal_collective != MTPTerminalLogitsCollective::None &&
                   config_.tp_ctx != nullptr &&
                   config_.tp_ctx->degree() > 1));
             if (use_cpu_ordinary_shadow_screen)
             {
+                const auto cpu_ordinary_mode = lm_wider_than_q4_shadow
+                    ? cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified
+                    : cpu::lm_head_shadow::CPULMHeadShadowMode::NativeCompactArgmax;
                 lm_params.cpu_shadow_screen = LMHeadStage::CPUShadowScreenConfig{
-                    .mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified),
+                    .mode = static_cast<std::uint8_t>(cpu_ordinary_mode),
                     .gathered_logits = nullptr,
                     .gathered_logits_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                     .vocab_offset = use_column_parallel ? (config_.tp_device_idx * config_.vocab_local) : 0,
@@ -1864,8 +1883,7 @@ namespace llaminar2
                     lm_params.lm_head_weight != nullptr &&
                     lm_params.prepared_store != nullptr &&
                     lm_params.prepared_ref.has_value() &&
-                    native_quantised_formats::forQuantType(
-                        tensorTypeName(lm_params.lm_head_weight->native_type())) != nullptr;
+                    lm_wider_than_q4_shadow;
                 lm_params.cpu_verifier_compact_argmax = LMHeadStage::CPUCompactVerifierArgmaxConfig{
                     .pairs_output = buffers_.logits,
                     .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),

@@ -111,6 +111,10 @@ void validatePlacement(const Qwen4ExpMemoryGeometry &geometry, const Qwen4ExpBuf
         switch (*dimensions.ngram_lookup)
         {
         case ImmutableRowLookupExecution::HostProvider: break;
+        case ImmutableRowLookupExecution::FixedHeadShardCPU:
+            if (!dimensions.device.is_cpu())
+                throw std::invalid_argument("Flash Next CPU fixed-head lookup requires a CPU PLE consumer");
+            break;
         case ImmutableRowLookupExecution::FixedHeadShardGPU:
         case ImmutableRowLookupExecution::ResidentGPU:
         case ImmutableRowLookupExecution::AdaptiveGPUCache:
@@ -244,7 +248,9 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
         : 0;
     const bool sparse_q8 = owns_sparse && !dimensions.paged_serving_state &&
         qwen4exp::usesQwenSparseQ8Screening(dimensions.device.type, pools);
-    const bool host_storage = dimensions.ngram_lookup && *dimensions.ngram_lookup == ImmutableRowLookupExecution::HostProvider;
+    const bool host_storage = dimensions.ngram_lookup &&
+        (*dimensions.ngram_lookup == ImmutableRowLookupExecution::HostProvider ||
+         *dimensions.ngram_lookup == ImmutableRowLookupExecution::FixedHeadShardCPU);
     const bool fixed_storage = dimensions.ngram_lookup==ImmutableRowLookupExecution::FixedHeadShardGPU;
     const auto selected = [owns_ple, owns_sparse, gpu, sparse_q8, host_storage, fixed_storage,
         pipeline_wire = dimensions.ngram_fixed_pipeline_scratch_words != 0,

@@ -2444,7 +2444,10 @@ bool OrchestrationRunner::buildExecutionPlan()
         const bool sparse_overlay_payload =
             overlay_execution_for_load &&
             !overlay_execution_for_load->currentRankPlan().loads_root_weights;
-        if (sparse_overlay_payload)
+        const bool sparse_cpu_ssd_moe_payload =
+            plan_.runtime.moe_expert_storage_policy.enabled() &&
+            planningModelMetadata().memoryProfile().expert_count > 0;
+        if (sparse_overlay_payload || sparse_cpu_ssd_moe_payload)
         {
             weight_config.payload_access_pattern =
                 ModelPayloadAccessPattern::SparseSelection;
@@ -3753,8 +3756,27 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
 
         // Phase 1: Cluster topology
         data.cluster = &cluster_inventory_;
-        // The real team of this rank. A container can allow fewer threads than the socket has cores.
-        data.threads_per_rank = omp_get_max_threads();
+        // The real team of each rank. Heterogeneous nodes can have distinct thread budgets.
+        int min_threads = omp_get_max_threads();
+        int max_threads = min_threads;
+        if (!cluster_inventory_.ranks.empty())
+        {
+            int observed_min = std::numeric_limits<int>::max();
+            int observed_max = 0;
+            for (const auto &r : cluster_inventory_.ranks)
+            {
+                const int t = r.cpu_worker_threads > 0 ? r.cpu_worker_threads : omp_get_max_threads();
+                observed_min = std::min(observed_min, t);
+                observed_max = std::max(observed_max, t);
+            }
+            if (observed_max > 0)
+            {
+                min_threads = observed_min;
+                max_threads = observed_max;
+            }
+        }
+        data.threads_per_rank = min_threads;
+        data.threads_per_rank_max = max_threads;
         data.bind_policy = "socket";
 
         // Phase 2: Inference configuration
@@ -3762,17 +3784,40 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
             DeviceId device = DeviceAddressAdapter::toDeviceId(plan_.primary_device);
             std::ostringstream dev_oss;
             dev_oss << device.to_string();
-            if (device.is_cpu() && cluster_inventory_.world_size > 1)
+            const int effective_tp = plan_.totalTPDegree();
+            if (device.is_cpu() && cluster_inventory_.world_size > 1 && !cluster_inventory_.ranks.empty())
             {
-                int sockets = cluster_inventory_.ranks[0].cpu_sockets;
-                int cores_per_socket = cluster_inventory_.ranks[0].cpu_cores;
-                dev_oss << " (" << sockets << "S x " << cores_per_socket << "C, TP=" << cluster_inventory_.world_size << ")";
+                int min_sockets = cluster_inventory_.ranks[0].cpu_sockets;
+                int max_sockets = min_sockets;
+                int min_cores = cluster_inventory_.ranks[0].cpu_cores;
+                int max_cores = min_cores;
+                for (const auto &r : cluster_inventory_.ranks)
+                {
+                    min_sockets = std::min(min_sockets, r.cpu_sockets);
+                    max_sockets = std::max(max_sockets, r.cpu_sockets);
+                    min_cores = std::min(min_cores, r.cpu_cores);
+                    max_cores = std::max(max_cores, r.cpu_cores);
+                }
+                dev_oss << " (";
+                if (min_sockets == max_sockets)
+                    dev_oss << min_sockets << "S";
+                else
+                    dev_oss << min_sockets << "-" << max_sockets << "S";
+                dev_oss << " x ";
+                if (min_cores == max_cores)
+                    dev_oss << min_cores << "C";
+                else
+                    dev_oss << min_cores << "-" << max_cores << "C";
+                if (effective_tp > 1)
+                    dev_oss << ", TP=" << effective_tp;
+                else
+                    dev_oss << ", ranks=" << cluster_inventory_.world_size;
+                dev_oss << ")";
             }
             data.device_description = dev_oss.str();
 
             // Parallelism
             std::ostringstream par_oss;
-            int effective_tp = plan_.totalTPDegree();
             par_oss << "TP=" << effective_tp;
             if (effective_tp > 1)
             {
@@ -3781,7 +3826,10 @@ bool OrchestrationRunner::publishPhysicalMemoryAuthority()
                 else if (plan_.usesLocalTP())
                     par_oss << " (local)";
             }
-            par_oss << " | PP=" << config_.pp_degree;
+            const int effective_pp = std::max(
+                config_.pp_degree,
+                static_cast<int>(config_.pp_stage_definitions.size()));
+            par_oss << " | PP=" << effective_pp;
             data.parallelism = par_oss.str();
 
             // Precision

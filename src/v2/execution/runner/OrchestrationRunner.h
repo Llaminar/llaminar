@@ -1403,7 +1403,9 @@ namespace llaminar2
             int accepted_speculative_prefix,
             bool budget_limited,
             bool rollback,
-            const MTPPublicationWitness &publication);
+            const MTPPublicationWitness &publication,
+            float observed_step_us = 0.0f,
+            float observed_serial_t0_us = 0.0f);
         GenerationResult decodeStepMTP();
         /**
          * @brief Diagnostic host oracle checking committed MTP prefix state against serial replay.
@@ -2362,6 +2364,8 @@ namespace llaminar2
          */
         std::atomic<std::uint64_t>
             hosted_device_generation_decode_progress_retired_{0u};
+        /** Prompt tokens whose chunks the host movement authority has already seen in the current command. */
+        std::atomic<std::uint64_t> host_retired_prefill_tokens_{0u};
         /**
          * @brief Per-request state initialized by prefillBatch().
          *

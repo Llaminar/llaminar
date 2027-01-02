@@ -5377,6 +5377,12 @@ namespace llaminar2
         virtual DeviceId primaryDeviceId() const { return DeviceId::cpu(); }
 
         /**
+         * @brief Whether a non-embedding CPU pipeline stage requires original token IDs on decode
+         *        (e.g., DeepSeek-V4 hash-routed layers or in-stage PLE/n-gram lookup).
+         */
+        virtual bool requiresDecodeTokenIds() const { return false; }
+
+        /**
          * @brief Return the CPU SSD routed-expert storage cache when active on this runner.
          */
         virtual std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept

@@ -21,9 +21,7 @@
 #include <immintrin.h>
 #endif
 
-#if defined(__AVX2__)
-#include "../../../kernels/cpu/simd/AVX2Helpers.h"
-#endif
+#include "../../../kernels/cpu/primitives/SIMDFastExp.h"
 
 // GPU kernel declarations
 #ifdef HAVE_CUDA
@@ -50,7 +48,7 @@ namespace llaminar2
     {
         for (size_t j = 0; j < cols; ++j)
         {
-            const float sig = 1.0f / (1.0f + std::exp(-gate_row[j]));
+            const float sig = cpu::simd_math::fastSigmoidfScalar(gate_row[j]);
             out_row[j] = sig * inp_row[j];
         }
     }
@@ -64,13 +62,13 @@ namespace llaminar2
         for (; j < vec_end; j += 8)
         {
             __m256 vg = _mm256_loadu_ps(gate_row + j);
-            __m256 vsig = avx2::fast_sigmoid(vg);
+            __m256 vsig = cpu::simd_math::fastSigmoidfAVX2(vg);
             __m256 vinp = _mm256_loadu_ps(inp_row + j);
             _mm256_storeu_ps(out_row + j, _mm256_mul_ps(vsig, vinp));
         }
         for (; j < cols; ++j)
         {
-            const float sig = 1.0f / (1.0f + std::exp(-gate_row[j]));
+            const float sig = cpu::simd_math::fastSigmoidfScalar(gate_row[j]);
             out_row[j] = sig * inp_row[j];
         }
     }
@@ -80,44 +78,18 @@ namespace llaminar2
     void attention_gate_row_avx512(const float *gate_row, const float *inp_row,
                                    float *out_row, size_t cols)
     {
-        const __m512 vone = _mm512_set1_ps(1.0f);
-        const __m512 vneg = _mm512_set1_ps(-1.0f);
-        const __m512 vmin = _mm512_set1_ps(-88.0f);
-        const __m512 vmax = _mm512_set1_ps(88.0f);
-        const __m512 vlog2e = _mm512_set1_ps(1.4426950408889634f);
-        const __m512 vc0 = _mm512_set1_ps(1.0f);
-        const __m512 vc1 = _mm512_set1_ps(0.6931471805599453f);
-        const __m512 vc2 = _mm512_set1_ps(0.2402265069591007f);
-        const __m512 vc3 = _mm512_set1_ps(0.0555041086648216f);
-        const __m512 vc4 = _mm512_set1_ps(0.0096181291076285f);
-        const __m512 vc5 = _mm512_set1_ps(0.0013333558146428f);
-
         size_t j = 0;
         const size_t vec_end = cols & ~static_cast<size_t>(15);
         for (; j < vec_end; j += 16)
         {
             __m512 vg = _mm512_loadu_ps(gate_row + j);
-            __m512 neg_g = _mm512_max_ps(vmin, _mm512_min_ps(vmax, _mm512_mul_ps(vg, vneg)));
-            __m512 neg_g_scaled = _mm512_mul_ps(neg_g, vlog2e);
-            __m512 vn = _mm512_roundscale_ps(neg_g_scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            __m512 vf = _mm512_sub_ps(neg_g_scaled, vn);
-            __m512 vp = _mm512_fmadd_ps(vc5, vf, vc4);
-            vp = _mm512_fmadd_ps(vp, vf, vc3);
-            vp = _mm512_fmadd_ps(vp, vf, vc2);
-            vp = _mm512_fmadd_ps(vp, vf, vc1);
-            vp = _mm512_fmadd_ps(vp, vf, vc0);
-            __m512i vi_n = _mm512_cvtps_epi32(vn);
-            vi_n = _mm512_add_epi32(vi_n, _mm512_set1_epi32(127));
-            vi_n = _mm512_slli_epi32(vi_n, 23);
-            __m512 v2n = _mm512_castsi512_ps(vi_n);
-            __m512 vexp = _mm512_mul_ps(vp, v2n);
-            __m512 vsig = _mm512_div_ps(vone, _mm512_add_ps(vone, vexp));
+            __m512 vsig = cpu::simd_math::fastSigmoidfAVX512(vg);
             __m512 vinp = _mm512_loadu_ps(inp_row + j);
             _mm512_storeu_ps(out_row + j, _mm512_mul_ps(vsig, vinp));
         }
         for (; j < cols; ++j)
         {
-            const float sig = 1.0f / (1.0f + std::exp(-gate_row[j]));
+            const float sig = cpu::simd_math::fastSigmoidfScalar(gate_row[j]);
             out_row[j] = sig * inp_row[j];
         }
     }
