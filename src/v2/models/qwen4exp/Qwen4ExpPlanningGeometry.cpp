@@ -6,10 +6,10 @@
 #include "Qwen4ExpConfig.h"
 #include "Qwen4ExpPublishedGeometry.h"
 #include "Qwen4ExpSidecarManifest.h"
-#include "../../kernels/common/SparseQueryExecutionProgram.h"
-#include "../../loaders/ModelLoader.h"
-#include "../../loaders/PredictorQ4_0Repack.h"
-#include "../../loaders/PreparedWeightRepresentationContract.h"
+#include "kernels/common/SparseQueryExecutionProgram.h"
+#include "loaders/ModelLoader.h"
+#include "loaders/PredictorQ4_0Repack.h"
+#include "loaders/PreparedWeightRepresentationContract.h"
 
 #include <algorithm>
 #include <array>

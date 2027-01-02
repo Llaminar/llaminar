@@ -1026,6 +1026,8 @@ namespace llaminar2
          *
          * Defaults to computeStageTypeName(type()). Model-owned stages returning a
          * generic MODEL_* category override this to emit their specific operation label.
+         * Overrides MUST return a pointer with static storage duration (or at least
+         * outliving the graph and StageTimeline, which stores the raw const char *).
          */
         virtual const char *stageTypeName() const
         {

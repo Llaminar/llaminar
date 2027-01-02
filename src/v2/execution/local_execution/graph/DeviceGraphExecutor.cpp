@@ -1095,7 +1095,7 @@ namespace llaminar2
             if (!tensor)
             {
                 LOG_ERROR("[DeviceGraphExecutor] Graph arena binding "
-                          << bufferIdName(binding.id)
+                          << arena_->bufferName(binding.id)
                           << " is not bound for stage '" << node.name << "'"
                           << (context ? std::string(" (") + context + ")" : std::string()));
                 return false;
@@ -1106,7 +1106,7 @@ namespace llaminar2
             if (!arena_->allocateDeviceStorage(binding.id, capture_device))
             {
                 LOG_ERROR("[DeviceGraphExecutor] Failed to allocate graph arena binding "
-                          << bufferIdName(binding.id)
+                          << arena_->bufferName(binding.id)
                           << " before launch preparation at stage '" << node.name << "'"
                           << (context ? std::string(" (") + context + ")" : std::string()));
                 return false;
@@ -1267,7 +1267,7 @@ namespace llaminar2
                 if (!tensor)
                 {
                     LOG_ERROR("[DeviceGraphExecutor] Graph input "
-                              << bufferIdName(binding.id)
+                              << arena_->bufferName(binding.id)
                               << " is not bound for stage '" << node.name << "'"
                               << (context ? std::string(" (") + context + ")" : std::string()));
                     return false;
@@ -1326,7 +1326,7 @@ namespace llaminar2
                 if (!tensor)
                 {
                     LOG_ERROR("[DeviceGraphExecutor] Graph output "
-                              << bufferIdName(binding.id)
+                              << arena_->bufferName(binding.id)
                               << " is not bound for stage '" << node.name << "'"
                               << (context ? std::string(" (") + context + ")" : std::string()));
                     return false;
@@ -1340,7 +1340,7 @@ namespace llaminar2
                         capture_stream))
                 {
                     LOG_ERROR("[DeviceGraphExecutor] Failed to allocate graph output "
-                              << bufferIdName(binding.id)
+                              << arena_->bufferName(binding.id)
                               << " before capture at stage '" << node.name << "'"
                               << (context ? std::string(" (") + context + ")" : std::string()));
                     return false;
@@ -3325,7 +3325,7 @@ namespace llaminar2
                                                 !arena_->prepareForRead(binding.id, stage_device, nullptr))
                                             {
                                                 LOG_ERROR("[DeviceGraphExecutor] Arena prepareForRead failed for "
-                                                          << bufferIdName(binding.id) << " in stage '" << run_node->name << "'");
+                                                          << arena_->bufferName(binding.id) << " in stage '" << run_node->name << "'");
                                                 notifyStageFailure(run_node->name, "arena prepareForRead failed");
                                                 return false;
                                             }
@@ -3347,7 +3347,7 @@ namespace llaminar2
                                             if (!arena_->prepareForWrite(binding.id, stage_device, nullptr))
                                             {
                                                 LOG_ERROR("[DeviceGraphExecutor] Arena prepareForWrite failed for "
-                                                          << bufferIdName(binding.id) << " in stage '" << run_node->name << "'");
+                                                          << arena_->bufferName(binding.id) << " in stage '" << run_node->name << "'");
                                                 notifyStageFailure(run_node->name, "arena prepareForWrite failed");
                                                 return false;
                                             }
@@ -4057,7 +4057,7 @@ namespace llaminar2
                     if (!arena_->prepareForRead(binding.id, target_device, stage_stream))
                     {
                         LOG_ERROR("[DeviceGraphExecutor] Arena prepareForRead failed for "
-                                  << bufferIdName(binding.id) << " in stage '" << node.name << "'");
+                                  << arena_->bufferName(binding.id) << " in stage '" << node.name << "'");
                         return false;
                     }
                 }
@@ -4121,7 +4121,7 @@ namespace llaminar2
                     if (!arena_->prepareForWrite(binding.id, target_device, stage_stream))
                     {
                         LOG_ERROR("[DeviceGraphExecutor] Arena prepareForWrite failed for "
-                                  << bufferIdName(binding.id) << " in stage '" << node.name << "'");
+                                  << arena_->bufferName(binding.id) << " in stage '" << node.name << "'");
                         return false;
                     }
                 }

@@ -4358,7 +4358,7 @@ namespace llaminar2
             ScopedWeightLoadDetailTimer materialize_timer("weights.binding_materialization");
             return projectGraphExpertSourceBindings(weight_mgr->materialize(weight_plan));
         }();
-        auto weight_bindings = makeModelWeightBindings(frozen_weights, device);
+        auto weight_bindings = makeModelWeightBindings(frozen_weights, device, arch);
         auto legacy_weights = toLegacyModelWeights(weight_bindings);
 
         if (((!pp_scope || pp_scope->has_embedding) && !legacy_weights.embedding_table) ||
@@ -4966,7 +4966,7 @@ namespace llaminar2
             if (!installPreparedWeightStoreForPlan(*concrete_weight_mgr, config, weight_plan, "[InferenceRunner] PP stage"))
                 return nullptr;
             auto frozen_weights = projectGraphExpertSourceBindings(concrete_weight_mgr->materialize(weight_plan));
-            auto weight_bindings = makeModelWeightBindings(frozen_weights, device);
+            auto weight_bindings = makeModelWeightBindings(frozen_weights, device, architecture);
             auto legacy_weights = toLegacyModelWeights(weight_bindings);
 
             if (pp_cfg.has_embedding && !legacy_weights.embedding_table)
@@ -5194,7 +5194,7 @@ namespace llaminar2
                 if (!installPreparedWeightStoreForPlan(*concrete_weight_mgr, config, weight_plan, "[InferenceRunner] LocalTP"))
                     return nullptr;
                 auto frozen_weights = projectGraphExpertSourceBindings(concrete_weight_mgr->materialize(weight_plan));
-                auto weight_bindings = makeModelWeightBindings(frozen_weights, device);
+                auto weight_bindings = makeModelWeightBindings(frozen_weights, device, architecture);
                 auto legacy_weights = toLegacyModelWeights(weight_bindings);
 
                 if (!legacy_weights.embedding_table ||

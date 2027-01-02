@@ -27,7 +27,7 @@ void DeviceGraphOrchestrator::materializeClearedRoot(BufferId id, void *stream)
     auto *const backend = getBackendFor(state_.device_id);
     auto *const root = arena_->allocateDeviceStorage(id, state_.device_id) ? dynamic_cast<TensorBase *>(arena_->getTensor(id)) : nullptr;
     if (!backend || !root || !root->gpu_data_ptr() || !backend->memset(root->gpu_data_ptr(), 0, root->size_bytes(), state_.device_id.ordinal, stream))
-        throw std::runtime_error(std::string("An admitted root of the arena could not be prepared: ") + bufferIdName(id));
+        throw std::runtime_error(std::string("An admitted root of the arena could not be prepared: ") + arena_->bufferName(id));
     TransferEngine::publishDeviceWrite(root, state_.device_id, stream);
 }
 

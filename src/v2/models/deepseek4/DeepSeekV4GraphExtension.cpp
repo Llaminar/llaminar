@@ -25,15 +25,23 @@ namespace llaminar2::deepseek4
         }
 
         template <typename Handle>
-        bool hasAnyLayerWeights(const DeepSeekV4LayerWeights<Handle> &w) noexcept
+        bool hasDistinctiveLayerWeights(const DeepSeekV4LayerWeights<Handle> &w) noexcept
         {
+            // Exclude shared exp_probs_b.bias (router_bias), which is also a standard
+            // NemoChonk MoE/MTP tensor, when probing without explicit architecture context.
             return hasAnyHC(w.hc_attn) || hasAnyHC(w.hc_ffn) ||
                    w.q_a != nullptr || w.q_a_norm != nullptr || w.q_b != nullptr ||
                    w.kv != nullptr || w.kv_norm != nullptr ||
                    w.output_a != nullptr || w.output_b != nullptr || w.sinks != nullptr ||
                    hasAnyCompressor(w.compressor) || hasAnyCompressor(w.indexer_compressor) ||
                    w.indexer_q_b != nullptr || w.indexer_proj != nullptr ||
-                   w.router_bias != nullptr || w.router_bias_vl != nullptr || w.hash_table != nullptr;
+                   w.router_bias_vl != nullptr || w.hash_table != nullptr;
+        }
+
+        template <typename Handle>
+        bool hasAnyLayerWeights(const DeepSeekV4LayerWeights<Handle> &w) noexcept
+        {
+            return hasDistinctiveLayerWeights(w) || w.router_bias != nullptr;
         }
 
         class DeepSeekV4WeightBindingLoader final : public IModelWeightBindingLoader
@@ -55,10 +63,14 @@ namespace llaminar2::deepseek4
             }
 
             std::shared_ptr<const IModelLayerWeightBindings> tryLoadLayerWeights(
-                const WeightBindingLookup &get) const override
+                const WeightBindingLookup &get,
+                bool architecture_explicit = false) const override
             {
                 auto loaded = loadDeepSeekV4LayerWeights(get);
-                if (!hasAnyLayerWeights(loaded))
+                const bool matched = architecture_explicit
+                                         ? hasAnyLayerWeights(loaded)
+                                         : hasDistinctiveLayerWeights(loaded);
+                if (!matched)
                     return nullptr;
                 auto bundle = std::make_shared<DeepSeekV4LayerWeightBindingsBundle>();
                 bundle->bindings = std::move(loaded);

@@ -54,6 +54,10 @@ namespace llaminar2::nemochonk
         "NEMOCHONK_MOE_FUSED_AR",
         "NEMOCHONK_MEGAKERNEL_SCRATCH",
     };
+    static_assert(kModelBufferCount <= kMaxModelPrivateBuffers,
+                  "NemoChonk model-private BufferId count exceeds kMaxModelPrivateBuffers");
+    static_assert(kModelBufferNames.size() == kModelBufferCount,
+                  "NemoChonk kModelBufferNames must match kModelBufferCount");
 
     [[nodiscard]] inline const char *bufferIdName(BufferId id) noexcept
     {

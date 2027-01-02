@@ -1880,7 +1880,7 @@ namespace llaminar2
             return true;
 
         const auto bindings = makeModelWeightBindings(
-            *frozen_weight_set_, state_.device_id);
+            *frozen_weight_set_, state_.device_id, graph_builder_->architectureName());
         if (bindings.mtp.empty() || bindings.mtp.depths.empty())
             return true;
 
@@ -3234,7 +3234,8 @@ namespace llaminar2
             return false;
         const ModelWeightBindings bindings =
             makeModelWeightBindings(
-                *mtp_weight_set, state_.device_id);
+                *mtp_weight_set, state_.device_id,
+                graph_builder_ ? std::string_view(graph_builder_->architectureName()) : std::string_view{});
         if (bindings.mtp.empty() || bindings.mtp.depths.empty())
         {
             LOG_ERROR("[DGO] Cannot declare the GPU MTP workspace family without depth-zero weight bindings");

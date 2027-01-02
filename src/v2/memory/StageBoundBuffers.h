@@ -83,7 +83,7 @@ namespace llaminar2
             auto it = entries_.find(static_cast<uint32_t>(id));
             if (it == entries_.end())
             {
-                throw std::runtime_error(std::string("StageBoundBuffers: no entry for ") + bufferIdName(id));
+                throw std::runtime_error(std::string("StageBoundBuffers: no entry for ") + ::llaminar2::bufferIdName(id));
             }
             return it->second.tensor;
         }
@@ -127,7 +127,7 @@ namespace llaminar2
             auto it = entries_.find(static_cast<uint32_t>(id));
             if (it == entries_.end())
             {
-                throw std::runtime_error(std::string("StageBoundBuffers: buffer not bound: ") + bufferIdName(id));
+                throw std::runtime_error(std::string("StageBoundBuffers: buffer not bound: ") + ::llaminar2::bufferIdName(id));
             }
             const Entry &e = it->second;
             return BufferView<T, Access>(e.device_ptr, e.tensor, e.rows, e.cols, e.device);

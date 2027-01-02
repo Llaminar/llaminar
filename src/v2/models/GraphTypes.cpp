@@ -8,7 +8,6 @@
 
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
 
 namespace llaminar2
 {
@@ -24,6 +23,25 @@ namespace llaminar2
         {
             static LoaderRegistryState state;
             return state;
+        }
+
+        std::shared_ptr<const IModelWeightBindingLoader> findLoaderForArchitecture(std::string_view architecture)
+        {
+            auto &reg = loaderRegistry();
+            std::lock_guard<std::mutex> lock(reg.mutex);
+            for (const auto &[arch, loader] : reg.loaders)
+            {
+                if (arch == architecture)
+                    return loader;
+            }
+            return nullptr;
+        }
+
+        std::vector<std::pair<std::string, std::shared_ptr<const IModelWeightBindingLoader>>> snapshotLoaders()
+        {
+            auto &reg = loaderRegistry();
+            std::lock_guard<std::mutex> lock(reg.mutex);
+            return reg.loaders;
         }
     } // namespace
 
@@ -47,63 +65,84 @@ namespace llaminar2
     }
 
     std::shared_ptr<const IModelWeightBundleBindings> ModelWeightBindingLoaderRegistry::loadModelWeights(
-        const FrozenModelWeightSet &weight_set)
+        const FrozenModelWeightSet &weight_set,
+        std::string_view architecture)
     {
         registerBuiltinModels();
-        std::vector<std::shared_ptr<const IModelWeightBindingLoader>> snapshot;
+        if (!architecture.empty())
         {
-            auto &reg = loaderRegistry();
-            std::lock_guard<std::mutex> lock(reg.mutex);
-            snapshot.reserve(reg.loaders.size());
-            for (const auto &[_, loader] : reg.loaders)
-                snapshot.push_back(loader);
+            const auto loader = findLoaderForArchitecture(architecture);
+            return loader ? loader->tryLoadModelWeights(weight_set) : nullptr;
         }
-        for (const auto &loader : snapshot)
+        std::shared_ptr<const IModelWeightBundleBindings> matched;
+        std::string matched_arch;
+        for (const auto &[arch, loader] : snapshotLoaders())
         {
             if (auto loaded = loader->tryLoadModelWeights(weight_set))
-                return loaded;
+            {
+                if (matched)
+                    throw std::logic_error(
+                        "ModelWeightBindingLoaderRegistry: ambiguous model-weight match between '" +
+                        matched_arch + "' and '" + arch + "' (supply an explicit architecture)");
+                matched = std::move(loaded);
+                matched_arch = arch;
+            }
         }
-        return nullptr;
+        return matched;
     }
 
     std::shared_ptr<const IModelWeightBundleBindings> ModelWeightBindingLoaderRegistry::loadNextNDepthWeights(
-        const WeightBindingLookup &get)
+        const WeightBindingLookup &get,
+        std::string_view architecture)
     {
         registerBuiltinModels();
-        std::vector<std::shared_ptr<const IModelWeightBindingLoader>> snapshot;
+        if (!architecture.empty())
         {
-            auto &reg = loaderRegistry();
-            std::lock_guard<std::mutex> lock(reg.mutex);
-            snapshot.reserve(reg.loaders.size());
-            for (const auto &[_, loader] : reg.loaders)
-                snapshot.push_back(loader);
+            const auto loader = findLoaderForArchitecture(architecture);
+            return loader ? loader->tryLoadNextNDepthWeights(get) : nullptr;
         }
-        for (const auto &loader : snapshot)
+        std::shared_ptr<const IModelWeightBundleBindings> matched;
+        std::string matched_arch;
+        for (const auto &[arch, loader] : snapshotLoaders())
         {
             if (auto loaded = loader->tryLoadNextNDepthWeights(get))
-                return loaded;
+            {
+                if (matched)
+                    throw std::logic_error(
+                        "ModelWeightBindingLoaderRegistry: ambiguous NextN-depth weight match between '" +
+                        matched_arch + "' and '" + arch + "' (supply an explicit architecture)");
+                matched = std::move(loaded);
+                matched_arch = arch;
+            }
         }
-        return nullptr;
+        return matched;
     }
 
     std::shared_ptr<const IModelLayerWeightBindings> ModelWeightBindingLoaderRegistry::loadLayerWeights(
-        const WeightBindingLookup &get)
+        const WeightBindingLookup &get,
+        std::string_view architecture)
     {
         registerBuiltinModels();
-        std::vector<std::shared_ptr<const IModelWeightBindingLoader>> snapshot;
+        if (!architecture.empty())
         {
-            auto &reg = loaderRegistry();
-            std::lock_guard<std::mutex> lock(reg.mutex);
-            snapshot.reserve(reg.loaders.size());
-            for (const auto &[_, loader] : reg.loaders)
-                snapshot.push_back(loader);
+            const auto loader = findLoaderForArchitecture(architecture);
+            return loader ? loader->tryLoadLayerWeights(get, /*architecture_explicit=*/true) : nullptr;
         }
-        for (const auto &loader : snapshot)
+        std::shared_ptr<const IModelLayerWeightBindings> matched;
+        std::string matched_arch;
+        for (const auto &[arch, loader] : snapshotLoaders())
         {
-            if (auto loaded = loader->tryLoadLayerWeights(get))
-                return loaded;
+            if (auto loaded = loader->tryLoadLayerWeights(get, /*architecture_explicit=*/false))
+            {
+                if (matched)
+                    throw std::logic_error(
+                        "ModelWeightBindingLoaderRegistry: ambiguous layer-weight match between '" +
+                        matched_arch + "' and '" + arch + "' (supply an explicit architecture)");
+                matched = std::move(loaded);
+                matched_arch = arch;
+            }
         }
-        return nullptr;
+        return matched;
     }
 
     int GraphConfig::residualWidth() const

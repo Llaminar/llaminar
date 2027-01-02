@@ -1456,7 +1456,8 @@ namespace llaminar2
         {
             const ModelWeightBindings bindings =
                 makeModelWeightBindings(
-                    *mtp_weight_set, state_.device_id);
+                    *mtp_weight_set, state_.device_id,
+                    graph_builder_ ? std::string_view(graph_builder_->architectureName()) : std::string_view{});
             if (!bindings.mtp.empty() && !bindings.mtp.depths.empty())
             {
                 const MTPDepthWeightBindings &depth =

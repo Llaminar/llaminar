@@ -57,7 +57,8 @@ namespace llaminar2::qwen4exp
             }
 
             std::shared_ptr<const IModelLayerWeightBindings> tryLoadLayerWeights(
-                const WeightBindingLookup &get) const override
+                const WeightBindingLookup &get,
+                bool /*architecture_explicit*/ = false) const override
             {
                 auto loaded = loadQwen4ExpLayerWeights(get);
                 if (!hasAnyLayerWeights(loaded))

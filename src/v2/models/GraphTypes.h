@@ -1573,7 +1573,8 @@ namespace llaminar2
     inline MTPDepthWeightBindings makeNextNDepthWeightBindings(
         const FrozenModelWeightSet &weight_set,
         int depth_index,
-        int source_layer_index)
+        int source_layer_index,
+        std::string_view architecture = {})
     {
         auto get = [&weight_set, source_layer_index](const std::string &suffix)
         {
@@ -1588,8 +1589,8 @@ namespace llaminar2
         depth.pre_fc_norm_hidden = get("nextn.hnorm.weight");
         depth.pre_fc_norm_embedding = get("nextn.enorm.weight");
         depth.final_norm = get("nextn.shared_head_norm.weight");
-        depth.model_weights = ModelWeightBindingLoaderRegistry::loadNextNDepthWeights(get);
-        depth.fa_block.model_weights = ModelWeightBindingLoaderRegistry::loadLayerWeights(get);
+        depth.model_weights = ModelWeightBindingLoaderRegistry::loadNextNDepthWeights(get, architecture);
+        depth.fa_block.model_weights = ModelWeightBindingLoaderRegistry::loadLayerWeights(get, architecture);
 
         depth.fa_block.wq = get("attn_q.weight");
         depth.fa_block.wk = get("attn_k.weight");
@@ -1614,7 +1615,9 @@ namespace llaminar2
         return depth;
     }
 
-    inline MTPWeightBindings makeMTPWeightBindings(const FrozenModelWeightSet &weight_set)
+    inline MTPWeightBindings makeMTPWeightBindings(
+        const FrozenModelWeightSet &weight_set,
+        std::string_view architecture = {})
     {
         MTPWeightBindings bindings;
 
@@ -1628,7 +1631,8 @@ namespace llaminar2
                 bindings.depths.push_back(makeNextNDepthWeightBindings(
                     weight_set,
                     static_cast<int>(i),
-                    nextn_layers[i]));
+                    nextn_layers[i],
+                    architecture));
             }
             return bindings;
         }
@@ -1671,7 +1675,8 @@ namespace llaminar2
      */
     inline ModelWeightBindings makeModelWeightBindings(
         const FrozenModelWeightSet &weight_set,
-        std::optional<DeviceId> preferred_device = std::nullopt)
+        std::optional<DeviceId> preferred_device = std::nullopt,
+        std::string_view architecture = {})
     {
         ModelWeightBindings bindings;
         bindings.original_frozen_source = &weight_set;
@@ -1679,9 +1684,10 @@ namespace llaminar2
         bindings.embedding_table = optionalGlobalBinding(weight_set, "token_embd.weight");
         bindings.final_norm = optionalGlobalBinding(weight_set, "output_norm.weight");
         bindings.lm_head = optionalGlobalBinding(weight_set, "output.weight");
-        bindings.model_weights = ModelWeightBindingLoaderRegistry::loadModelWeights(weight_set);
-        bindings.mtp = makeMTPWeightBindings(weight_set);
-        bindings.get_layer_weights = [&weight_set, preferred_device](int layer_idx)
+        bindings.model_weights = ModelWeightBindingLoaderRegistry::loadModelWeights(weight_set, architecture);
+        bindings.mtp = makeMTPWeightBindings(weight_set, architecture);
+        std::string arch_copy(architecture);
+        bindings.get_layer_weights = [&weight_set, preferred_device, arch_copy = std::move(arch_copy)](int layer_idx)
         {
             LayerWeightBindings layer;
             auto get = [&weight_set, layer_idx, preferred_device](
@@ -1728,7 +1734,7 @@ namespace llaminar2
             layer.shared_expert_up = get("ffn_up_shexp.weight");
             layer.shared_expert_down = get("ffn_down_shexp.weight");
             layer.shared_expert_gate_inp = get("ffn_gate_inp_shexp.weight");
-            layer.model_weights = ModelWeightBindingLoaderRegistry::loadLayerWeights(get);
+            layer.model_weights = ModelWeightBindingLoaderRegistry::loadLayerWeights(get, arch_copy);
             return layer;
         };
         return bindings;

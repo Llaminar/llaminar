@@ -193,6 +193,8 @@ namespace llaminar2
     inline constexpr uint32_t kModelBufferBase = 1024u;
     /// Maximum model-private BufferId ordinals per model family.
     inline constexpr uint32_t kMaxModelPrivateBuffers = 256u;
+    static_assert(kCoreBufferCount <= kModelBufferBase,
+                  "Core BufferId range must not overlap kModelBufferBase");
 
     /** @brief Construct a model-private BufferId from a zero-based model-local ordinal. */
     [[nodiscard]] constexpr BufferId makeModelBufferId(uint32_t local_ordinal) noexcept

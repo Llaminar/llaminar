@@ -1753,3 +1753,20 @@ TEST(Test__BufferArenaPhysicalMemory, DescriptorDeclarationSharesExactFlattening
             PhysicalMemoryMaterializationKind::NewAllocation),declaration.physicalBytes());
     }
 }
+
+/** @test Model-private slot counts exceeding kMaxModelPrivateBuffers are rejected up front. */
+TEST(Test__BufferArena, RejectsModelPrivateBufferCountExceedingMax)
+{
+    ArenaConfig too_many_count;
+    too_many_count.model_private_buffer_count = kMaxModelPrivateBuffers + 1u;
+    EXPECT_THROW((void)BufferArena(too_many_count), std::invalid_argument);
+
+    BufferArena arena;
+    EXPECT_THROW(arena.setConfig(too_many_count), std::invalid_argument);
+
+    std::vector<const char *> too_many_names(kMaxModelPrivateBuffers + 1u, "EXTRA");
+    ArenaConfig names_overflow;
+    names_overflow.model_buffer_names = too_many_names;
+    EXPECT_THROW((void)BufferArena(names_overflow), std::invalid_argument);
+    EXPECT_THROW(arena.setConfig(names_overflow), std::invalid_argument);
+}

@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace llaminar2
 {
@@ -114,15 +115,22 @@ namespace llaminar2
         }
 
         [[nodiscard]] virtual std::shared_ptr<const IModelLayerWeightBindings> tryLoadLayerWeights(
-            const WeightBindingLookup &get) const
+            const WeightBindingLookup &get,
+            bool architecture_explicit = false) const
         {
             (void)get;
+            (void)architecture_explicit;
             return nullptr;
         }
     };
 
     /**
      * @brief Global registry of model-owned weight-binding loaders (populated by registerBuiltinModels()).
+     *
+     * When a non-empty @p architecture is supplied, lookup dispatches strictly to the
+     * loader registered for that architecture (returning nullptr if none is registered).
+     * When @p architecture is empty, all registered loaders are probed and ambiguous
+     * multi-loader matches throw std::logic_error rather than depending on registration order.
      */
     class ModelWeightBindingLoaderRegistry
     {
@@ -131,13 +139,16 @@ namespace llaminar2
                                    std::shared_ptr<const IModelWeightBindingLoader> loader);
 
         [[nodiscard]] static std::shared_ptr<const IModelWeightBundleBindings> loadModelWeights(
-            const FrozenModelWeightSet &weight_set);
+            const FrozenModelWeightSet &weight_set,
+            std::string_view architecture = {});
 
         [[nodiscard]] static std::shared_ptr<const IModelWeightBundleBindings> loadNextNDepthWeights(
-            const WeightBindingLookup &get);
+            const WeightBindingLookup &get,
+            std::string_view architecture = {});
 
         [[nodiscard]] static std::shared_ptr<const IModelLayerWeightBindings> loadLayerWeights(
-            const WeightBindingLookup &get);
+            const WeightBindingLookup &get,
+            std::string_view architecture = {});
     };
 
 } // namespace llaminar2

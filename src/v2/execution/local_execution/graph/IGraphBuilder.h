@@ -38,7 +38,6 @@
 #include "../../../execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
 
 #include <cstdint>
-#include <span>
 #include <memory>
 #include <optional>
 #include <span>

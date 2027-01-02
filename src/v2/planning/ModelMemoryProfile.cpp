@@ -516,7 +516,8 @@ namespace llaminar2
         std::shared_ptr<const IPlanningGeometryCodec> geom_codec;
         if (model_geometry)
         {
-            const std::string tag = model_geometry->architectureName();
+            const char *raw_tag = model_geometry->architectureName();
+            const std::string tag = raw_tag ? raw_tag : "";
             geom_codec = PlanningGeometryCodecRegistry::findByTag(tag);
             if (!geom_codec)
                 throw std::runtime_error(

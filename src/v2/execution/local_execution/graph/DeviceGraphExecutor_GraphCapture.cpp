@@ -2050,7 +2050,7 @@ namespace llaminar2
             {
                 LOG_ERROR("[DeviceGraphExecutor] Capture dependency stage '"
                           << stage_name << "' has no canonical tensor owner for "
-                          << access << " " << bufferIdName(id) << " ("
+                          << access << " " << arena_->bufferName(id) << " ("
                           << capture_context << ")");
             }
             return owner;

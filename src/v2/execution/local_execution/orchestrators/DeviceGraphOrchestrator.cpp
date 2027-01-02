@@ -2456,7 +2456,7 @@ namespace llaminar2
             if (frozen_weight_set_)
             {
                 auto weight_bindings = makeModelWeightBindings(
-                    *frozen_weight_set_, state_.device_id);
+                    *frozen_weight_set_, state_.device_id, graph_builder_->architectureName());
                 graph_builder_->setWeightBindings(weight_bindings);
                 graph_builder_->setWeights(toLegacyModelWeights(weight_bindings));
             }
@@ -2495,7 +2495,7 @@ namespace llaminar2
         frozen_weight_set_ = std::move(weight_set);
 
         auto weight_bindings = makeModelWeightBindings(
-            *frozen_weight_set_, state_.device_id);
+            *frozen_weight_set_, state_.device_id, graph_builder_->architectureName());
         graph_builder_->setWeightBindings(weight_bindings);
         graph_builder_->setWeights(toLegacyModelWeights(weight_bindings));
 
@@ -2545,7 +2545,8 @@ namespace llaminar2
         {
             return &*cached_mtp_weight_bindings_;
         }
-        cached_mtp_weight_bindings_ = makeModelWeightBindings(*weight_set, state_.device_id);
+        cached_mtp_weight_bindings_ = makeModelWeightBindings(
+            *weight_set, state_.device_id, graph_builder_ ? std::string_view(graph_builder_->architectureName()) : std::string_view{});
         cached_mtp_weight_bindings_source_ = weight_set;
         cached_mtp_weight_bindings_device_ = state_.device_id;
         return &*cached_mtp_weight_bindings_;
@@ -2571,7 +2572,7 @@ namespace llaminar2
 
         weight_set->validateForGraph();
         auto weight_bindings = makeModelWeightBindings(
-            *weight_set, state_.device_id);
+            *weight_set, state_.device_id, graph_builder_->architectureName());
         const auto &graph_config = graph_builder_->config();
         const bool requires_full_replicated_dense =
             graph_config.dense_tp_enabled &&

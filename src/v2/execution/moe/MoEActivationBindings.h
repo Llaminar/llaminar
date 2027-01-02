@@ -64,7 +64,7 @@ namespace llaminar2
                 throw std::invalid_argument("MoE activation binding policy/row identity differs");
             for (const auto &[id, tensor] : entries())
                 if (!tensor || tensor->native_type() != TensorType::FP32 || tensor->rows() < rows)
-                    throw std::invalid_argument("MoE activation binding " + std::string(bufferIdName(id)) +
+                    throw std::invalid_argument("MoE activation binding " + std::string(::llaminar2::bufferIdName(id)) +
                         " requires FP32 arena storage for " + std::to_string(rows) + " rows");
         }
 

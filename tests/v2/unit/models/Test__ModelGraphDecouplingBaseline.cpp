@@ -17,7 +17,9 @@
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4Schema.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/nemochonk/NemoChonkBufferLayout.h"
 #include "models/nemochonk/NemoChonkConfig.h"
 #include "models/nemochonk/NemoChonkGraph.h"
@@ -768,6 +770,48 @@ TEST(ModelGraphDecouplingBaseline, BidirectionalModelDecouplingSourcePolicy)
             }
         }
     }
+}
+
+TEST(ModelWeightBindingLoaderRegistryTest, SharedRouterBiasDoesNotMisclassifyNemoChonkAsDeepSeekV4)
+{
+    registerBuiltinModels();
+    WeightBinding dummy_binding{};
+    auto lookup_router_bias_only = [&](const std::string &suffix) -> const WeightBinding *
+    {
+        return suffix == "exp_probs_b.bias" ? &dummy_binding : nullptr;
+    };
+
+    // Probing without architecture must not claim a shared NemoChonk MoE/MTP tensor as DeepSeek-V4.
+    EXPECT_EQ(ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_router_bias_only), nullptr);
+    // Explicit NemoChonk dispatch returns nullptr (NemoChonk uses core LayerWeightBindings).
+    EXPECT_EQ(ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_router_bias_only, "nemochonk"), nullptr);
+    // Explicit DeepSeek-V4 dispatch still binds router_bias when architecture is known.
+    const auto explicit_dsv4 =
+        ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_router_bias_only, "deepseek4");
+    ASSERT_NE(explicit_dsv4, nullptr);
+    const auto *dsv4_bundle =
+        dynamic_cast<const deepseek4::DeepSeekV4LayerWeightBindingsBundle *>(explicit_dsv4.get());
+    ASSERT_NE(dsv4_bundle, nullptr);
+    EXPECT_EQ(dsv4_bundle->bindings.router_bias, &dummy_binding);
+
+    // Probing without architecture rejects ambiguous matches across two model families.
+    auto lookup_ambiguous = [&](const std::string &suffix) -> const WeightBinding *
+    {
+        if (suffix == "attn_q_a.weight" || suffix == "indexer.q_proj.weight")
+            return &dummy_binding;
+        return nullptr;
+    };
+    EXPECT_THROW(
+        (void)ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_ambiguous),
+        std::logic_error);
+    // Explicit architecture disambiguates cleanly.
+    const auto disambiguated =
+        ModelWeightBindingLoaderRegistry::loadLayerWeights(lookup_ambiguous, "qwen4exp");
+    ASSERT_NE(disambiguated, nullptr);
+    const auto *qwen_bundle =
+        dynamic_cast<const qwen4exp::Qwen4ExpLayerWeightBindingsBundle *>(disambiguated.get());
+    ASSERT_NE(qwen_bundle, nullptr);
+    EXPECT_EQ(qwen_bundle->bindings.indexer.query, &dummy_binding);
 }
 
 } // namespace llaminar2::test

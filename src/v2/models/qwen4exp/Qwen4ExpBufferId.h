@@ -120,6 +120,10 @@ namespace llaminar2::qwen4exp
         "QFN_POOLED_SOURCE_NATIVE",
         "QFN_NGRAM_SHARD_PIPELINE_NATIVE",
     };
+    static_assert(kModelBufferCount <= kMaxModelPrivateBuffers,
+                  "Qwen4Exp model-private BufferId count exceeds kMaxModelPrivateBuffers");
+    static_assert(kModelBufferNames.size() == kModelBufferCount,
+                  "Qwen4Exp kModelBufferNames must match kModelBufferCount");
 
     [[nodiscard]] inline const char *bufferIdName(BufferId id) noexcept
     {

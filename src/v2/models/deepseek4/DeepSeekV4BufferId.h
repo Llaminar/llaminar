@@ -200,6 +200,10 @@ namespace llaminar2::deepseek4
         "NEXTN_CONTEXT_NORM",
         "NEXTN_PENDING_RAW",
     };
+    static_assert(kModelBufferCount <= kMaxModelPrivateBuffers,
+                  "DeepSeek-V4 model-private BufferId count exceeds kMaxModelPrivateBuffers");
+    static_assert(kModelBufferNames.size() == kModelBufferCount,
+                  "DeepSeek-V4 kModelBufferNames must match kModelBufferCount");
 
     [[nodiscard]] inline const char *bufferIdName(BufferId id) noexcept
     {

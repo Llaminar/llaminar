@@ -1078,8 +1078,7 @@ namespace llaminar2
 
     void BufferArena::validateBorrowSafe(BufferId id, BufferAccess access) const
     {
-        const size_t idx = bufferIdSlotIndex(id);
-        const auto &b = buffers_[idx];
+        const auto &b = buf(id);
 
         if (access == BufferAccess::READ)
         {
