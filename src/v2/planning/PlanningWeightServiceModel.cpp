@@ -172,6 +172,9 @@ namespace llaminar2
         std::optional<AutomaticOrchestrationRequest> request;
         bool separate_host_source = false;
         bool measure_storage_read = false;
+        bool measure_expert_storage_read = false;
+        std::string expert_storage_tensor_name;
+        int expert_storage_count = 0;
         acceptPlanningCostPreparation(context.mpi(), [&] {
             const bool include_mtp_predictor =
                 context.metadata().memoryProfile().mtp_layer_count > 0 &&
@@ -180,7 +183,8 @@ namespace llaminar2
             selected = samples(context.metadata(), include_mtp_predictor);
             request = std::get<AutomaticOrchestrationRequest>(resolveOrchestrationIntent(context.request()));
             const auto &policy=context.request().ngram_table_policy;
-            const auto &tensors=context.metadata().memoryProfile().tensors;
+            const auto &profile = context.metadata().memoryProfile();
+            const auto &tensors = profile.tensors;
             const bool immutable=std::any_of(tensors.begin(),tensors.end(),[](const auto &tensor) {
                 return inferWeightRole(tensor.name)==WeightRole::ImmutableRowTable;
             });
@@ -190,7 +194,25 @@ namespace llaminar2
                 policy.storage != ImmutableRowStoragePreference::VRAM &&
                 policy.storage != ImmutableRowStoragePreference::RAM &&
                 !(policy.storage == ImmutableRowStoragePreference::Automatic &&
-                  modelCapabilitiesOf(context.metadata().memoryProfile().architecture).automatic_row_table_in_ram);
+                  modelCapabilitiesOf(profile.architecture).automatic_row_table_in_ram);
+            if (profile.expert_count > 0 && modelCapabilitiesOf(profile.architecture).routed_expert_ssd_storage &&
+                request->allows(DeviceType::CPU) &&
+                context.request().moe_expert_storage_policy.mode != MoERoutedExpertStorageMode::Resident)
+            {
+                for (const auto &tensor : tensors)
+                {
+                    const auto role = inferWeightRole(tensor.name);
+                    if (role == WeightRole::MoEExpertDown ||
+                        role == WeightRole::MoEExpertUp ||
+                        role == WeightRole::MoEExpertGate)
+                    {
+                        expert_storage_tensor_name = tensor.name;
+                        expert_storage_count = profile.expert_count;
+                        measure_expert_storage_read = true;
+                        break;
+                    }
+                }
+            }
         });
         auto memory = PlanningKernelServiceCatalog::collect(context.mpi(), context.inventory(), *request,
             PlanningStreamingServicePlan{});
@@ -215,6 +237,39 @@ namespace llaminar2
                 context.mpi(), context.inventory(), [&]() {
                     return PlanningStorageReadRequest::fromSource(
                         context.rootSource().loader().immutableRowTableSource());
+                });
+        }
+        // Cold SSD/file random-read service on a real routed-expert GGUF tensor
+        // whenever CPU SSD MoE streaming is eligible, so cost selection uses
+        // measured storage bandwidth rather than DRAM streaming.
+        std::optional<PlanningStorageReadCatalog> expert_storage_read;
+        if (measure_expert_storage_read)
+        {
+            expert_storage_read = PlanningStorageReadCatalog::collect(
+                context.mpi(), context.inventory(), [&]() {
+                    const auto loc = context.rootSource().loader().nativeWeightSourceFileLocation(
+                        expert_storage_tensor_name);
+                    if (!loc || loc->file_path.empty() || loc->byte_size == 0 || expert_storage_count <= 0)
+                    {
+                        throw std::invalid_argument(
+                            "Routed expert storage read sampling requires an on-disk GGUF expert tensor: " +
+                            expert_storage_tensor_name);
+                    }
+                    const std::uint64_t expert_bytes =
+                        loc->byte_size / static_cast<std::uint64_t>(expert_storage_count);
+                    if (expert_bytes == 0)
+                    {
+                        throw std::invalid_argument(
+                            "Routed expert tensor has zero bytes per expert: " + expert_storage_tensor_name);
+                    }
+                    PlanningStorageReadRequest req{
+                        .path = loc->file_path,
+                        .file_offset = loc->data_offset,
+                        .rows = static_cast<std::uint64_t>(expert_storage_count),
+                        .row_bytes = static_cast<std::size_t>(expert_bytes),
+                    };
+                    req.validate();
+                    return req;
                 });
         }
         std::vector<PlanningKernelServiceCatalog> kernels;
@@ -256,16 +311,18 @@ namespace llaminar2
         }
         if (!context.isRoot()) return std::nullopt;
         return PlanningWeightServiceModel(std::move(*memory), std::move(kernels),
-            std::move(host_source_memory), std::move(storage_read));
+            std::move(host_source_memory), std::move(storage_read), std::move(expert_storage_read));
     }
 
     PlanningWeightServiceModel::PlanningWeightServiceModel(PlanningKernelServiceCatalog memory,
         std::vector<PlanningKernelServiceCatalog> kernels,
         std::optional<PlanningKernelServiceCatalog> host_source_memory,
-        std::optional<PlanningStorageReadCatalog> storage_read)
+        std::optional<PlanningStorageReadCatalog> storage_read,
+        std::optional<PlanningStorageReadCatalog> expert_storage_read)
         : memory_(std::move(memory)), kernels_(std::move(kernels)),
           host_source_memory_(std::move(host_source_memory)),
-          storage_read_(std::move(storage_read))
+          storage_read_(std::move(storage_read)),
+          expert_storage_read_(std::move(expert_storage_read))
     {
         if (!std::holds_alternative<PlanningStreamingServicePlan>(memory_.source()) || kernels_.empty())
             throw std::invalid_argument("Weight service needs independent streaming and kernel catalogs");
@@ -360,6 +417,19 @@ namespace llaminar2
             throw std::invalid_argument(
                 "Immutable lookup cold SSD read cost lacks measured storage/random-read service; DRAM bandwidth cannot price SSD");
         return storage_read_->secondsFor(rank, row_bytes, queries);
+    }
+
+    bool PlanningWeightServiceModel::hasExpertStorageReadService(int rank) const noexcept
+    {
+        return expert_storage_read_.has_value() && expert_storage_read_->hasRank(rank);
+    }
+
+    double PlanningWeightServiceModel::expertStorageReadSeconds(int rank, double bytes) const
+    {
+        if (!expert_storage_read_)
+            throw std::invalid_argument(
+                "CPU SSD routed-expert cost lacks measured storage read service; DRAM bandwidth cannot price SSD");
+        return expert_storage_read_->secondsForBytes(rank, bytes);
     }
 
     double PlanningWeightServiceModel::projectionSeconds(int rank, DeviceId device,

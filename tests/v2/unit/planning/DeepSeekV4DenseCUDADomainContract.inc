@@ -20,6 +20,10 @@
 #include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
+#include <array>
+#include <filesystem>
+#include <fstream>
+
 namespace
 {
 /** @return One authored continuation after rank-local ownership resolution in the fixture. */
@@ -459,3 +463,188 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAFragmentRouterKeepsOriginalHashAndSco
     input.token_ids_device = nullptr;
     EXPECT_THROW(deepseek4::bindRouterDeclaration(hashRoute, model, 0, weights, input, true), std::invalid_argument);
 }
+
+/** @test DenseCPUDomain binds valid multi-rank CPU TP domains (TensorSharded & Apportioned) and rejects invalid ones. */
+TEST(DeepSeekV4TopologyAdmission, DenseCPUDomainAdmitsMultiRankAndRejectsForeignRoles)
+{
+    const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(DeepSeekV4Config(test::deepSeekV4MetadataFixture(
+        512, {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384})));
+    const auto makeCPUPlan = [](int ranks, ExecutionDomainScope scope, CollectiveBackendType backend,
+                                RoutedExpertComputePolicy compute) {
+        MoERoutedExpertPlacementPlan plan;
+        plan.enabled = true;
+        plan.authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+        plan.continuation_domain = plan.base_model_domain = plan.shared_expert_domain = "main";
+        plan.continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+        RoutedExpertDomain domain;
+        domain.name = "main";
+        domain.scope = scope;
+        domain.backend = backend;
+        domain.routed_compute_policy = compute;
+        domain.routed_phase_policy = RoutedExpertPhasePolicy::Uniform;
+        domain.routed_decode_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
+        domain.routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
+        for (int r = 0; r < ranks; ++r)
+        {
+            domain.participants.push_back(GlobalDeviceAddress::cpu(0, "node-" + std::to_string(r)));
+            domain.world_ranks.push_back(r);
+        }
+        plan.domains.push_back(std::move(domain));
+        plan.routed_tiers.push_back({.name = "main", .domain = "main", .priority = 0});
+        return plan;
+    };
+
+    for (const int width : {2, 3, 4})
+    {
+        for (const auto compute : {RoutedExpertComputePolicy::TensorSharded, RoutedExpertComputePolicy::Apportioned})
+        {
+            const auto plan = makeCPUPlan(width, ExecutionDomainScope::GLOBAL, CollectiveBackendType::MPI, compute);
+            const auto bound = deepseek4::DenseCPUDomain::bind(plan, geometry);
+            EXPECT_EQ(bound.domain().participants.size(), static_cast<std::size_t>(width));
+            const auto unified = deepseek4::DenseDomain::bind(plan, geometry);
+            EXPECT_TRUE(unified.isCPU());
+            EXPECT_FALSE(unified.isCUDA());
+        }
+    }
+    // Width > o_groups (4) rejected.
+    {
+        const auto oversized = makeCPUPlan(5, ExecutionDomainScope::GLOBAL, CollectiveBackendType::MPI, RoutedExpertComputePolicy::Apportioned);
+        EXPECT_THROW((void)deepseek4::DenseCPUDomain::bind(oversized, geometry), std::invalid_argument);
+    }
+    // NCCL backend rejected on CPU.
+    {
+        const auto nccl_cpu = makeCPUPlan(2, ExecutionDomainScope::GLOBAL, CollectiveBackendType::NCCL, RoutedExpertComputePolicy::TensorSharded);
+        EXPECT_THROW((void)deepseek4::DenseCPUDomain::bind(nccl_cpu, geometry), std::invalid_argument);
+    }
+    // Duplicate world ranks rejected.
+    {
+        auto dup = makeCPUPlan(2, ExecutionDomainScope::GLOBAL, CollectiveBackendType::MPI, RoutedExpertComputePolicy::Apportioned);
+        dup.domains.front().world_ranks[1] = 0;
+        EXPECT_THROW((void)deepseek4::DenseCPUDomain::bind(dup, geometry), std::invalid_argument);
+    }
+    // RANK_LOCAL rejected for CPU dense TP.
+    {
+        const auto rank_local = makeCPUPlan(2, ExecutionDomainScope::RANK_LOCAL, CollectiveBackendType::MPI, RoutedExpertComputePolicy::Apportioned);
+        EXPECT_THROW((void)deepseek4::DenseCPUDomain::bind(rank_local, geometry), std::invalid_argument);
+    }
+}
+
+/** @test Automatic search discovers multi-node pure-CPU ExpertOverlay without polluting single-node CPU search. */
+TEST(DeepSeekV4TopologyAdmission, AutomaticMultiNodePureCPUExpertOverlayDiscovery)
+{
+    const auto directory = test::deepSeekV4MetadataFixture(512,
+        {.heads = 8, .groups = 4, .o_rank = 32, .expert_intermediate = 384});
+    const PlanningModelMetadata model(ModelMemoryProfile::fromGGUF(directory), 3);
+
+    // 1. Single-node dual-socket CPU: no CPU->CPU ExpertOverlay emitted (NODE_LOCAL TP owns it).
+    {
+        const auto single_node = inventory(2, 0); // Both ranks share node_id = 0.
+        auto req = parse({"--no-mtp"});
+        req.automatic_planning.only_backends = std::vector{DeviceType::CPU};
+        req.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::ExpertOverlay};
+        int count = 0;
+        visitAutomaticOrchestrationCandidates(req, model, single_node, [&](auto) { ++count; });
+        EXPECT_EQ(count, 0);
+    }
+
+    // 2. 4-node CPU cluster: discovers pure-CPU ExpertOverlay with 1 continuation node + 3 remote expert nodes.
+    {
+        ClusterInventory quad;
+        quad.world_size = 4;
+        for (int r = 0; r < 4; ++r)
+        {
+            RankInventory entry;
+            entry.rank = r;
+            entry.local_rank = 0;
+            entry.node_id = r;
+            entry.hostname = "cpu-node-" + std::to_string(r);
+            entry.numa_nodes = 1;
+            entry.cpu.numa_node = 0;
+            entry.cpu_cores = 4;
+            entry.cpu_worker_threads = 4;
+            quad.ranks.push_back(std::move(entry));
+        }
+        quad.buildNodeAggregations();
+
+        auto req = parse({"--no-mtp"});
+        req.automatic_planning.only_backends = std::vector{DeviceType::CPU};
+        req.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::ExpertOverlay};
+        bool found_1_plus_3 = false;
+        visitAutomaticOrchestrationCandidates(req, model, quad, [&](auto candidate) {
+            ASSERT_TRUE(candidate.config.moe_routed_expert_plan);
+            const auto &plan = *candidate.config.moe_routed_expert_plan;
+            ASSERT_EQ(plan.domains.size(), 2u);
+            EXPECT_EQ(plan.domains[0].participants.size(), 1u);
+            EXPECT_TRUE(plan.domains[0].participants[0].isCPU());
+            if (plan.domains[1].participants.size() == 3u)
+                found_1_plus_3 = true;
+        });
+        EXPECT_TRUE(found_1_plus_3);
+    }
+}
+
+/** @test CPU Global TP FFN builders (TensorSharded & Apportioned) must dispatch residual-trunk HC and router hooks for DeepSeek-V4. */
+TEST(DeepSeekV4TopologyAdmission, CPUFShardAndApportionedFFNBuildersHonorResidualTrunkAndRouterHooks)
+{
+    const std::filesystem::path rel = std::filesystem::path("src") / "v2" / "models" / "common" / "MoERoutedFFNService.cpp";
+    std::filesystem::path path;
+#ifdef LLAMINAR_REPO_ROOT
+    path = std::filesystem::path(LLAMINAR_REPO_ROOT) / rel;
+#endif
+    if (path.empty() || !std::filesystem::exists(path))
+    {
+        for (const auto &seed : {std::filesystem::current_path(), std::filesystem::path(__FILE__).parent_path()})
+        {
+            std::filesystem::path cur = seed;
+            for (int depth = 0; depth < 12 && !cur.empty(); ++depth)
+            {
+                if (std::filesystem::exists(cur / rel))
+                {
+                    path = cur / rel;
+                    break;
+                }
+                const auto parent = cur.parent_path();
+                if (parent == cur)
+                    break;
+                cur = parent;
+            }
+            if (!path.empty() && std::filesystem::exists(path))
+                break;
+        }
+    }
+    std::ifstream in(path);
+    ASSERT_TRUE(in.is_open()) << "Unable to open " << path;
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    const std::size_t fshard_pos =
+        src.find("ComputeGraph MoERoutedFFNService::buildCPUIntermediateShardFFNGraphForLayer(");
+    const std::size_t app_pos =
+        src.find("ComputeGraph MoERoutedFFNService::buildCPUApportionedGlobalTPFFNGraphForLayer(");
+    ASSERT_NE(fshard_pos, std::string::npos);
+    ASSERT_NE(app_pos, std::string::npos);
+    ASSERT_LT(fshard_pos, app_pos);
+
+    const std::size_t app_end = src.find("\n    void MoERoutedFFNService::", app_pos);
+    const std::string fshard_body = src.substr(fshard_pos, app_pos - fshard_pos);
+    const std::string app_body = app_end == std::string::npos
+                                     ? src.substr(app_pos)
+                                     : src.substr(app_pos, app_end - app_pos);
+
+    for (const auto &[name, body] : std::array<std::pair<const char *, const std::string &>, 2>{
+             {{"TensorSharded", fshard_body}, {"Apportioned", app_body}}})
+    {
+        SCOPED_TRACE(name);
+        EXPECT_NE(body.find("core_.config().usesResidualTrunk()"), std::string::npos)
+            << "Must check usesResidualTrunk() rather than flash_next so DeepSeek-V4 HC trunk runs";
+        EXPECT_EQ(body.find("core_.config().flash_next"), std::string::npos)
+            << "Must not gate residual-trunk behavior on flash_next alone";
+        EXPECT_NE(body.find("policy_.configure_router"), std::string::npos)
+            << "Must invoke policy_.configure_router for DeepSeek-V4 sqrt-softplus/hash routing";
+        EXPECT_NE(body.find("policy_.on_ffn_sum_node"), std::string::npos)
+            << "Must invoke policy_.on_ffn_sum_node before HC block write";
+        EXPECT_NE(body.find("policy_.routed_swiglu_activation"), std::string::npos);
+        EXPECT_NE(body.find("policy_.shared_swiglu_activation"), std::string::npos);
+    }
+}
+
+

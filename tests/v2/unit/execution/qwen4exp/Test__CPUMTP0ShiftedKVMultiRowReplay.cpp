@@ -1018,4 +1018,63 @@ TEST(CPUMTP0ShiftedKVMultiRowReplay, TwoRankTPShardedAndNonReplicatedKVCacheBitE
     }
 }
 
+/**
+ * @test Every Unsloth codebook (CompactMultiScale, Q6_K, Q5_0/Q5_1, IQ*, MXFP4, Q4_K, Q8_*)
+ *       executes cleanly through both M=1 (MTP0InputMixExecutor) and M=4 (ShiftedKVMultiRow)
+ *       lowered megakernels with 0-ULP oracle parity and <= 1 OpenMP team fork.
+ */
+TEST(CPUMTP0ShiftedKVMultiRowReplay, AllCodebooksMTP0InputMixAndShiftedKVSingleForkReplay)
+{
+    if (!llaminar2::hasCPUBackend())
+        llaminar2::initCPUBackend(-1);
+    auto ctx = IDeviceContext::create(DeviceId::cpu());
+    ASSERT_NE(ctx, nullptr);
+
+    const auto &all_formats = quantizedMoEVerifierFormats();
+    ASSERT_GE(all_formats.size(), 18u);
+    const bool is_scalar = (activeISALevel() == ISALevel::Scalar);
+    const ActivationPrecision kv_prec = is_scalar ? ActivationPrecision::FP32 : ActivationPrecision::Q8_1;
+    constexpr int threads = 4;
+
+    for (size_t fi = 0; fi < all_formats.size(); ++fi)
+    {
+        const auto &fmt = all_formats[fi];
+        SCOPED_TRACE(::testing::Message() << "format=" << fmt.label);
+        ShiftedKVWeights weights(&fmt, static_cast<int>(fi) * 11 + 3);
+
+        for (const int M : {1, 4})
+        {
+            SCOPED_TRACE(::testing::Message() << "M=" << M);
+            ShiftedKVGraphInstance fused(weights, M, kv_prec, /*lower=*/true);
+            std::unique_ptr<ShiftedKVGraphInstance> unfused;
+            if (!is_scalar)
+                unfused = std::make_unique<ShiftedKVGraphInstance>(weights, M, kv_prec, /*lower=*/false);
+
+            std::vector<int32_t> toks(static_cast<size_t>(M));
+            for (int r = 0; r < M; ++r)
+                toks[static_cast<size_t>(r)] = (static_cast<int>(fi) * 3 + r * 5 + 1) % ShiftedKVWeights::kVocab;
+            const auto hidden = makeDeterministicFloats(
+                static_cast<size_t>(M) * 4u * ShiftedKVWeights::kH, 3100 + static_cast<int>(fi) * 17 + M);
+
+            {
+                const llaminar::v2::OpenMPTeamForkScope scope;
+                ASSERT_TRUE(fused.run(ctx.get(), toks, hidden, 3, nullptr, threads));
+                EXPECT_LE(scope.forks(), 1u)
+                    << "Lowered MTP0 shifted-KV megakernel must execute in <= 1 OpenMP fork for "
+                    << fmt.label << " M=" << M;
+            }
+
+            if (unfused)
+            {
+                ASSERT_TRUE(unfused->run(ctx.get(), toks, hidden, 3, nullptr, threads));
+                const size_t kv_floats = static_cast<size_t>(M) * ShiftedKVWeights::kKVDim;
+                EXPECT_EQ(std::memcmp(fused.kData(), unfused->kData(), kv_floats * sizeof(float)), 0)
+                    << "K mismatch for " << fmt.label << " M=" << M;
+                EXPECT_EQ(std::memcmp(fused.vData(), unfused->vData(), kv_floats * sizeof(float)), 0)
+                    << "V mismatch for " << fmt.label << " M=" << M;
+            }
+        }
+    }
+}
+
 } // namespace llaminar2::test

@@ -62,7 +62,8 @@ namespace llaminar2
         {
             if (participant_index < domain.world_ranks.size())
                 return domain.world_ranks[participant_index];
-            if (domain.scope == ExecutionDomainScope::NODE_LOCAL)
+            if (domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                domain.scope == ExecutionDomainScope::GLOBAL)
                 return static_cast<int>(participant_index);
             if (domain.owner_rank >= 0)
                 return domain.owner_rank;
@@ -73,6 +74,7 @@ namespace llaminar2
         {
             return participant_index < domain.world_ranks.size() ||
                    domain.scope == ExecutionDomainScope::NODE_LOCAL ||
+                   domain.scope == ExecutionDomainScope::GLOBAL ||
                    domain.owner_rank >= 0;
         }
 
@@ -541,9 +543,10 @@ namespace llaminar2
                 const bool gpu = std::all_of(domain.participants.begin(), domain.participants.end(),
                     [](const auto &member) { return member.isGPU(); });
                 if (gpu ? (domain.scope != ExecutionDomainScope::RANK_LOCAL || domain.owner_rank < 0)
-                        : (domain.scope != ExecutionDomainScope::NODE_LOCAL ||
+                        : ((domain.scope != ExecutionDomainScope::NODE_LOCAL &&
+                            domain.scope != ExecutionDomainScope::GLOBAL) ||
                            domain.world_ranks.size() != domain.participants.size()))
-                    throw std::invalid_argument("Shard placement requires an original GPU rank-local or CPU node-local domain");
+                    throw std::invalid_argument("Shard placement requires an original GPU rank-local or CPU node-local/global domain");
                 std::vector<MoEExpertShardCohort::Participant> members;
                 for(const auto id:result.participantIdsForTier(static_cast<int>(tier))){
                     const auto& p=*result.participantForId(id);
@@ -557,7 +560,8 @@ namespace llaminar2
                         MoEExpertShardCohort::gpuIntervals(*source, degree, placement.layer,
                             preferredIntermediateGrain(plan.gpu_expert_intermediate_tiling)))
                     : MoEExpertShardCohort::checked(*source, static_cast<int>(experts), std::move(members),
-                        MoEExpertShardCohort::balancedIntervals(*source, degree)));
+                        MoEExpertShardCohort::balancedIntervals(*source, degree),
+                        domain.scope == ExecutionDomainScope::GLOBAL));
                 // Keep the source authority even with zero selected experts.
                 // Rows below borrow this exact original block; no second cut
                 // builder or inferred empty-member geometry is permitted.

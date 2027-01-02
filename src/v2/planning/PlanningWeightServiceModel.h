@@ -76,7 +76,8 @@ namespace llaminar2
         PlanningWeightServiceModel(PlanningKernelServiceCatalog memory,
             std::vector<PlanningKernelServiceCatalog> kernels,
             std::optional<PlanningKernelServiceCatalog> host_source_memory = std::nullopt,
-            std::optional<PlanningStorageReadCatalog> storage_read = std::nullopt);
+            std::optional<PlanningStorageReadCatalog> storage_read = std::nullopt,
+            std::optional<PlanningStorageReadCatalog> expert_storage_read = std::nullopt);
 
         /**
          * @brief Estimate an ordinary projection using its actual prepared format and local N/K.
@@ -152,6 +153,12 @@ namespace llaminar2
          * Missing rank evidence or mismatched row width throws; DRAM bandwidth never substitutes for SSD. */
         double storageReadSeconds(int rank, size_t row_bytes, size_t queries) const;
 
+        /** @return Whether @p rank has measured cold random-read storage service for SSD-streamed MoE experts. */
+        bool hasExpertStorageReadService(int rank) const noexcept;
+
+        /** @return Cold storage read seconds for @p bytes of SSD-streamed routed MoE expert weights. */
+        double expertStorageReadSeconds(int rank, double bytes) const;
+
         /** @return Immutable streaming evidence for joining other compute families by physical observer. */
         const PlanningKernelServiceCatalog &streamingEvidence() const noexcept { return memory_; }
 
@@ -164,5 +171,6 @@ namespace llaminar2
         std::vector<PlanningKernelServiceCatalog> kernels_;
         std::optional<PlanningKernelServiceCatalog> host_source_memory_; ///< Separate CPU source role; not compute/arithmetic eligibility.
         std::optional<PlanningStorageReadCatalog> storage_read_; ///< Measured cold random-row file read service for mmap immutable tables.
+        std::optional<PlanningStorageReadCatalog> expert_storage_read_; ///< Measured cold random-read file service for SSD-streamed MoE experts.
     };
 }

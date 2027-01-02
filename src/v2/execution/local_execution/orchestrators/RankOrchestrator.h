@@ -710,6 +710,7 @@ namespace llaminar2
             int pad_token_id,
             bool allow_padded_execution) override;
         DeviceId primaryDeviceId() const override;
+        bool requiresDecodeTokenIds() const override;
         std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept override;
 
         /**

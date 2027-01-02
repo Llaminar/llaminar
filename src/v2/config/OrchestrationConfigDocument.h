@@ -25,7 +25,7 @@
 namespace llaminar2
 {
     /** @brief Exact field schema shared by the writer and fail-closed reader. */
-    inline constexpr int kOrchestrationConfigDocumentSchemaVersion = 15;
+    inline constexpr int kOrchestrationConfigDocumentSchemaVersion = 16;
 
     /**
      * @brief Encode every supported configuration field without normalization.

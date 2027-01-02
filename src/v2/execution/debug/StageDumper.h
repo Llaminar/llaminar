@@ -51,6 +51,7 @@
 #include <stdexcept>
 #include "../compute_stages/ComputeStages.h"
 #include "../../utils/DebugEnv.h"
+#include "../../utils/LlaminarPaths.h"
 #include "../../tensors/BlockStructures.h"
 
 #include <cstdio>
@@ -551,8 +552,13 @@ namespace llaminar2
             int iteration,
             int rank)
         {
-            // Create base directory
-            mkdir(base_dir.c_str(), 0755);
+            // Ensure base directory exists (recursively creates ~/.llaminar/... if needed)
+            if (!paths::ensureDirectoryExists(base_dir))
+            {
+                fprintf(stderr, "[STAGE_DUMP] Failed to create base directory: %s\n",
+                        base_dir.c_str());
+                return "";
+            }
 
             // Build directory name
             std::ostringstream oss;
@@ -573,17 +579,17 @@ namespace llaminar2
             oss << "_rank" << rank;
 
             std::string dir_path = oss.str();
-            if (mkdir(dir_path.c_str(), 0755) != 0 && errno != EEXIST)
+            if (!paths::ensureDirectoryExists(dir_path))
             {
-                fprintf(stderr, "[STAGE_DUMP] Failed to create directory: %s (errno=%d)\n",
-                        dir_path.c_str(), errno);
+                fprintf(stderr, "[STAGE_DUMP] Failed to create directory: %s\n",
+                        dir_path.c_str());
                 return "";
             }
 
             // Create subdirectories
-            mkdir((dir_path + "/inputs").c_str(), 0755);
-            mkdir((dir_path + "/weights").c_str(), 0755);
-            mkdir((dir_path + "/outputs").c_str(), 0755);
+            paths::ensureDirectoryExists(dir_path + "/inputs");
+            paths::ensureDirectoryExists(dir_path + "/weights");
+            paths::ensureDirectoryExists(dir_path + "/outputs");
 
             return dir_path;
         }

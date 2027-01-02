@@ -104,6 +104,13 @@ namespace llaminar2
          */
         [[nodiscard]] double secondsFor(int discovery_rank, std::size_t row_bytes, std::size_t queries) const;
 
+        /**
+         * @brief Predict cold random-read storage seconds for an explicit byte volume on @p discovery_rank.
+         * @throws std::out_of_range If @p discovery_rank lacks measured storage evidence.
+         * @throws std::invalid_argument If @p bytes is negative or non-finite.
+         */
+        [[nodiscard]] double secondsForBytes(int discovery_rank, double bytes) const;
+
         /** @return Complete immutable observations retained in discovery-rank order. */
         [[nodiscard]] const std::vector<PlanningStorageReadObservation> &observations() const noexcept
         {

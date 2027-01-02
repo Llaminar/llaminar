@@ -352,6 +352,7 @@ namespace llaminar2
         std::string render_topology_multi_node(
             const ClusterInventory &cluster,
             int threads_per_rank,
+            int threads_per_rank_max,
             const std::string &bind_policy,
             const Colors &c)
         {
@@ -406,7 +407,12 @@ namespace llaminar2
             world_oss << cluster.world_size << " ranks on "
                       << cluster.node_count << " nodes";
             if (threads_per_rank > 0)
-                world_oss << " | " << threads_per_rank << " threads/rank";
+            {
+                if (threads_per_rank_max > threads_per_rank)
+                    world_oss << " | " << threads_per_rank << "-" << threads_per_rank_max << " threads/rank";
+                else
+                    world_oss << " | " << threads_per_rank << " threads/rank";
+            }
             if (!bind_policy.empty())
                 world_oss << " | bind=" << bind_policy;
 
@@ -429,7 +435,7 @@ namespace llaminar2
             if (data.cluster->node_count <= 1)
                 return render_topology_single_node(*data.cluster, data.threads_per_rank, data.bind_policy, c);
             else
-                return render_topology_multi_node(*data.cluster, data.threads_per_rank, data.bind_policy, c);
+                return render_topology_multi_node(*data.cluster, data.threads_per_rank, data.threads_per_rank_max, data.bind_policy, c);
         }
 
         std::string render_config(const StartupBannerData &data, const Colors &c)

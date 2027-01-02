@@ -58,11 +58,69 @@ namespace llaminar2
             ? MTPActivationPolicy::Enabled : MTPActivationPolicy::Disabled;
     }
 
-    void resolveModelCollectiveStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model)
+    namespace
     {
-        if (!modelCapabilitiesOf(model.architecture).requiresFP32DenseCollectives())
+        bool isCPUOnlyDenseConfig(const OrchestrationConfig &config, bool cpu_only_cluster)
+        {
+            if (config.moe_routed_expert_plan && !config.moe_routed_expert_plan->domains.empty())
+            {
+                const auto &plan = *config.moe_routed_expert_plan;
+                const RoutedExpertDomain *cont = &plan.domains.front();
+                if (!plan.continuation_domain.empty())
+                {
+                    for (const auto &d : plan.domains)
+                    {
+                        if (d.name == plan.continuation_domain)
+                        {
+                            cont = &d;
+                            break;
+                        }
+                    }
+                }
+                if (!cont->participants.empty())
+                {
+                    for (const auto &p : cont->participants)
+                        if (!p.isCPU()) return false;
+                    return true;
+                }
+            }
+            if (!config.tp_devices.empty())
+            {
+                for (const auto &p : config.tp_devices)
+                    if (!p.isCPU()) return false;
+                return true;
+            }
+            if (!config.domain_definitions.empty())
+            {
+                bool saw_device = false;
+                for (const auto &d : config.domain_definitions)
+                {
+                    for (const auto &p : d.devices)
+                    {
+                        saw_device = true;
+                        if (!p.isCPU()) return false;
+                    }
+                }
+                if (saw_device) return true;
+            }
+            return cpu_only_cluster;
+        }
+    } // namespace
+
+    void resolveModelCollectiveStartupPolicy(
+        OrchestrationConfig &config,
+        const ModelMemoryProfile &model,
+        bool cpu_only_cluster)
+    {
+        const auto caps = modelCapabilitiesOf(model.architecture);
+        if (!caps.requiresFP32DenseCollectives())
             return;
         const auto precision = GraphConfig::normalizeAllreducePrecisionOverride(config.tp_allreduce_precision_override);
+        if (caps.cpu_dense_collectives_any_precision && isCPUOnlyDenseConfig(config, cpu_only_cluster))
+        {
+            config.tp_allreduce_precision_override = precision.empty() ? "fp16" : precision;
+            return;
+        }
         if (!precision.empty() && precision != "fp32")
             throw std::invalid_argument("DeepSeek V4: dense TP collectives are FP32; --tp-allreduce-precision " +
                 config.tp_allreduce_precision_override + " is not admitted");

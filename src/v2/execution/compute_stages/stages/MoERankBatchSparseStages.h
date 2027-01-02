@@ -111,6 +111,14 @@ namespace llaminar2
         /** @brief Mark the stage as an intentional segmented graph boundary. */
         bool isManualGraphBoundary() const override { return true; }
 
+        /** @brief Run M=1 CPU rank-batch dispatch on master inside a retained OpenMP team. */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (device().is_cpu() && params_.seq_len == 1 && !params_.ticket_storage)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
+        }
+
         /**
          * @brief Return whether this stage must fence a captured ticket producer.
          *
@@ -299,6 +307,14 @@ namespace llaminar2
 
         /** @brief Mark the stage as an intentional segmented graph boundary. */
         bool isManualGraphBoundary() const override { return true; }
+
+        /** @brief Run M=1 CPU rank-batch return/scatter on master inside a retained OpenMP team. */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (device().is_cpu() && params_.seq_len == 1 && !params_.ticket_storage)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
+        }
 
         /** @brief Fixed row views support padded prefill capture preflight. */
         bool supportsPaddedPrefillGraphCapturePreflight() const override

@@ -129,6 +129,13 @@ namespace llaminar2
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return false; }
         bool isManualGraphBoundary() const override { return true; }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (device().is_cpu() && params_.seq_len == 1 && !params_.ticket_storage &&
+                    !params_.canonical_route_ticket_storage)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
+        }
         /**
          * @brief Admit overlap only for the mapped canonical-ticket terminal.
          *

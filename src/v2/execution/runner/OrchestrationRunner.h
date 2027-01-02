@@ -1403,7 +1403,9 @@ namespace llaminar2
             int accepted_speculative_prefix,
             bool budget_limited,
             bool rollback,
-            const MTPPublicationWitness &publication);
+            const MTPPublicationWitness &publication,
+            float observed_step_us = 0.0f,
+            float observed_serial_t0_us = 0.0f);
         GenerationResult decodeStepMTP();
         /**
          * @brief Diagnostic host oracle checking committed MTP prefix state against serial replay.

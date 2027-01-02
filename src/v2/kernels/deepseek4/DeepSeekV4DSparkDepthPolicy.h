@@ -154,6 +154,34 @@ struct DSparkVerificationDepth
     return {best};
 }
 
+/**
+ * @brief Exact mathematical upper bound on the verification depth selectable by chooseDSparkVerificationDepth.
+ * @details Since 1 >= s_0 >= s_1 >= ... >= s_j >= 0, progress(j) = 1 + sum_{i<j} s_i >= (j + 1) * s_j,
+ *          so progress(j + 1) / progress(j) <= (j + 2) / (j + 1). Therefore, whenever
+ *          (j + 1) * cost[j + 1] > (j + 2) * cost[j] (with a conservative rounding margin), no finite
+ *          confidence vector can ever select depth > j. Returning max(1, firstUnreachable) when capacity >= 1
+ *          preserves confidence[0] finiteness validation while enabling Track 113 exact terminal-layer dead-row
+ *          trimming before layer L-1 runs.
+ */
+[[nodiscard]] LLAMINAR_DSPARK_DEPTH_HD int dsparkMaxFeasibleDepth(
+    DSparkVerificationDepthMode mode, int capacity, DSparkVerificationPrice price) noexcept
+{
+    if (capacity <= 0) return 0;
+    if (mode != DSparkVerificationDepthMode::ConfidenceCost || !price.transactionNanoseconds || price.entries <= capacity)
+        return capacity;
+    const double cost0 = static_cast<double>(price.transactionNanoseconds[0]);
+    if (!(cost0 > 0.0)) return capacity;
+    for (int j = 0; j < capacity; ++j)
+    {
+        const double cj = static_cast<double>(price.transactionNanoseconds[j]);
+        const double cj1 = static_cast<double>(price.transactionNanoseconds[j + 1]);
+        if (!(cj > 0.0) || !(cj1 > 0.0)) return capacity;
+        if (static_cast<double>(j + 1) * cj1 > static_cast<double>(j + 2) * cj * (1.0 + 1e-12))
+            return j > 0 ? j : 1;
+    }
+    return capacity;
+}
+
 /** @brief Exact target forward's transient INT32 roots, never aliases of draft bootstrap or proposals. */
 struct DSparkTargetInputRows
 {

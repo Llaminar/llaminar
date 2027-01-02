@@ -136,6 +136,9 @@ struct ImmutableRowTable::Impl
     ImmutableRowTableStoragePolicy policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     DeviceId host_device;
     ImmutableRowTableHostPlacement host_placement = ImmutableRowTableHostPlacement::taskPolicy();
+    std::optional<ImmutableRowTableSourceRange> source_range;
+    std::uint64_t row_begin = 0;
+    std::uint64_t row_count = 0;
     ImmutableRowFileIdentity identity;
     // Authority/lease outlive every mapping and the anonymous RAM owner.
     std::shared_ptr<PhysicalMemoryAuthority> memory;
@@ -177,12 +180,31 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
                                    ImmutableRowTableStoragePolicy policy,
                                    DeviceId host_device,
                                    std::shared_ptr<PhysicalMemoryAuthority> memory,
-                                   ImmutableRowTableHostPlacement host_placement)
+                                   ImmutableRowTableHostPlacement host_placement,
+                                   std::optional<ImmutableRowTableSourceRange> source_range)
     : impl_(std::make_unique<Impl>())
 {
     if (policy.storage() == ImmutableRowStorage::VRAM)
         throw std::invalid_argument("Host row service cannot materialize a VRAM placement");
-    const auto physical = physicalBytes(source, policy);
+    if (source.path.empty() || source.tensor_name.empty())
+        throw std::invalid_argument("immutable row table requires file and tensor identities");
+    const auto full_table_bytes = source.tensorBytes();
+    const auto row_bytes = source.rowBytes();
+    std::uint64_t row_begin = 0;
+    std::uint64_t row_count = source.rows;
+    std::size_t load_bytes = full_table_bytes;
+    if (source_range.has_value())
+    {
+        if (policy.storage() != ImmutableRowStorage::RAM)
+            throw std::invalid_argument("Partial immutable row table range requires RAM storage");
+        const auto expected_extent = ImmutableRowTableExtent::fromNative(source.format, source.rows, row_bytes);
+        if (source_range->sourceExtent() != expected_extent)
+            throw std::invalid_argument("Partial immutable row table range disagrees with source extent");
+        row_begin = source_range->firstRow();
+        row_count = source_range->rows();
+        load_bytes = source_range->nativeBytes();
+    }
+    const auto physical = physicalBytesForNativeExtent(load_bytes, policy);
     if (!host_device.is_valid() || !host_device.is_cpu())
         throw std::invalid_argument("immutable row table requires an explicit CPU/NUMA host resource");
     if (!memory)
@@ -192,9 +214,12 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     state.policy = policy;
     state.host_device = host_device;
     state.host_placement = host_placement;
+    state.source_range = source_range;
+    state.row_begin = row_begin;
+    state.row_count = row_count;
     state.memory = std::move(memory);
     state.counters.storage = policy.storage();
-    state.counters.table_file_bytes = state.source.tensorBytes();
+    state.counters.table_file_bytes = load_bytes;
     state.counters.physical_budget_bytes = physical;
     state.fd = ::open(state.source.path.c_str(), O_RDONLY | O_CLOEXEC);
     if (state.fd < 0)
@@ -204,7 +229,7 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
         ioError("fstat", state.source.path);
     state.identity = fileIdentity(info);
     if (state.source.file_offset > state.identity.file_bytes ||
-        state.counters.table_file_bytes > state.identity.file_bytes - state.source.file_offset)
+        full_table_bytes > state.identity.file_bytes - state.source.file_offset)
         throw std::invalid_argument("immutable row table tensor exceeds source file extent");
     if (policy.storage() != ImmutableRowStorage::RAM && !host_placement.lentParts().empty())
         throw std::invalid_argument("Only a table in RAM can lie on several nodes");
@@ -244,6 +269,7 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
     };
     if (const auto node = host_placement.numaNode()) place(home, *node);
     for (const auto &lent : host_placement.lentParts()) place(lent.bytes, lent.node);
+    const std::uint64_t range_file_offset = state.source.file_offset + row_begin * row_bytes;
     const auto readSpan = [&](std::size_t begin, std::size_t end)
     {
         std::size_t done = begin;
@@ -252,7 +278,7 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
             // Large sequential reads are setup work, not captured execution.
             const auto wanted = std::min<std::size_t>(end - done, 16u * 1024u * 1024u);
             const auto result = ::pread(state.fd, static_cast<std::byte *>(state.ram) + done,
-                wanted, static_cast<off_t>(state.source.file_offset + done));
+                wanted, static_cast<off_t>(range_file_offset + done));
             if (result < 0 && errno == EINTR)
                 continue;
             if (result < 0)
@@ -262,7 +288,7 @@ ImmutableRowTable::ImmutableRowTable(ImmutableRowTableSource source,
             done += static_cast<std::size_t>(result);
         }
     };
-    const std::size_t total_bytes = state.counters.table_file_bytes;
+    const std::size_t total_bytes = load_bytes;
     constexpr std::size_t kParallelReadThresholdBytes = 32u * 1024u * 1024u;
     constexpr std::size_t kParallelReadChunkBytes = 16u * 1024u * 1024u;
     if (total_bytes < kParallelReadThresholdBytes)
@@ -346,8 +372,11 @@ ImmutableRowGatherObservation ImmutableRowTable::gather(std::span<const std::int
         destination.size() != ids.size() * row_bytes)
         throw std::invalid_argument("immutable row gather requires exact destination extent");
     requireDisjointNativeResponse(ids.data(), ids.size(), sizeof(std::int64_t), destination);
+    const std::uint64_t range_begin = state.row_begin;
+    const std::uint64_t range_end = state.row_begin + state.row_count;
     for (const auto id : ids)
-        if (id < 0 || static_cast<std::uint64_t>(id) >= state.source.rows)
+        if (id < 0 || static_cast<std::uint64_t>(id) < range_begin ||
+            static_cast<std::uint64_t>(id) >= range_end)
             throw std::out_of_range("immutable row gather ID exceeds table rows");
     if (state.policy.storage() == ImmutableRowStorage::RAM && state.ram != MAP_FAILED)
     {
@@ -365,12 +394,12 @@ ImmutableRowGatherObservation ImmutableRowTable::gather(std::span<const std::int
         {
             if (i + kPrefetchDist < n)
             {
-                const auto pf_off = static_cast<std::uint64_t>(ids[i + kPrefetchDist]) * row_bytes;
+                const auto pf_off = (static_cast<std::uint64_t>(ids[i + kPrefetchDist]) - range_begin) * row_bytes;
                 __builtin_prefetch(ram_base + pf_off, 0, 0);
                 if (row_bytes > 64)
                     __builtin_prefetch(ram_base + pf_off + 64, 0, 0);
             }
-            const auto off = static_cast<std::uint64_t>(ids[i]) * row_bytes;
+            const auto off = (static_cast<std::uint64_t>(ids[i]) - range_begin) * row_bytes;
             std::memcpy(out, ram_base + off, row_bytes);
             out += row_bytes;
         }
@@ -406,9 +435,12 @@ ImmutableRowGatherObservation ImmutableRowTable::gatherScattered(
     requireDisjointNativeResponse(rows.data(), rows.size(), sizeof(ImmutableRowTableScatterRow), destination);
     std::size_t previous = 0;
     bool first = true;
+    const std::uint64_t range_begin = state.row_begin;
+    const std::uint64_t range_end = state.row_begin + state.row_count;
     for (const auto &row : rows)
     {
-        if (row.source_row < 0 || static_cast<std::uint64_t>(row.source_row) >= state.source.rows)
+        if (row.source_row < 0 || static_cast<std::uint64_t>(row.source_row) < range_begin ||
+            static_cast<std::uint64_t>(row.source_row) >= range_end)
             throw std::out_of_range("native scatter source row exceeds original table");
         if (row.response_row >= destination.size() / row_bytes || (!first && row.response_row <= previous))
             throw std::invalid_argument("native scatter response positions must be increasing and nonoverlapping");
@@ -426,7 +458,7 @@ ImmutableRowGatherObservation ImmutableRowTable::gatherScattered(
     else
         for (const auto &row : rows)
             std::memcpy(destination.data() + row.response_row * row_bytes,
-                static_cast<const std::byte *>(state.ram) + static_cast<std::uint64_t>(row.source_row) * row_bytes, row_bytes);
+                static_cast<const std::byte *>(state.ram) + (static_cast<std::uint64_t>(row.source_row) - range_begin) * row_bytes, row_bytes);
     state.requireUnchanged();
     ++state.counters.requests;
     state.counters.rows += rows.size();
@@ -439,6 +471,11 @@ ImmutableRowGatherObservation ImmutableRowTable::gatherScattered(
 const ImmutableRowTableSource &ImmutableRowTable::source() const noexcept
 {
     return impl_->source;
+}
+
+std::optional<ImmutableRowTableSourceRange> ImmutableRowTable::sourceRange() const noexcept
+{
+    return impl_->source_range;
 }
 
 const ImmutableRowFileIdentity &ImmutableRowTable::identity() const noexcept

@@ -70,6 +70,8 @@ public:
     ImmutableRowTableStats sourceStats() const;
     /** @return Borrowed original source metadata, valid while a provider handle is retained. */
     const ImmutableRowTableSource &source() const noexcept;
+    /** @return Partial row range when backed by a CPU fixed-head RAM shard; absent for whole/adaptive tables. */
+    std::optional<ImmutableRowTableSourceRange> sourceRange() const noexcept;
     /** @return Borrowed actual file metadata identity, without payload hashing or a second identity record. */
     const ImmutableRowFileIdentity &identity() const noexcept;
     /**

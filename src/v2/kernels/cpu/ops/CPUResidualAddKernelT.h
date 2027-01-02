@@ -116,6 +116,8 @@ namespace llaminar2
             const int rows = activeRows(input, num_elements);
             if (rows < 2)
                 return;
+            if (::llaminar::v2::inLexicalWorkshare() && omp_get_thread_num() != 0)
+                return;
 
             // Do not materialize strings or a tag map in ordinary inference.
             // PerfStats filters are collection gates, so the producer must

@@ -569,9 +569,11 @@ namespace llaminar2
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
         for (const auto &plan : plans)
         {
-            const auto storage = plan.runtime.ngram_table_policy.storage;
-            if (caps.row_table_whole_on_host && storage != ImmutableRowStoragePreference::RAM && storage != ImmutableRowStoragePreference::MemoryMapped)
+            const auto &table = plan.runtime.ngram_table_policy;
+            if (caps.row_table_whole_on_host && table.storage != ImmutableRowStoragePreference::RAM && table.storage != ImmutableRowStoragePreference::MemoryMapped)
                 throw std::invalid_argument(std::string(caps.row_table_storage_message));
+            if (caps.row_table_whole_on_host && table.isFixedHeadSharded())
+                throw std::invalid_argument(model_config.name + ": the n-gram table stays whole; remove --ngram-distribution fixed-head-sharded");
             if (!caps.routed_expert_ssd_storage && plan.runtime.moe_expert_storage_policy.enabled())
                 throw std::invalid_argument(std::string(caps.routed_expert_storage_message));
         }

@@ -61,6 +61,7 @@ struct NextNAttentionArgs
     std::uint8_t *pending = nullptr;         ///< Proposal records; slot `step` is written, earlier slots are read.
     const float *sinks = nullptr;            ///< [heads] sink logits.
     float *output = nullptr;                 ///< [heads, headDim].
+    DeepSeekV4AttentionArithmetic arithmetic = DeepSeekV4AttentionArithmetic::FixedFP32;
 };
 
 /**

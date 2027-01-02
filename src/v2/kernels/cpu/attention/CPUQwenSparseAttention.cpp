@@ -18,8 +18,11 @@
 #include "kernels/qwen4exp/QwenSparseBoundedSelection.h"
 #include "utils/OpenMPUtils.h"
 #include "../CPURetainedTeamBarrier.h"
+#include "CPUDeepSelectTopK.h"
 #include "CPUQwenSparseExecution.h"
 #include "CPUQwenSparseIndexerProgram.h"
+#include "CPUQwenSparseScreening.h"
+#include "CPUQwenSparseTiledPrefill.h"
 #include "utils/CPUFeatures.h"
 #include <algorithm>
 #include <array>
@@ -138,6 +141,74 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
  */
 [[gnu::always_inline]] inline float scoreSinglePool(const float *query, const float *pool, ISALevel isa) noexcept
 {
+#if defined(__AVX512F__)
+    if (isa == ISALevel::AVX512)
+    {
+        const float *q0 = query;
+        const float *q1 = query + 128;
+        const float *q2 = query + 256;
+        const float *q3 = query + 384;
+        __m512 a0 = _mm512_setzero_ps();
+        __m512 a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps();
+        __m512 a3 = _mm512_setzero_ps();
+        for (std::size_t c = 0; c < 128; c += 16)
+        {
+            const __m512 pv = _mm512_loadu_ps(pool + c);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + c), pv, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1 + c), pv, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2 + c), pv, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3 + c), pv, a3);
+        }
+        const float v0 = ::llaminar2::cpu::qsa_native::fold16(a0);
+        const float v1 = ::llaminar2::cpu::qsa_native::fold16(a1);
+        const float v2 = ::llaminar2::cpu::qsa_native::fold16(a2);
+        const float v3 = ::llaminar2::cpu::qsa_native::fold16(a3);
+        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3))
+            invalidNumeric("indexer native score");
+        float score = 0.0f;
+        score += std::max(0.0f, v0);
+        score += std::max(0.0f, v1);
+        score += std::max(0.0f, v2);
+        score += std::max(0.0f, v3);
+        if (!std::isfinite(score)) invalidNumeric("indexer head-score sum");
+        return score * 0.08838834764831844055f;
+    }
+#endif
+#if defined(__AVX2__)
+    if (isa == ISALevel::AVX2)
+    {
+        const float *q0 = query;
+        const float *q1 = query + 128;
+        const float *q2 = query + 256;
+        const float *q3 = query + 384;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        for (std::size_t c = 0; c < 128; c += 8)
+        {
+            const __m256 pv = _mm256_loadu_ps(pool + c);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + c), pv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + c), pv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + c), pv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + c), pv, a3);
+        }
+        const float v0 = ::llaminar2::cpu::qsa_native::fold8(a0);
+        const float v1 = ::llaminar2::cpu::qsa_native::fold8(a1);
+        const float v2 = ::llaminar2::cpu::qsa_native::fold8(a2);
+        const float v3 = ::llaminar2::cpu::qsa_native::fold8(a3);
+        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3))
+            invalidNumeric("indexer native score");
+        float score = 0.0f;
+        score += std::max(0.0f, v0);
+        score += std::max(0.0f, v1);
+        score += std::max(0.0f, v2);
+        score += std::max(0.0f, v3);
+        if (!std::isfinite(score)) invalidNumeric("indexer head-score sum");
+        return score * 0.08838834764831844055f;
+    }
+#endif
     float score = 0.0f;
     const float *headPool = pool;
     for (int head = 0; head < 4; ++head)
@@ -204,7 +275,105 @@ struct PreparedPools
                 _mm_prefetch(pf + 384, _MM_HINT_T0);
             }
 #endif
-            for (int ri = 0; ri < n_rows; ++ri)
+            int ri = 0;
+#if defined(__AVX512F__)
+            if (isa == ISALevel::AVX512)
+            {
+                for (; ri + 4 <= n_rows; ri += 4)
+                {
+                    const float *qr0 = p.prepared_query + static_cast<std::size_t>(r0 + ri + 0) * 4u * 128u;
+                    const float *qr1 = p.prepared_query + static_cast<std::size_t>(r0 + ri + 1) * 4u * 128u;
+                    const float *qr2 = p.prepared_query + static_cast<std::size_t>(r0 + ri + 2) * 4u * 128u;
+                    const float *qr3 = p.prepared_query + static_cast<std::size_t>(r0 + ri + 3) * 4u * 128u;
+                    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+                    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+                    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps(), a23 = _mm512_setzero_ps();
+                    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps(), a33 = _mm512_setzero_ps();
+                    for (std::size_t c = 0; c < 128; c += 16)
+                    {
+                        const __m512 pv = _mm512_loadu_ps(pool + c);
+                        a00 = _mm512_fmadd_ps(_mm512_loadu_ps(qr0 + 0 + c), pv, a00);
+                        a01 = _mm512_fmadd_ps(_mm512_loadu_ps(qr0 + 128 + c), pv, a01);
+                        a02 = _mm512_fmadd_ps(_mm512_loadu_ps(qr0 + 256 + c), pv, a02);
+                        a03 = _mm512_fmadd_ps(_mm512_loadu_ps(qr0 + 384 + c), pv, a03);
+                        a10 = _mm512_fmadd_ps(_mm512_loadu_ps(qr1 + 0 + c), pv, a10);
+                        a11 = _mm512_fmadd_ps(_mm512_loadu_ps(qr1 + 128 + c), pv, a11);
+                        a12 = _mm512_fmadd_ps(_mm512_loadu_ps(qr1 + 256 + c), pv, a12);
+                        a13 = _mm512_fmadd_ps(_mm512_loadu_ps(qr1 + 384 + c), pv, a13);
+                        a20 = _mm512_fmadd_ps(_mm512_loadu_ps(qr2 + 0 + c), pv, a20);
+                        a21 = _mm512_fmadd_ps(_mm512_loadu_ps(qr2 + 128 + c), pv, a21);
+                        a22 = _mm512_fmadd_ps(_mm512_loadu_ps(qr2 + 256 + c), pv, a22);
+                        a23 = _mm512_fmadd_ps(_mm512_loadu_ps(qr2 + 384 + c), pv, a23);
+                        a30 = _mm512_fmadd_ps(_mm512_loadu_ps(qr3 + 0 + c), pv, a30);
+                        a31 = _mm512_fmadd_ps(_mm512_loadu_ps(qr3 + 128 + c), pv, a31);
+                        a32 = _mm512_fmadd_ps(_mm512_loadu_ps(qr3 + 256 + c), pv, a32);
+                        a33 = _mm512_fmadd_ps(_mm512_loadu_ps(qr3 + 384 + c), pv, a33);
+                    }
+                    auto finish4 = [](__m512 h0, __m512 h1, __m512 h2, __m512 h3) noexcept -> float {
+                        const float v0 = ::llaminar2::cpu::qsa_native::fold16(h0);
+                        const float v1 = ::llaminar2::cpu::qsa_native::fold16(h1);
+                        const float v2 = ::llaminar2::cpu::qsa_native::fold16(h2);
+                        const float v3 = ::llaminar2::cpu::qsa_native::fold16(h3);
+                        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3))
+                            invalidNumeric("indexer native score");
+                        float sc = 0.0f;
+                        sc += std::max(0.0f, v0);
+                        sc += std::max(0.0f, v1);
+                        sc += std::max(0.0f, v2);
+                        sc += std::max(0.0f, v3);
+                        if (!std::isfinite(sc)) invalidNumeric("indexer head-score sum");
+                        return sc * 0.08838834764831844055f;
+                    };
+                    local_scores[ri + 0][bi] = finish4(a00, a01, a02, a03);
+                    local_scores[ri + 1][bi] = finish4(a10, a11, a12, a13);
+                    local_scores[ri + 2][bi] = finish4(a20, a21, a22, a23);
+                    local_scores[ri + 3][bi] = finish4(a30, a31, a32, a33);
+                }
+            }
+            else
+#endif
+#if defined(__AVX2__)
+            if (isa == ISALevel::AVX2)
+            {
+                for (; ri + 2 <= n_rows; ri += 2)
+                {
+                    const float *qr0 = p.prepared_query + static_cast<std::size_t>(r0 + ri + 0) * 4u * 128u;
+                    const float *qr1 = p.prepared_query + static_cast<std::size_t>(r0 + ri + 1) * 4u * 128u;
+                    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+                    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+                    for (std::size_t c = 0; c < 128; c += 8)
+                    {
+                        const __m256 pv = _mm256_loadu_ps(pool + c);
+                        a00 = _mm256_fmadd_ps(_mm256_loadu_ps(qr0 + 0 + c), pv, a00);
+                        a01 = _mm256_fmadd_ps(_mm256_loadu_ps(qr0 + 128 + c), pv, a01);
+                        a02 = _mm256_fmadd_ps(_mm256_loadu_ps(qr0 + 256 + c), pv, a02);
+                        a03 = _mm256_fmadd_ps(_mm256_loadu_ps(qr0 + 384 + c), pv, a03);
+                        a10 = _mm256_fmadd_ps(_mm256_loadu_ps(qr1 + 0 + c), pv, a10);
+                        a11 = _mm256_fmadd_ps(_mm256_loadu_ps(qr1 + 128 + c), pv, a11);
+                        a12 = _mm256_fmadd_ps(_mm256_loadu_ps(qr1 + 256 + c), pv, a12);
+                        a13 = _mm256_fmadd_ps(_mm256_loadu_ps(qr1 + 384 + c), pv, a13);
+                    }
+                    auto finish2 = [](__m256 h0, __m256 h1, __m256 h2, __m256 h3) noexcept -> float {
+                        const float v0 = ::llaminar2::cpu::qsa_native::fold8(h0);
+                        const float v1 = ::llaminar2::cpu::qsa_native::fold8(h1);
+                        const float v2 = ::llaminar2::cpu::qsa_native::fold8(h2);
+                        const float v3 = ::llaminar2::cpu::qsa_native::fold8(h3);
+                        if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3))
+                            invalidNumeric("indexer native score");
+                        float sc = 0.0f;
+                        sc += std::max(0.0f, v0);
+                        sc += std::max(0.0f, v1);
+                        sc += std::max(0.0f, v2);
+                        sc += std::max(0.0f, v3);
+                        if (!std::isfinite(sc)) invalidNumeric("indexer head-score sum");
+                        return sc * 0.08838834764831844055f;
+                    };
+                    local_scores[ri + 0][bi] = finish2(a00, a01, a02, a03);
+                    local_scores[ri + 1][bi] = finish2(a10, a11, a12, a13);
+                }
+            }
+#endif
+            for (; ri < n_rows; ++ri)
             {
                 const float *q = p.prepared_query + static_cast<std::size_t>(r0 + ri) * 4u * 128u;
                 local_scores[ri][bi] = scoreSinglePool(q, pool, isa);
@@ -339,14 +508,9 @@ bool selectRow(const QwenSparseIndexer &p, int row)
         for (int block = 0; block < blocks; ++block) heap[block] = block;
     else if (p.pool_selection == QwenSparsePoolSelection::Installed)
     {
-        // O(blocks) L1d-resident DeepSelect using canonical 64-bit (score, ~id) keys:
-        // provably 0-ULP bit-identical to the min-heap across all finite nonnegative scores.
-        PoolTopShard shard{};
-        selectPoolShard(scores, 0, blocks, shard);
-        for (int i = 0; i < keep; ++i)
-            heap[static_cast<std::size_t>(i)] =
-                bounded_selection::originalId(shard.keys[static_cast<std::size_t>(i)]);
-        std::sort(heap.begin(), heap.begin() + keep);
+        // O(blocks) single-pass SIMD DeepSelect (AVX-512 / AVX2 / scalar) with exact smallest-ID
+        // tie-breaking: provably 0-ULP bit-identical to the min-heap across all finite scores.
+        llaminar2::cpu::tiled_attention::deepSelectTopK(activeISALevel(), scores, blocks, keep, heap.data());
     }
     else
     {
@@ -454,6 +618,19 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
             : ProjectionRowSpan{0,replay.live_rows*4};
     const int first_block = replay.prefix_tokens / 4;
     const int complete_blocks = (replay.prefix_tokens + replay.live_rows) / 4;
+    const bool has_amx_int8 = llaminar2::cpu::tiled_attention::amx::availableINT8(isa);
+    const bool has_vnni_screen = (isa >= ISALevel::AVX512 && cpu_supports_avx512_vnni() && complete_blocks >= 8192);
+    // 2-Slice Q8 screening wins once prefill batches are wide enough to amortize 2-slice quantization
+    // and refinement (>= 8 live rows) and contexts are long enough for high pruning (> 16K tokens).
+    const bool use_q8_screen =
+        (has_amx_int8 || has_vnni_screen) &&
+        replay.live_rows >= 8 &&
+        p.pooled_keys_q8 != nullptr &&
+        p.query_q8_meta != nullptr &&
+        p.selection_observations == nullptr &&
+        p.pool_selection == QwenSparsePoolSelection::Installed &&
+        !noRanking &&
+        complete_blocks > QwenSparseBlocks;
     // Fast single-owner decode path when at most one 4-token pool completes, no
     // ranking pass is required (<= 512 blocks), and row capacity is 1: collapses
     // 3 full team barriers into ONE OMP_SINGLE barrier with identical writes.
@@ -474,6 +651,8 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                     rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
                 preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
                             pools.fresh(block));
+                if (p.pooled_keys_q8 != nullptr)
+                    cpu_screening::emitPoolQ8RecordCPU(pools(block), p.pooled_keys_q8 + block);
             }
             for (int row_head = queryHeads.first; row_head < queryHeads.end; ++row_head)
             {
@@ -491,11 +670,9 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
         return;
     }
 
-    // M=1 long-context pool-sharded path: partitions complete_blocks (>512) across
-    // OpenMP workers in 64B cache-line-aligned (16-float) contiguous disjoint ranges.
-    // Every worker scores its exact slice with scorePools and builds an L1-hot local
-    // top-512 min-heap, followed by deterministic ascending-worker merge (0/0 diff bits).
-    if (replay.live_rows == 1 && !noRanking && complete_blocks > QwenSparseBlocks)
+    // M=1 long-context pool-sharded path (unscreened FP32): partitions complete_blocks (>512)
+    // across OpenMP workers in 64B cache-line-aligned contiguous disjoint ranges.
+    if (replay.live_rows == 1 && !noRanking && complete_blocks > QwenSparseBlocks && !use_q8_screen)
     {
         const int visible = replay.prefix_tokens + 1;
         const int blocks = complete_blocks;
@@ -515,6 +692,8 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                         rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
                     preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
                                 pools.fresh(block));
+                    if (p.pooled_keys_q8 != nullptr)
+                        cpu_screening::emitPoolQ8RecordCPU(pools(block), p.pooled_keys_q8 + block);
                 }
                 else
                 {
@@ -580,9 +759,12 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
     const int rank_rows = replay.live_rows - first_rank_row;
     const int max_rank_blocks = rank_rows > 0 ? (replay.prefix_tokens + replay.live_rows) / QwenSparsePool : 0;
 
-    // Single OpenMP region covering pool/query prep, shared-pool multi-row scoring (Track K3:
-    // loads each 512 B pool vector once across up to 8 live rows in 64B-aligned strips across
-    // all workers with 0-ULP bit identity), and O(B) per-row selection.
+    // 2-Slice Q8 screening dispatch parameters (immutable across all threads in a retained OpenMP team).
+    const bool run_q8_screen = use_q8_screen && rank_rows > 0 && max_rank_blocks > QwenSparseBlocks;
+    const bool use_amx_int8 = run_q8_screen && llaminar2::cpu::tiled_attention::amx::availableINT8(isa);
+    const int k_row_tile = use_amx_int8 ? 32 : 8; // 32 rows = 128 heads (8 AMX tiles), 8 rows = 32 heads
+    const int num_row_tiles = run_q8_screen ? ((rank_rows + k_row_tile - 1) / k_row_tile) : 0;
+
     const int num_new_pools = std::max(0, complete_blocks - first_block);
     const int num_q_heads = std::max(0, queryHeads.end - queryHeads.first);
     const int prep_tasks = num_new_pools + num_q_heads;
@@ -599,6 +781,8 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
                     rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
                 preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
                             pools.fresh(block));
+                if (p.pooled_keys_q8 != nullptr)
+                    cpu_screening::emitPoolQ8RecordCPU(pools(block), p.pooled_keys_q8 + block);
             }
             else
             {
@@ -609,6 +793,232 @@ void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, 
             }
         }
         ::llaminar2::cpu::retainedTeamBarrier();
+
+        if (run_q8_screen)
+        {
+            using namespace llaminar2::cpu::tiled_attention;
+            // Thread-private 2-Slice Q8 query tiles: safe inside BOTH standalone and retained OpenMP teams
+            // (eliminates cross-thread stack sharing and two team barriers; ~15 us for 64 rows).
+            const std::size_t m_rank = static_cast<std::size_t>(rank_rows) * 4u;
+            std::vector<std::int8_t> q8_q1(m_rank * 128u);
+            std::vector<std::int8_t> q8_q2(m_rank * 128u);
+            std::vector<std::int32_t> q8_q1_sum(m_rank);
+            std::vector<std::int32_t> q8_q2_sum(m_rank);
+            std::vector<cpu_screening::RowMeta2SCPU> q8_meta(static_cast<std::size_t>(rank_rows));
+            for (int rr = 0; rr < rank_rows; ++rr)
+            {
+                const int row = first_rank_row + rr;
+                const std::size_t h0 = static_cast<std::size_t>(rr) * 4u;
+                cpu_screening::prepareQuery2SliceCPU(
+                    p.prepared_query + static_cast<std::size_t>(row) * 4u * 128u,
+                    q8_q1.data() + h0 * 128u,
+                    q8_q2.data() + h0 * 128u,
+                    q8_q1_sum.data() + h0,
+                    q8_q2_sum.data() + h0,
+                    q8_meta[static_cast<std::size_t>(rr)]);
+            }
+
+            const std::size_t amx_tile_stride = static_cast<std::size_t>((k_row_tile * 4 + 15) / 16) * 2u * 1024u;
+            std::vector<std::int8_t> q8_a1_tiles;
+            std::vector<std::int8_t> q8_a2_tiles;
+            if (use_amx_int8)
+            {
+                q8_a1_tiles.resize(static_cast<std::size_t>(num_row_tiles) * amx_tile_stride);
+                q8_a2_tiles.resize(static_cast<std::size_t>(num_row_tiles) * amx_tile_stride);
+                for (int rt = 0; rt < num_row_tiles; ++rt)
+                {
+                    const int rr0 = rt * k_row_tile;
+                    const int rr1 = std::min(rank_rows, rr0 + k_row_tile);
+                    const int m_heads = (rr1 - rr0) * 4;
+                    const int m_tiles = (m_heads + 15) / 16;
+                    std::int8_t *base1 = q8_a1_tiles.data() + static_cast<std::size_t>(rt) * amx_tile_stride;
+                    std::int8_t *base2 = q8_a2_tiles.data() + static_cast<std::size_t>(rt) * amx_tile_stride;
+                    for (int mt = 0; mt < m_tiles; ++mt)
+                    {
+                        const int h_base = mt * 16;
+                        const int h_live = std::min(16, m_heads - h_base);
+                        for (int kt = 0; kt < 2; ++kt)
+                        {
+                            std::int8_t *dst1 = base1 + (mt * 2 + kt) * 1024;
+                            std::int8_t *dst2 = base2 + (mt * 2 + kt) * 1024;
+                            int lh = 0;
+                            for (; lh < h_live; ++lh)
+                            {
+                                const std::size_t src_h = static_cast<std::size_t>(rr0) * 4u + static_cast<std::size_t>(h_base + lh);
+                                std::memcpy(dst1 + lh * 64, q8_q1.data() + src_h * 128u + kt * 64, 64);
+                                std::memcpy(dst2 + lh * 64, q8_q2.data() + src_h * 128u + kt * 64, 64);
+                            }
+                            for (; lh < 16; ++lh)
+                            {
+                                std::memset(dst1 + lh * 64, 0, 64);
+                                std::memset(dst2 + lh * 64, 0, 64);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: 3-ISA 2-Slice INT8 interval screening (`AMX TDPBSSD` / `AVX-512 VNNI` / `AVX2`).
+            constexpr int k_pool_chunk = 64; // 64 pools = 4 AMX N-tiles = 8 KiB codes (L1d-hot)
+            const int num_pool_chunks = (max_rank_blocks + k_pool_chunk - 1) / k_pool_chunk;
+            auto *packed_scores = reinterpret_cast<std::uint32_t *>(p.scores);
+            const std::size_t block_cap = static_cast<std::size_t>(p.block_capacity);
+
+            {
+                amx::AttentionAMXRegionGuard amx_guard;
+                alignas(64) std::int8_t k_codes[k_pool_chunk * 128];
+                alignas(64) std::int8_t k_vnni[4 * 2 * 1024];
+                cpu_screening::PoolMetaSoACPU k_meta{};
+                alignas(64) std::int32_t d1_buf[128 * k_pool_chunk];
+                alignas(64) std::int32_t d2_buf[128 * k_pool_chunk];
+
+                // Outer-parallel over pool chunks so each pool's 128B Q8 record & VNNI pack is
+                // decoded ONCE and shared across ALL rank_rows!
+#pragma omp for schedule(dynamic, 1) nowait
+                for (int pc = 0; pc < num_pool_chunks; ++pc)
+                {
+                    const int b0 = pc * k_pool_chunk;
+                    const int nb_max = std::min(k_pool_chunk, max_rank_blocks - b0);
+                    for (int bi = 0; bi < nb_max; ++bi)
+                    {
+                        const auto &rec = p.pooled_keys_q8[b0 + bi];
+                        std::memcpy(k_codes + bi * 128, rec.codes, 128);
+                        const auto m = cpu_screening::decodePoolMetaCPU(rec);
+                        k_meta.ks[bi] = m.ks;
+                        k_meta.kr[bi] = m.kr;
+                        k_meta.kpl2[bi] = m.kpl2;
+                        k_meta.bad_k[bi] = m.bad_k;
+                    }
+                    if (use_amx_int8)
+                        amx::packINT8KeysBlock64ToVNNI4AMX(k_codes, nb_max, 128, 128, k_vnni);
+
+                    for (int rt = 0; rt < num_row_tiles; ++rt)
+                    {
+                        const int rr0 = rt * k_row_tile;
+                        const int rr1 = std::min(rank_rows, rr0 + k_row_tile);
+                        const int nr = rr1 - rr0;
+                        const int r0 = first_rank_row + rr0;
+                        const int max_vis_b = (replay.prefix_tokens + (r0 + nr - 1) + 1) / QwenSparsePool;
+                        if (b0 >= max_vis_b)
+                            continue;
+                        const int nb = std::min(nb_max, max_vis_b - b0);
+                        const int m_heads = nr * 4;
+
+                        if (use_amx_int8)
+                        {
+                            const std::int8_t *a1_ptr = q8_a1_tiles.data() + static_cast<std::size_t>(rt) * amx_tile_stride;
+                            const std::int8_t *a2_ptr = q8_a2_tiles.data() + static_cast<std::size_t>(rt) * amx_tile_stride;
+                            amx::gemmINT8Block64AMX(a1_ptr, k_vnni, m_heads, nb, 128, d1_buf, nb);
+                            amx::gemmINT8Block64AMX(a2_ptr, k_vnni, m_heads, nb, 128, d2_buf, nb);
+                        }
+                        else
+                        {
+                            const std::size_t h_off = static_cast<std::size_t>(rr0) * 4u;
+                            llaminar2::cpu::tiled_attention::simd::gemmINT8Dim128ExactSIMD(
+                                isa, q8_q1.data() + h_off * 128u, 128, q8_q1_sum.data() + h_off,
+                                m_heads, k_codes, 128, nb, d1_buf, nb);
+                            llaminar2::cpu::tiled_attention::simd::gemmINT8Dim128ExactSIMD(
+                                isa, q8_q2.data() + h_off * 128u, 128, q8_q2_sum.data() + h_off,
+                                m_heads, k_codes, 128, nb, d2_buf, nb);
+                        }
+
+                        for (int ri = 0; ri < nr; ++ri)
+                        {
+                            const int row = r0 + ri;
+                            const int row_blocks = (replay.prefix_tokens + row + 1) / QwenSparsePool;
+                            const int live_nb = std::min(nb, std::max(0, row_blocks - b0));
+                            if (live_nb <= 0)
+                                continue;
+                            const auto &lm = q8_meta[static_cast<std::size_t>(rr0 + ri)];
+                            std::uint32_t *dst_row = packed_scores + static_cast<std::size_t>(row) * block_cap + b0;
+                            cpu_screening::pack2SIntervalBF16RowCPU(
+                                isa, lm, k_meta,
+                                d1_buf + (ri * 4 + 0) * nb, d1_buf + (ri * 4 + 1) * nb,
+                                d1_buf + (ri * 4 + 2) * nb, d1_buf + (ri * 4 + 3) * nb,
+                                d2_buf + (ri * 4 + 0) * nb, d2_buf + (ri * 4 + 1) * nb,
+                                d2_buf + (ri * 4 + 2) * nb, d2_buf + (ri * 4 + 3) * nb,
+                                live_nb, dst_row);
+                        }
+                    }
+                }
+            }
+            ::llaminar2::cpu::retainedTeamBarrier();
+
+            // Phase 3: O(B) 1-KiB histogram cutoff T_lo + exact FP32 survivor refinement
+            // + canonical 0-ULP Top-512 selection.
+            std::vector<std::uint64_t> surv_keys;
+            surv_keys.reserve(2048);
+#pragma omp for schedule(dynamic, 1) nowait
+            for (int row = 0; row < p.row_capacity; ++row)
+            {
+                if (row >= replay.live_rows)
+                {
+                    p.selected_count[row] = 0;
+                    continue;
+                }
+                const int visible = replay.prefix_tokens + row + 1;
+                const int blocks = visible / QwenSparsePool;
+                auto *selected = p.selected + static_cast<std::size_t>(row) * QwenSparseSelected;
+                if (blocks <= QwenSparseBlocks)
+                {
+                    for (int i = 0; i < blocks; ++i)
+                        for (int member = 0; member < QwenSparsePool; ++member)
+                            selected[i * QwenSparsePool + member] = i * QwenSparsePool + member;
+                    for (int tail = 0; tail < visible % QwenSparsePool; ++tail)
+                        selected[blocks * QwenSparsePool + tail] = blocks * QwenSparsePool + tail;
+                    p.selected_count[row] = blocks * QwenSparsePool + visible % QwenSparsePool;
+                    continue;
+                }
+                const std::uint32_t *packed_row = packed_scores + static_cast<std::size_t>(row) * block_cap;
+                const std::uint16_t t_lo = cpu_screening::findKthLargestLo16(packed_row, blocks, QwenSparseBlocks);
+                const float *q_row = p.prepared_query + static_cast<std::size_t>(row) * 4u * 128u;
+                surv_keys.clear();
+                int b = 0;
+#if defined(__AVX512F__)
+                if (isa >= ISALevel::AVX512)
+                {
+                    const __m512i vt = _mm512_set1_epi32(static_cast<int>(t_lo));
+                    for (; b + 16 <= blocks; b += 16)
+                    {
+                        const __m512i hi16 = _mm512_srli_epi32(_mm512_loadu_si512(packed_row + b), 16);
+                        unsigned mask = static_cast<unsigned>(_mm512_cmpge_epu32_mask(hi16, vt));
+                        while (mask)
+                        {
+                            const int lane = __builtin_ctz(mask);
+                            mask &= (mask - 1u);
+                            const int blk = b + lane;
+                            const float exact_s = scoreSinglePool(q_row, pools(blk), isa);
+                            surv_keys.push_back(bounded_selection::key(detail::floatBits(exact_s), static_cast<std::uint32_t>(blk)));
+                        }
+                    }
+                }
+#endif
+                for (; b < blocks; ++b)
+                {
+                    const std::uint16_t hi16 = static_cast<std::uint16_t>(packed_row[b] >> 16);
+                    if (hi16 >= t_lo)
+                    {
+                        const float exact_s = scoreSinglePool(q_row, pools(b), isa);
+                        surv_keys.push_back(bounded_selection::key(detail::floatBits(exact_s), static_cast<std::uint32_t>(b)));
+                    }
+                }
+                const int n_surv = static_cast<int>(surv_keys.size());
+                if (n_surv > QwenSparseBlocks)
+                    std::nth_element(surv_keys.begin(), surv_keys.begin() + QwenSparseBlocks, surv_keys.end(), std::greater<std::uint64_t>{});
+                std::array<std::int32_t, QwenSparseBlocks> winners{};
+                for (int i = 0; i < QwenSparseBlocks; ++i)
+                    winners[static_cast<std::size_t>(i)] = bounded_selection::originalId(surv_keys[static_cast<std::size_t>(i)]);
+                std::sort(winners.begin(), winners.end());
+                for (int i = 0; i < QwenSparseBlocks; ++i)
+                    for (int member = 0; member < QwenSparsePool; ++member)
+                        selected[i * QwenSparsePool + member] = winners[static_cast<std::size_t>(i)] * QwenSparsePool + member;
+                for (int tail = 0; tail < visible % QwenSparsePool; ++tail)
+                    selected[QwenSparseBlocks * QwenSparsePool + tail] = blocks * QwenSparsePool + tail;
+                p.selected_count[row] = QwenSparseBlocks * QwenSparsePool + visible % QwenSparsePool;
+            }
+            ::llaminar2::cpu::retainedTeamBarrier();
+            return;
+        }
 
         if (rank_rows > 0)
         {
@@ -752,6 +1162,15 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     const int gqa=invocation.gqaGroupSize();
     const int threads=std::max(1,omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
 
+    // Opt-in CPU serving prefill path (cache-adaptive 3-ISA AMX / AVX-512 / AVX2 stacked-row
+    // tiled core attention across all native KV codecs). Default false preserves 0-ULP FixedFP32.
+    if(invocation.params().cpu_tiled_prefill && live_rows>=4 && query_heads>0 &&
+       !invocation.params().terminal_row_only)
+    {
+        cpu_sparse::tiled_prefill::executeTiledPrefill(invocation);
+        return;
+    }
+
     // Cooperative single-row decode path: decode each KV row ONCE across the entire KV-head group
     // (up to 12 query heads) while fusing up to max_fused_groups KV groups into ONE 3-barrier pass
     // (24/48 softmax tasks and 32/64 V-strip tasks so all cores stay busy in exact original order).
@@ -828,8 +1247,9 @@ void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocati
     }
     const bool use_grouped=(max_group_heads>1&&span_count<=static_cast<int>(fixed_spans.size()));
     int row_group_size=1;
-#if defined(__AVX512F__)
-    if(use_grouped && invocation.isa()==ISALevel::AVX512 && !invocation.isRotated() && live_rows>=4)
+#if defined(__AVX512F__) || defined(__AVX2__)
+    if(use_grouped && (invocation.isa()==ISALevel::AVX512 || invocation.isa()==ISALevel::AVX2) &&
+       !invocation.isRotated() && live_rows>=4)
     {
         // Group consecutive causal/prefill rows (4 for <=8 heads, 2 for 12 heads) to share
         // decoded K rows and T=16 L1d V-tiles across rows while keeping >=2 waves for balance.
@@ -1025,6 +1445,24 @@ private:
     alignas(64) mutable std::array<PoolTopShard, kMaxPoolTopShards> pool_shards_{};
     mutable std::optional<cpu_sparse::Invocation> team_invocation_{};
 };
+}
+void cpuQwenSparseQuantizePoolsRange(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count)
+{
+    if (!pooled_keys || !pooled_keys_q8 || block_count <= 0)
+        return;
+    auto work = [&]() {
+#pragma omp for schedule(static)
+        for (int i = 0; i < block_count; ++i)
+        {
+            const int block = first_block + i;
+            cpu_screening::emitPoolQ8RecordCPU(
+                pooled_keys + static_cast<std::size_t>(block) * static_cast<std::size_t>(QwenSparseIndexDim),
+                pooled_keys_q8 + block);
+        }
+    };
+    OMP_WORKSHARE_REGION(work);
 }
 /** @brief Construct the existing allocation-free-invocation CPU primitive bundle during setup.
  * @return One RAII-owned native bundle; no cache/workspace allocation occurs in its calls.

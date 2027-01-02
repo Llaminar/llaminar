@@ -912,6 +912,12 @@ namespace llaminar2
             ? paged_attention::isAnchored(body->binding().layers.front().codec)
             : cache_backed && device.is_gpu() && config_.rope_on_read &&
                   !native_floating_cache;
+        const bool cpu_tiled_prefill =
+            device.is_cpu() &&
+            forward_input_construction_ != nullptr &&
+            forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
+            (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+             forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition);
         return {
             .prefill_parallel_axis =
                 attention::AttentionPrefillParallelAxis::GeometrySelected,
@@ -924,6 +930,10 @@ namespace llaminar2
                 .rope_theta = config_.rope_theta,
                 .partial_rotary_factor = config_.partial_rotary_factor,
             },
+            .q81_hadamard = {},
+            .prefill_arithmetic = cpu_tiled_prefill
+                ? attention::AttentionPrefillArithmetic::TiledServingPrefill
+                : attention::AttentionPrefillArithmetic::CanonicalFP32,
         };
     }
 

@@ -27,7 +27,8 @@ namespace
     // v21 adds per-GPU owner graph-object sizes after the GPU resources; a v20
     // frame lacks them and is rejected rather than reinterpreted. v23 adds the
     // conversations that an arena keeps (ActivationGraphMemoryGeometry::prefix_slots).
-    constexpr std::uint32_t Magic = 0x4e475231u, Version = 24;
+    // v25 admits the fixed-head shards of a CPU domain with up to 16 participants.
+    constexpr std::uint32_t Magic = 0x4e475231u, Version = 25;
     /** @brief Which source geometry a frame carries for its execution provision. */
     enum class ProvisionArm : std::uint32_t { Absent = 0, GPULayout = 1, HostTable = 2 };
     /** @brief Exact typed QFN layout words carried by this schema, without native padding. */
@@ -292,7 +293,7 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
                     if(value<0)throw std::invalid_argument("Ngram provision wire requires normalized nonnegative graph geometry");
                     append(out,static_cast<std::uint32_t>(value));
                 }
-                if(c.tp_coordinate< -1 || c.tp_coordinate>=8)
+                if(c.tp_coordinate< -1 || c.tp_coordinate>=16)
                     throw std::invalid_argument("Ngram wire TP coordinate is out of range");
                 append(out,static_cast<std::uint32_t>(c.tp_coordinate+1));
                 append(out,static_cast<std::uint32_t>(c.tp_topology));
@@ -563,7 +564,7 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
                     field=static_cast<int>(value);
                 }
                 const auto coordinate=in.read<std::uint32_t>(),topology=in.read<std::uint32_t>();
-                if(coordinate>8 || topology>static_cast<std::uint32_t>(ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal))
+                if(coordinate>16 || topology>static_cast<std::uint32_t>(ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU))
                     throw std::invalid_argument("Ngram wire TP provenance is invalid");
                 const auto queryStart = in.read<std::uint32_t>(), kvStart = in.read<std::uint32_t>(), assignedKVHeads = in.read<std::uint32_t>();
                 if (queryStart > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||

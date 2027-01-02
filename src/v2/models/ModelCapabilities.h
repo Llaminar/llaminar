@@ -202,10 +202,14 @@ struct ModelCapabilities
     std::string_view cuda_build_message{};
     /** @brief Whether the main layers may be split into pipeline stages (and planned as such). */
     bool pipeline_parallel = true;
+    /** @brief Whether pipeline parallelism is implemented only for all-CPU stages (never GPU). */
+    bool cpu_only_pipeline_parallel = false;
     /** @brief Admission diagnostic for a rejected pipeline split. */
     std::string_view pipeline_parallel_message{};
     /** @brief Dense tensor-parallel contract of the main layers. */
     ModelDenseTensorParallel dense_tensor_parallel = ModelDenseTensorParallel::Generic;
+    /** @brief Whether an all-CPU dense domain of an OriginalDomainFP32 model may add its parts in FP16 or BF16; FP16 is then the default. */
+    bool cpu_dense_collectives_any_precision = false;
     /** @brief Whether learned in-model MTP layers (`--mtp`) may be admitted. */
     bool learned_mtp = true;
     /** @brief Admission diagnostic for a rejected learned MTP request. */
@@ -283,9 +287,11 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // without them must not serve capability 9.0 with the original chain.
         caps.cuda_build_requirement = ModelCUDABuildRequirement::DeepSeekV4HopperSplit;
         caps.cuda_build_message = deepseek4::kDeepSeekV4HopperSplitMissing;
-        caps.pipeline_parallel = false;
+        caps.pipeline_parallel = true;
+        caps.cpu_only_pipeline_parallel = true;
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
+        caps.cpu_dense_collectives_any_precision = true;
         caps.learned_mtp = false;
         caps.learned_mtp_message = "DeepSeek V4: --mtp needs a drafter, and this target embeds none; pack one with "
                                    "scripts/deepseek4/export_drafter_gguf.py or name it with --mtp-model";

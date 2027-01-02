@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "kernels/cpu/attention/CPUDeepSelectTopK.h"
 #include "kernels/cpu/gemm/CPUSerialColumnDot.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -240,6 +241,83 @@ inline void decode(ISALevel isa, const PackedKVEntryFormat &format, const std::u
 }
 
 /**
+ * @brief Losslessly decode one packed DSv4 KV record (`FP8 E4M3 nope * UE8M0 + BF16 rope`) directly into BF16.
+ * @details Every FP8 E4M3 value has <= 3 mantissa bits scaled by an exact power of 2, so RNE BF16 (7 mantissa bits)
+ *          is 100% lossless and copies the trailing BF16 rope channels directly via `memcpy`.
+ */
+inline void decodeToBF16(ISALevel isa, const PackedKVEntryFormat &format, const std::uint8_t *entry, std::uint16_t *out) noexcept
+{
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (isa >= ISALevel::AVX512)
+    {
+        const auto scaleOf = [&](int block) { return qat::exp2i(static_cast<int>(entry[format.scaleOffset() + block]) - 127); };
+        const __m512i bias = _mm512_set1_epi32(120 << 23);
+        const __m512 grid = _mm512_set1_ps(0.001953125f);
+        const __m512i mask7f = _mm512_set1_epi32(0x7f);
+        const __m512i mask80 = _mm512_set1_epi32(0x80);
+        const __m512i eight = _mm512_set1_epi32(8);
+        const __m512i rne_bias = _mm512_set1_epi32(0x7FFF);
+        const __m512i one = _mm512_set1_epi32(1);
+        for (int b = 0; b < format.scaleCount(); ++b)
+        {
+            const __m512 scale = _mm512_set1_ps(scaleOf(b));
+            for (int i = b * kFP8BlockSize; i < (b + 1) * kFP8BlockSize; i += 16)
+            {
+                const __m512i code = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(entry + i)));
+                const __m512i low = _mm512_and_si512(code, mask7f);
+                const __m512 normal = _mm512_castsi512_ps(_mm512_add_epi32(_mm512_slli_epi32(low, 20), bias));
+                const __m512 magnitude = _mm512_mask_mul_ps(normal, _mm512_cmplt_epi32_mask(low, eight), _mm512_cvtepi32_ps(low), grid);
+                const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(code, mask80), 24);
+                const __m512 value = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(magnitude), sign)), scale);
+                const __m512i u = _mm512_castps_si512(value);
+                const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(rne_bias, _mm512_and_si512(_mm512_srli_epi32(u, 16), one))), 16);
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), _mm512_cvtepi32_epi16(rounded));
+            }
+        }
+    }
+    else
+#endif
+    {
+        alignas(64) float tmp[kMaxHeadDim];
+        decode(isa, format, entry, tmp);
+        for (int i = 0; i < format.nopeDim(); ++i)
+        {
+            std::uint32_t u = qat::bitsOf(tmp[i]);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            out[i] = static_cast<std::uint16_t>(u >> 16);
+        }
+    }
+    if (format.ropeDim > 0)
+        std::memcpy(out + format.nopeDim(), entry + format.ropeOffset(), static_cast<std::size_t>(format.ropeDim) * sizeof(std::uint16_t));
+}
+
+/** @brief Round one FP32 vector `[dim]` to BF16 (exact RNE). */
+inline void encodeFP32ToBF16Row(ISALevel isa, const float *src, int dim, std::uint16_t *dst) noexcept
+{
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (isa >= ISALevel::AVX512)
+    {
+        const __m512i rne_bias = _mm512_set1_epi32(0x7FFF);
+        const __m512i one = _mm512_set1_epi32(1);
+        for (; i + 16 <= dim; i += 16)
+        {
+            const __m512i u = _mm512_castps_si512(_mm512_loadu_ps(src + i));
+            const __m512i r = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(rne_bias, _mm512_and_si512(_mm512_srli_epi32(u, 16), one))), 16);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm512_cvtepi32_epi16(r));
+        }
+    }
+#endif
+    (void)isa;
+    for (; i < dim; ++i)
+    {
+        std::uint32_t u = qat::bitsOf(src[i]);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        dst[i] = static_cast<std::uint16_t>(u >> 16);
+    }
+}
+
+/**
  * @brief Turn @p count keys into channel order. Lanes without a key repeat the last one; nobody reads their results.
  * @param keys [count] pointers to @p dim values.
  */
@@ -347,6 +425,7 @@ inline void dots(ISALevel isa, const float *query, int heads, int dim, const Key
 {
     detail::withLanes(isa, [&]<class L>(L) {
         int h = 0;
+        for (; h + 8 <= heads; h += 8) detail::dots<L, 8>(query + static_cast<std::size_t>(h) * dim, dim, tile, count, out + h);
         for (; h + 4 <= heads; h += 4) detail::dots<L, 4>(query + static_cast<std::size_t>(h) * dim, dim, tile, count, out + h);
         for (; h + 2 <= heads; h += 2) detail::dots<L, 2>(query + static_cast<std::size_t>(h) * dim, dim, tile, count, out + h);
         if (h < heads) detail::dots<L, 1>(query + static_cast<std::size_t>(h) * dim, dim, tile, count, out + h);
@@ -390,8 +469,25 @@ public:
     void add(ISALevel isa, const float *key, float dot) noexcept
     {
         const float logit = detail::columns::detail::product(dot, scale_);
-        const float top = std::max(maximum_, logit);
-        const float keep = expf(maximum_ - top), weight = expf(logit - top);
+        float keep, weight;
+        if (logit > maximum_)
+        {
+            keep = expf(maximum_ - logit);
+            weight = 1.0f;
+            maximum_ = logit;
+        }
+        else if (logit <= maximum_)
+        {
+            keep = 1.0f;
+            weight = expf(logit - maximum_);
+        }
+        else
+        {
+            const float top = std::max(maximum_, logit);
+            keep = expf(maximum_ - top);
+            weight = expf(logit - top);
+            maximum_ = top;
+        }
         denominator_ = std::fma(denominator_, keep, weight);
         detail::columns::detail::forLanes(isa, [&]<class L>(L, int c) {
             const auto k = L::broadcast(&keep), w = L::broadcast(&weight);
@@ -399,7 +495,284 @@ public:
                 L::store(out_ + c, L::template advance<detail::Step::Fused>(k, L::load(out_ + c), L::product(w, L::load(key + c))));
             return c;
         });
-        maximum_ = top;
+    }
+
+    /**
+     * @brief Fold a full tile of keys into this head in exact ascending key order.
+     *
+     * Precomputes `(keep[k], weight[k])` with at most one `expf` per key and keeps
+     * 8 (AVX-512) or 4 (AVX2/scalar) SIMD strips of `out_` pinned in vector registers
+     * across all `keys` in the tile (saturates dual 4-cycle FMA pipelines, 0-ULP bit-identical).
+     */
+    void addTile(ISALevel isa, const float *const *values, const float *dots, int keys) noexcept
+    {
+        float keep[kTileKeys], weight[kTileKeys];
+        for (int k = 0; k < keys; ++k)
+        {
+            const float logit = detail::columns::detail::product(dots[k], scale_);
+            if (logit > maximum_)
+            {
+                keep[k] = expf(maximum_ - logit);
+                weight[k] = 1.0f;
+                maximum_ = logit;
+            }
+            else if (logit <= maximum_)
+            {
+                keep[k] = 1.0f;
+                weight[k] = expf(logit - maximum_);
+            }
+            else
+            {
+                const float top = std::max(maximum_, logit);
+                keep[k] = expf(maximum_ - top);
+                weight[k] = expf(logit - top);
+                maximum_ = top;
+            }
+            denominator_ = std::fma(denominator_, keep[k], weight[k]);
+        }
+        detail::columns::detail::forLanes(isa, [&]<class L>(L, int c) {
+            if constexpr (L::lanes >= 16)
+            {
+                constexpr int kStep8 = 8 * L::lanes;
+                for (; c + kStep8 <= dim_; c += kStep8)
+                {
+                    auto o0 = L::load(out_ + c + 0 * L::lanes);
+                    auto o1 = L::load(out_ + c + 1 * L::lanes);
+                    auto o2 = L::load(out_ + c + 2 * L::lanes);
+                    auto o3 = L::load(out_ + c + 3 * L::lanes);
+                    auto o4 = L::load(out_ + c + 4 * L::lanes);
+                    auto o5 = L::load(out_ + c + 5 * L::lanes);
+                    auto o6 = L::load(out_ + c + 6 * L::lanes);
+                    auto o7 = L::load(out_ + c + 7 * L::lanes);
+                    for (int k = 0; k < keys; ++k)
+                    {
+                        if (k + 2 < keys)
+                        {
+                            const char *pf = reinterpret_cast<const char *>(values[k + 2] + c);
+                            __builtin_prefetch(pf + 0, 0, 3);
+                            __builtin_prefetch(pf + 64, 0, 3);
+                            __builtin_prefetch(pf + 128, 0, 3);
+                            __builtin_prefetch(pf + 192, 0, 3);
+                            __builtin_prefetch(pf + 256, 0, 3);
+                            __builtin_prefetch(pf + 320, 0, 3);
+                            __builtin_prefetch(pf + 384, 0, 3);
+                            __builtin_prefetch(pf + 448, 0, 3);
+                        }
+                        const auto kv = L::broadcast(keep + k);
+                        const auto wv = L::broadcast(weight + k);
+                        const float *vk = values[k] + c;
+                        o0 = L::template advance<detail::Step::Fused>(kv, o0, L::product(wv, L::load(vk + 0 * L::lanes)));
+                        o1 = L::template advance<detail::Step::Fused>(kv, o1, L::product(wv, L::load(vk + 1 * L::lanes)));
+                        o2 = L::template advance<detail::Step::Fused>(kv, o2, L::product(wv, L::load(vk + 2 * L::lanes)));
+                        o3 = L::template advance<detail::Step::Fused>(kv, o3, L::product(wv, L::load(vk + 3 * L::lanes)));
+                        o4 = L::template advance<detail::Step::Fused>(kv, o4, L::product(wv, L::load(vk + 4 * L::lanes)));
+                        o5 = L::template advance<detail::Step::Fused>(kv, o5, L::product(wv, L::load(vk + 5 * L::lanes)));
+                        o6 = L::template advance<detail::Step::Fused>(kv, o6, L::product(wv, L::load(vk + 6 * L::lanes)));
+                        o7 = L::template advance<detail::Step::Fused>(kv, o7, L::product(wv, L::load(vk + 7 * L::lanes)));
+                    }
+                    L::store(out_ + c + 0 * L::lanes, o0);
+                    L::store(out_ + c + 1 * L::lanes, o1);
+                    L::store(out_ + c + 2 * L::lanes, o2);
+                    L::store(out_ + c + 3 * L::lanes, o3);
+                    L::store(out_ + c + 4 * L::lanes, o4);
+                    L::store(out_ + c + 5 * L::lanes, o5);
+                    L::store(out_ + c + 6 * L::lanes, o6);
+                    L::store(out_ + c + 7 * L::lanes, o7);
+                }
+            }
+            constexpr int kStep = 4 * L::lanes;
+            for (; c + kStep <= dim_; c += kStep)
+            {
+                auto o0 = L::load(out_ + c + 0 * L::lanes);
+                auto o1 = L::load(out_ + c + 1 * L::lanes);
+                auto o2 = L::load(out_ + c + 2 * L::lanes);
+                auto o3 = L::load(out_ + c + 3 * L::lanes);
+                for (int k = 0; k < keys; ++k)
+                {
+                    if (k + 2 < keys)
+                    {
+                        const char *pf = reinterpret_cast<const char *>(values[k + 2] + c);
+                        __builtin_prefetch(pf + 0, 0, 3);
+                        __builtin_prefetch(pf + 64, 0, 3);
+                        if constexpr (L::lanes >= 16)
+                        {
+                            __builtin_prefetch(pf + 128, 0, 3);
+                            __builtin_prefetch(pf + 192, 0, 3);
+                        }
+                    }
+                    const auto kv = L::broadcast(keep + k);
+                    const auto wv = L::broadcast(weight + k);
+                    const float *vk = values[k] + c;
+                    o0 = L::template advance<detail::Step::Fused>(kv, o0, L::product(wv, L::load(vk + 0 * L::lanes)));
+                    o1 = L::template advance<detail::Step::Fused>(kv, o1, L::product(wv, L::load(vk + 1 * L::lanes)));
+                    o2 = L::template advance<detail::Step::Fused>(kv, o2, L::product(wv, L::load(vk + 2 * L::lanes)));
+                    o3 = L::template advance<detail::Step::Fused>(kv, o3, L::product(wv, L::load(vk + 3 * L::lanes)));
+                }
+                L::store(out_ + c + 0 * L::lanes, o0);
+                L::store(out_ + c + 1 * L::lanes, o1);
+                L::store(out_ + c + 2 * L::lanes, o2);
+                L::store(out_ + c + 3 * L::lanes, o3);
+            }
+            for (; c + L::lanes <= dim_; c += L::lanes)
+            {
+                auto o = L::load(out_ + c);
+                for (int k = 0; k < keys; ++k)
+                {
+                    const auto kv = L::broadcast(keep + k);
+                    const auto wv = L::broadcast(weight + k);
+                    o = L::template advance<detail::Step::Fused>(kv, o, L::product(wv, L::load(values[k] + c)));
+                }
+                L::store(out_ + c, o);
+            }
+            return c;
+        });
+    }
+
+    /**
+     * @brief Fold a full tile of keys into @p Heads heads simultaneously, loading each
+     *        `values[k]` vector once per group instead of once per head (0-ULP bit-identical).
+     */
+    template <int Heads>
+    static void addTileGroup(ISALevel isa, SinkFold *folds, const float *const *values,
+                             const float (*dots)[kTileKeys], int keys) noexcept
+    {
+        float keep[Heads][kTileKeys], weight[Heads][kTileKeys];
+        bool all_keep_one = true;
+        for (int h = 0; h < Heads; ++h)
+        {
+            auto &f = folds[h];
+            for (int k = 0; k < keys; ++k)
+            {
+                const float logit = detail::columns::detail::product(dots[h][k], f.scale_);
+                if (logit > f.maximum_)
+                {
+                    keep[h][k] = expf(f.maximum_ - logit);
+                    weight[h][k] = 1.0f;
+                    f.maximum_ = logit;
+                    all_keep_one = false;
+                }
+                else if (logit <= f.maximum_)
+                {
+                    keep[h][k] = 1.0f;
+                    weight[h][k] = expf(logit - f.maximum_);
+                }
+                else
+                {
+                    const float top = std::max(f.maximum_, logit);
+                    keep[h][k] = expf(f.maximum_ - top);
+                    weight[h][k] = expf(logit - top);
+                    f.maximum_ = top;
+                    all_keep_one = false;
+                }
+                f.denominator_ = std::fma(f.denominator_, keep[h][k], weight[h][k]);
+            }
+        }
+        const float *pf_val[kTileKeys];
+        for (int k = 0; k < keys; ++k)
+            pf_val[k] = values[(k + 2 < keys) ? (k + 2) : (keys - 1)];
+        const int dim = folds[0].dim_;
+        detail::columns::detail::forLanes(isa, [&]<class L>(L, int c) {
+            // Keep Heads*2 accumulators + 2 V loads + broadcast temps strictly register-resident:
+            // AVX-512 (32 ZMM): Heads<=8 -> 16 accum + 2 V = 18 ZMMs;
+            // AVX2 (16 YMM):    Heads<=4 ->  8 accum + 2 V = 10 YMMs.
+            if constexpr ((L::lanes >= 16) || (L::lanes >= 8 && Heads <= 4))
+            {
+                constexpr int kStep2 = 2 * L::lanes;
+                if (__builtin_expect(all_keep_one, 1))
+                {
+                    // When every keep[h][k] == 1.0f (~80% of tiles), fma(1.0f, o, round(w*v)) is
+                    // IEEE-754 bit-identical to o + round(w*v) for all FP32 values, saving 4 keep
+                    // broadcasts per k and shortening the accumulator dependency chain (vaddps).
+                    for (; c + kStep2 <= dim; c += kStep2)
+                    {
+                        typename L::F o0[Heads], o1[Heads];
+#pragma GCC unroll 8
+                        for (int h = 0; h < Heads; ++h)
+                        {
+                            o0[h] = L::load(folds[h].out_ + c);
+                            o1[h] = L::load(folds[h].out_ + c + L::lanes);
+                        }
+                        for (int k = 0; k < keys; ++k)
+                        {
+                            const char *pf = reinterpret_cast<const char *>(pf_val[k] + c);
+                            __builtin_prefetch(pf + 0, 0, 3);
+                            if constexpr (L::lanes >= 16)
+                                __builtin_prefetch(pf + 64, 0, 3);
+                            const float *vk = values[k] + c;
+                            const auto v0 = L::load(vk);
+                            const auto v1 = L::load(vk + L::lanes);
+#pragma GCC unroll 8
+                            for (int h = 0; h < Heads; ++h)
+                            {
+                                const auto wv = L::broadcast(&weight[h][k]);
+                                o0[h] = L::template advance<detail::Step::Separate>(wv, v0, o0[h]);
+                                o1[h] = L::template advance<detail::Step::Separate>(wv, v1, o1[h]);
+                            }
+                        }
+#pragma GCC unroll 8
+                        for (int h = 0; h < Heads; ++h)
+                        {
+                            L::store(folds[h].out_ + c, o0[h]);
+                            L::store(folds[h].out_ + c + L::lanes, o1[h]);
+                        }
+                    }
+                }
+                else
+                {
+                    for (; c + kStep2 <= dim; c += kStep2)
+                    {
+                        typename L::F o0[Heads], o1[Heads];
+#pragma GCC unroll 8
+                        for (int h = 0; h < Heads; ++h)
+                        {
+                            o0[h] = L::load(folds[h].out_ + c);
+                            o1[h] = L::load(folds[h].out_ + c + L::lanes);
+                        }
+                        for (int k = 0; k < keys; ++k)
+                        {
+                            const char *pf = reinterpret_cast<const char *>(pf_val[k] + c);
+                            __builtin_prefetch(pf + 0, 0, 3);
+                            if constexpr (L::lanes >= 16)
+                                __builtin_prefetch(pf + 64, 0, 3);
+                            const float *vk = values[k] + c;
+                            const auto v0 = L::load(vk);
+                            const auto v1 = L::load(vk + L::lanes);
+#pragma GCC unroll 8
+                            for (int h = 0; h < Heads; ++h)
+                            {
+                                const auto kv = L::broadcast(&keep[h][k]);
+                                const auto wv = L::broadcast(&weight[h][k]);
+                                o0[h] = L::template advance<detail::Step::Fused>(kv, o0[h], L::product(wv, v0));
+                                o1[h] = L::template advance<detail::Step::Fused>(kv, o1[h], L::product(wv, v1));
+                            }
+                        }
+#pragma GCC unroll 8
+                        for (int h = 0; h < Heads; ++h)
+                        {
+                            L::store(folds[h].out_ + c, o0[h]);
+                            L::store(folds[h].out_ + c + L::lanes, o1[h]);
+                        }
+                    }
+                }
+            }
+            for (; c + L::lanes <= dim; c += L::lanes)
+            {
+                typename L::F o[Heads];
+                for (int h = 0; h < Heads; ++h) o[h] = L::load(folds[h].out_ + c);
+                for (int k = 0; k < keys; ++k)
+                {
+                    const auto v = L::load(values[k] + c);
+                    for (int h = 0; h < Heads; ++h)
+                    {
+                        const auto kv = L::broadcast(&keep[h][k]);
+                        const auto wv = L::broadcast(&weight[h][k]);
+                        o[h] = L::template advance<detail::Step::Fused>(kv, o[h], L::product(wv, v));
+                    }
+                }
+                for (int h = 0; h < Heads; ++h) L::store(folds[h].out_ + c, o[h]);
+            }
+            return c;
+        });
     }
 
     /** @brief Divide by the denominator, which includes the sink. */
@@ -438,8 +811,17 @@ inline void attend(ISALevel isa, const float *query, const float *sinks, int hea
         for (int k = 0; k < keys; ++k) values[k] = key(first + k, buffer[k]);
         gather(isa, values, keys, dim, tile);
         dots(isa, query, heads, dim, tile, keys, dot);
-        for (int h = 0; h < heads; ++h)
-            for (int k = 0; k < keys; ++k) folds[h].add(isa, values[k], dot[h][k]);
+        int h = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        if (isa >= ISALevel::AVX512)
+            for (; h + 8 <= heads; h += 8) SinkFold::addTileGroup<8>(isa, &folds[h], values, &dot[h], keys);
+#endif
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+        if (isa >= ISALevel::AVX2)
+            for (; h + 4 <= heads; h += 4) SinkFold::addTileGroup<4>(isa, &folds[h], values, &dot[h], keys);
+#endif
+        for (; h < heads; ++h)
+            folds[h].addTile(isa, values, dot[h], keys);
     }
     for (int h = 0; h < heads; ++h) folds[h].finish();
 }
@@ -472,20 +854,6 @@ inline void attend(ISALevel isa, const float *query, const float *sinks, int hea
  */
 inline void selectBest(const float *scores, int visible, int topK, std::int32_t *selected)
 {
-    const int keep = std::min(topK, visible);
-    std::iota(selected, selected + keep, 0);
-    std::fill(selected + keep, selected + topK, -1);
-    if (visible <= keep) return;
-    // The root of the heap is the worst selected block. Later blocks lose a tie, so only a higher score replaces it.
-    const auto better = [scores](std::int32_t a, std::int32_t b) { return scores[a] > scores[b] || (scores[a] == scores[b] && a < b); };
-    std::make_heap(selected, selected + keep, better);
-    for (int block = keep; block < visible; ++block)
-        if (scores[block] > scores[selected[0]])
-        {
-            std::pop_heap(selected, selected + keep, better);
-            selected[keep - 1] = block;
-            std::push_heap(selected, selected + keep, better);
-        }
-    std::sort(selected, selected + keep);
+    llaminar2::cpu::tiled_attention::deepSelectTopK(activeISALevel(), scores, visible, topK, selected);
 }
 } // namespace llaminar2::deepseek4::cpu_keys

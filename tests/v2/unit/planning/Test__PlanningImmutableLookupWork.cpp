@@ -11,6 +11,7 @@
 #include "planning/PlanningWeightServiceModel.h"
 #include "planning/PlanningCommunicationCost.h"
 #include "planning/MemoryPlanner.h"
+#include "planning/RankMemoryPlanInputs.h"
 #include "planning/ImmutableRowTablePlacementPlanner.h"
 #include "models/qwen4exp/Qwen4ExpFixedHeadShards.h"
 #include "planning/ImmutableRowTableExecutionProvision.h"
@@ -399,5 +400,79 @@ TEST(PlanningImmutableLookupWork, ColdStorageReadMeasurementPricesMemoryMappedPL
     ASSERT_EQ(work.memory.size(), 1u);
     EXPECT_EQ(work.memory[0].read_bytes, 0u);
     EXPECT_GT(work.memory[0].write_bytes, 0u);
+}
+
+/** @test Cross-node CPU FixedHeadSharded compiles half-head local RAM reads plus one cross-rank allgather channel. */
+TEST(PlanningImmutableLookupWork, CPUFixedHeadShardedCompilesHalfLocalReadAndCrossRankAllgather) {
+    Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &p = source.metadata().memoryProfile();
+    ASSERT_TRUE(p.flash_next.has_value());
+    const auto &g = *p.flash_next;
+
+    ImmutableRowTablePolicy policy;
+    policy.storage = ImmutableRowStoragePreference::RAM;
+    policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
+
+    std::vector<DevicePlanConfig> devices;
+    for (int shard = 0; shard < 2; ++shard) {
+        RankExecutionPlan plan;
+        plan.rank = shard;
+        plan.hostname = shard == 0 ? "cpu-0" : "cpu-1";
+        plan.primary_device = GlobalDeviceAddress::cpu(0, plan.hostname);
+        plan.first_layer = 0;
+        plan.last_layer = p.mainLayerCount() - 1;
+        plan.has_embedding = true;
+        plan.has_lm_head = true;
+        plan.global_tp_domain_id = 0;
+        plan.global_tp_domain_size = 2;
+        plan.global_tp_rank_in_domain = shard;
+        plan.weight_shard.total_shards = 2;
+        plan.weight_shard.shard_index = shard;
+        plan.runtime.max_seq_len = 64;
+        plan.runtime.batch_size = 1;
+        plan.runtime.mtp.enabled = false;
+        plan.runtime.mtp.draft_tokens = 0;
+        plan.runtime.mtp.graph_capacity_draft_tokens = 0;
+        plan.runtime.ngram_table_policy = policy;
+
+        RankInventory inv;
+        inv.rank = shard;
+        inv.hostname = plan.hostname;
+        inv.cpu_worker_threads = 4;
+        inv.cpu_cores = 4;
+        inv.cpu_execution = kSyntheticCPUExecutionGeometry;
+        inv.cpu.memory_bytes = 64ull << 30;
+        inv.cpu.free_memory_bytes = 60ull << 30;
+
+        auto cfgs = buildRankMemoryPlanInputs({
+            .model = p, .plan = plan, .inventory = inv,
+            .weight_load_geometry = std::nullopt,
+            .snapshot_capacity = std::nullopt,
+            .captured_prefill_buckets = std::nullopt});
+        ASSERT_EQ(cfgs.size(), 1u);
+        cfgs[0].activation_seq_len = 32;
+        const auto frozen = MemoryPlanner::plan(p, cfgs).physicalPlan();
+        const std::vector<std::vector<DevicePlanConfig>> groups{cfgs};
+        const auto req = MemoryPlanner::immutableRowTableAdmissionRequest(
+            p, policy, groups, {}, ImmutableRowTableHostPlacement::taskPolicy()).value();
+        const auto selected = ImmutableRowTablePlacementPlanner::select(req, frozen);
+        cfgs[0].ngram_table_placement = selected.placement;
+        devices.push_back(std::move(cfgs[0]));
+    }
+
+    const std::array discovery{0, 1};
+    const auto work = compilePlanningImmutableLookupWork(p, devices, discovery, 4);
+    EXPECT_FALSE(work.requires_storage_read_service);
+    EXPECT_TRUE(work.storage_reads.empty());
+    // Each rank reads ONLY 8 heads locally and decodes 16 heads into FP32.
+    ASSERT_EQ(work.memory.size(), 4u);
+    EXPECT_EQ(work.memory[1].read_bytes, 4u * 8u * g.ple_table_row_bytes);
+    EXPECT_EQ(work.memory[3].read_bytes, 4u * 8u * g.ple_table_row_bytes);
+    // One cross-rank CPU allgather channel transferring per-rank 8-head native payload.
+    ASSERT_EQ(work.channels.size(), 1u);
+    EXPECT_EQ(work.channels[0].kind, PlanningImmutableChannelKind::CrossRankCPUAllgather);
+    EXPECT_EQ(work.channels[0].response_bytes, 4u * 8u * g.ple_table_row_bytes);
+    EXPECT_EQ(work.channels[0].cpu_allgather_discovery_ranks, (std::vector<int>{0, 1}));
 }
 } // namespace llaminar2::test

@@ -226,6 +226,9 @@ namespace llaminar2
         /// For GLOBAL TP: rank within the global TP domain.
         int tp_device_index = 0;
 
+        /// Optional exact pre-validated TP assignment (e.g. DeepSeek-V4 whole-group Global TP).
+        std::shared_ptr<const TensorParallelConfig> retained_tp_assignment;
+
         /// PP stage config for nested TP-in-PP runners.
         /// When set, the factory uses partial weight loading (only embedding/lm_head
         /// as indicated by the PP stage config) and sets pp_layer_offset on the graph.
@@ -390,6 +393,7 @@ namespace llaminar2
             config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
             config.moe_expert_storage_policy = runtime.moe_expert_storage_policy;
             config.cpu_expert_storage_geometries = runtime.cpu_expert_storage_geometries;
+            config.retained_tp_assignment = runtime.retained_local_tp_assignment;
             config.mtp = runtime.mtp;
             return config;
         }

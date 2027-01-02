@@ -1806,6 +1806,7 @@ add_library(llaminar2_base_utils STATIC
     execution/config/RuntimeConfig.cpp
     tensors/CoherenceAuditLog.cpp
     utils/DebugEnv.cpp
+    utils/LlaminarPaths.cpp
     utils/Logger.cpp
 )
 set_target_properties(llaminar2_base_utils PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -2346,6 +2347,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     loaders/DrafterDirectory.cpp
     loaders/ModelLoader.cpp
     loaders/ImmutableRowFileReader.cpp
+    loaders/ModelFileScatter.cpp
     loaders/ImmutableRowTable.cpp
     loaders/CpuAdaptiveImmutableRowCache.cpp
     loaders/HostImmutableRowProvider.cpp
@@ -2452,6 +2454,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/qwen4exp/CPUQwen4ExpKernels.cpp
     kernels/deepseek4/DeepSeekV4Kernels.cpp
     kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
+    kernels/cpu/deepseek4/CPUDeepSeekV4GroupedFast.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.cpp
     execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
@@ -2528,6 +2531,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
     kernels/qwen4exp/QwenSparseAttention.cpp
     kernels/cpu/attention/CPUQwenSparseAttention.cpp
+    kernels/cpu/attention/CPUTiledAttentionAMX.cpp
     tensors/PreparedCPUWeightTensor.cpp
     tensors/TensorBase.cpp
     tensors/FP32Tensor.cpp

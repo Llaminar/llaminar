@@ -2130,6 +2130,14 @@ namespace llaminar2
 
         DeviceId primaryDeviceId() const override { return state_.device_id; }
 
+        bool requiresDecodeTokenIds() const override
+        {
+            if (!graph_builder_)
+                return false;
+            const auto &cfg = graph_builder_->config();
+            return cfg.deepseek_v4 != nullptr || cfg.ngram_table_placement != nullptr;
+        }
+
         std::shared_ptr<CpuRoutedExpertStorageCache> cpuExpertStorageCache() const noexcept override
         {
             return graph_builder_ ? graph_builder_->config().moe.cpu_expert_storage_cache : nullptr;
@@ -7826,6 +7834,7 @@ namespace llaminar2
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
             bool compact_shard_argmax = false;
+            bool cpu_greedy_shadow_argmax = false;
             int condition_token_slot = -1;
             void *condition_token_device = nullptr;
             const void *position_ids_device = nullptr;
@@ -7898,6 +7907,7 @@ namespace llaminar2
                 uses_device_token_ids = false;
                 uses_device_position_ids = false;
                 compact_shard_argmax = false;
+                cpu_greedy_shadow_argmax = false;
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;

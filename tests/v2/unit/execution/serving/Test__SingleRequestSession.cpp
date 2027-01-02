@@ -58,7 +58,13 @@ public:
         history_ = tokens;
         return !std::exchange(refuse_prefill, false);
     }
+    std::vector<DecodeStepBudget> decode_budgets;
     void setDecodeStepTokenBudget(int tokens) override { budget_ = tokens; }
+    void setDecodeStepBudget(DecodeStepBudget budget) override
+    {
+        decode_budgets.push_back(budget);
+        budget_ = budget.tokens();
+    }
     GenerationResult decodeStep() override
     {
         if (std::exchange(throw_in_decode, false)) throw std::runtime_error("the forward broke");
@@ -233,6 +239,9 @@ TEST_F(SingleRequestSessionTest, PacedRequestProducesOnlyGrantedTokens)
     session.grant(1, 3);
     run();
     EXPECT_EQ(outcomes.at(1).tokens.size(), 3u);
+    ASSERT_FALSE(runner.decode_budgets.empty());
+    EXPECT_EQ(runner.decode_budgets.back().tokens(), 3);
+    EXPECT_EQ(runner.decode_budgets.back().boundary(), DecodeStepBudgetBoundary::PublicationWindow);
     session.force(1, 55);
     run();
     ASSERT_EQ(outcomes.at(1).tokens.size(), 4u);
@@ -241,6 +250,7 @@ TEST_F(SingleRequestSessionTest, PacedRequestProducesOnlyGrantedTokens)
     run();
     EXPECT_EQ(outcomes.at(1).tokens.size(), 10u);
     EXPECT_EQ(outcomes.at(1).finish, ServingFinishReason::Length);
+    EXPECT_EQ(runner.decode_budgets.back().boundary(), DecodeStepBudgetBoundary::RequestHardLimit);
     EXPECT_TRUE(std::equal(expected.begin(), expected.begin() + 3, outcomes.at(1).tokens.begin()));
 }
 

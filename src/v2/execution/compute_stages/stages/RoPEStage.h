@@ -222,6 +222,7 @@ namespace llaminar2
             params_.position_ids = nullptr;
             params_.position_ids_device = nullptr;
             position_ids_cache_.clear();
+            retained_position_ids_ready_ = false;
             if (cached_kernel_)
             {
                 cached_kernel_->resetDynamicState();
@@ -250,6 +251,7 @@ namespace llaminar2
                 params_.seq_len = 0;
             params_.position_ids = nullptr;
             position_ids_cache_.clear();
+            retained_position_ids_ready_ = false;
             if (cached_kernel_)
                 cached_kernel_->clearGPUStreamBinding();
         }
@@ -263,6 +265,19 @@ namespace llaminar2
         }
 
         const Params &getParams() const { return params_; }
+
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                !params_.position_ids_device &&
+                primaryOperand() != nullptr &&
+                primaryOperand()->native_type() == TensorType::FP32 &&
+                !params_.Q_out && !params_.K_out &&
+                (!params_.K || params_.K->native_type() == TensorType::FP32))
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
         // IWorkspaceConsumerStage implementation
         IWorkspaceConsumer *getKernelAsWorkspaceConsumer() override;
@@ -303,6 +318,7 @@ namespace llaminar2
 
         // Stable host-side position_ids for graph capture (copied to device each step).
         mutable std::vector<int> position_ids_cache_;
+        mutable bool retained_position_ids_ready_ = false;
 
     };
 

@@ -15,6 +15,7 @@
 #include "models/deepseek41/DeepSeekV41Config.h"
 #include "models/deepseek41/DeepSeekV41GraphConfigBuilder.h"
 #include "models/deepseek41/DeepSeekV41Schema.h"
+#include "planning/AutomaticOrchestrationCandidates.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/ResolvedRankOrchestration.h"
 
@@ -243,6 +244,27 @@ TEST(DeepSeekV41ModelContract, RowsOfAnExpertGoToItsOwnerOnly)
     }
 }
 
+/** @brief A refused candidate ends the search, so an automatic start must not propose experts on an SSD. Its collectives stay FP32 on CPUs, too. */
+TEST(DeepSeekV41ModelContract, AutomaticPlanningProposesOnlyWhatTheModelAdmits)
+{
+    const PlanningModelMetadata metadata(ModelMemoryProfile::fromGGUF(deepSeekV41MetadataFixture()), 10);
+    OrchestrationConfig request;
+    request.automatic_planning.only_backends = {DeviceType::CPU};
+    ASSERT_EQ(request.moe_expert_storage_policy.mode, MoERoutedExpertStorageMode::Automatic);
+    const auto cluster = inventory(true);
+    int proposed = 0;
+    visitAutomaticOrchestrationCandidates(request, metadata, cluster, [&](AutomaticOrchestrationCandidate candidate) {
+        ++proposed;
+        ExecutionPlanBuilder builder;
+        const auto plan = ResolvedRankOrchestration::resolve(candidate.config, metadata, candidate.membership.inventory(), builder, 0).rankPlan();
+        EXPECT_FALSE(plan.runtime.moe_expert_storage_policy.enabled());
+        EXPECT_EQ(plan.runtime.tp_allreduce_precision_override, "fp32");
+    });
+    EXPECT_GE(proposed, 1);
+    request.tp_allreduce_precision_override = "fp16";
+    EXPECT_NE(rejection([&] { resolveModelCollectiveStartupPolicy(request, metadata.memoryProfile(), true); }), "");
+}
+
 TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherRequest)
 {
     constexpr auto caps = modelCapabilitiesOf(kDeepSeekV41Architecture);
@@ -272,9 +294,10 @@ TEST(DeepSeekV41ModelContract, AdmitsCardsWithCPUExpertsAndNamesEveryOtherReques
     EXPECT_EQ(verdict({"--device", "cuda:0"}), "");
     EXPECT_EQ(verdict({"--device", "cuda:0", "--prefix-cache-storage", "ram"}), caps.prefix_slots_message);
     EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram"}), caps.row_table_storage_message);
-    // Fixed head shards need the table in VRAM, so V4.1 never reaches the admission that is made for them alone.
+    // Fixed head shards are admitted in VRAM and, on CPUs, in RAM. V4.1 refuses both.
     EXPECT_EQ(verdict({"--device", "cuda:0", "--ngram-storage", "vram", "--ngram-distribution", "fixed-head-sharded"}), caps.row_table_storage_message);
-    EXPECT_THROW((void)verdict({"--device", "cuda:0", "--ngram-storage", "ram", "--ngram-distribution", "fixed-head-sharded"}), std::invalid_argument);
+    for (const std::string device : {"cuda:0", "cpu:0"})
+        EXPECT_EQ(verdict({"--device", device, "--ngram-storage", "ram", "--ngram-distribution", "fixed-head-sharded"}), "deepseek41: the n-gram table stays whole; remove --ngram-distribution fixed-head-sharded");
     EXPECT_EQ(verdict({"--device", "cuda:0", "--parallel", "2", "--serve"}), caps.single_request_message);
     EXPECT_EQ(verdict({"--device", "rocm:0"}), caps.unsupported_backend_message);
     EXPECT_EQ(verdict({"--device", "cpu:0", "--mmproj", "/nonexistent.gguf"}), caps.prompt_images_message);

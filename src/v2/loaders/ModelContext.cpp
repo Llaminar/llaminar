@@ -989,6 +989,10 @@ namespace llaminar2
                         {authority->worldRank(),owner},placement.hostAdaptiveMaximumLiveRows(),placement.hostAdaptivePolicy());
                     host=HostImmutableRowProvider::fromAdaptiveCache(CpuAdaptiveImmutableRowCache::create(source,geometry,authority));
                 }
+                else if (placement.isCPUFixedHeadShard())
+                    host=HostImmutableRowProvider::fromWholeTable(std::make_unique<ImmutableRowTable>(
+                        source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM),
+                        owner,authority,placement.hostPlacement(),placement.cpuFixedHeadSourceRange()));
                 else host=HostImmutableRowProvider::fromWholeTable(std::make_unique<ImmutableRowTable>(
                     source,placement.storagePolicy(),owner,authority,placement.hostPlacement()));
             }
@@ -1148,7 +1152,7 @@ namespace llaminar2
             }
             return;
         }
-        if (placement.isFixedHeadShards() || (!placement.isHostAdaptive() && !placement.isGPUAdaptive() && placement.storage()==ImmutableRowStorage::VRAM))
+        if (placement.isFixedHeadShards() || (!placement.isHostAdaptive() && !placement.isGPUAdaptive() && !placement.isCPUFixedHeadShard() && placement.storage()==ImmutableRowStorage::VRAM))
         {
             if (host_row_provider_)
                 throw std::logic_error("Native GPU ngrams cannot retain a hidden complete host provider");
@@ -1171,6 +1175,8 @@ namespace llaminar2
             if(observed.authority().get()!=authority.get() || !placement.containsAllocator(observed.allocator()) ||
                 observed.hostPlacement()!=placement.hostPlacement() ||
                 (placement.isHostAdaptive() ? host_row_provider_->mode()!=HostImmutableRowMode::AdaptiveRAMSSD :
+                 placement.isCPUFixedHeadShard() ? (host_row_provider_->wholeStorage()!=ImmutableRowStorage::RAM ||
+                                                    host_row_provider_->sourceRange()!=placement.cpuFixedHeadSourceRange()) :
                     host_row_provider_->wholeStorage()!=placement.storage()))
                 throw std::logic_error("Ready host ngrams do not match their exact sealed mode/source/PMA owner");
         }
@@ -1220,7 +1226,7 @@ namespace llaminar2
         }
         std::map<DeviceId,const ImmutableRowTableDevicePreparation *> unique;
         const bool resident=placement.isFixedHeadShards() ||
-            (!placement.isHostAdaptive() && !placement.isGPUAdaptive() && placement.storage()==ImmutableRowStorage::VRAM);
+            (!placement.isHostAdaptive() && !placement.isGPUAdaptive() && !placement.isCPUFixedHeadShard() && placement.storage()==ImmutableRowStorage::VRAM);
         if (!resident && !uploads.empty())
             throw std::invalid_argument("host native table cannot receive GPU upload authorities");
         if (resident && (!uploads.empty() || !complete))

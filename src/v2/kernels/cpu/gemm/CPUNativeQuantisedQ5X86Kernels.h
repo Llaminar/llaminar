@@ -155,8 +155,13 @@ namespace llaminar2::cpu::native_quantised::q5
     template <int Lanes, std::size_t Rows>
     inline constexpr int kStripsPerPass = Lanes == 16 ? (Rows <= 4 ? 4 : Rows <= 6 ? 2 : 1) : 1;
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wignored-attributes" // A vector type as template argument keeps its size and alignment here.
+    /** @brief Pair of decoded 8-column Q5 weight groups (low-nibble and high-nibble). */
+    struct DecodedGroup8
+    {
+        __m256i first;
+        __m256i second;
+    };
+
     /**
      * @brief Expand one compile-time K group of an eight-column strip.
      * @tparam Group Low-nibble group in [0,3]; its high nibbles form group + 4.
@@ -174,7 +179,7 @@ namespace llaminar2::cpu::native_quantised::q5
      * follows). This keeps the sixteen AVX2 registers for the accumulators.
      */
     template <int Group, bool Aligned = false>
-    [[nodiscard, gnu::always_inline]] inline std::pair<__m256i, __m256i> decodeGroup8(
+    [[nodiscard, gnu::always_inline]] inline DecodedGroup8 decodeGroup8(
         const std::uint8_t *unit, int column, [[maybe_unused]] __m256i fifth = {}) noexcept
     {
         using Ops = multi_scale::SIMD<8>;
@@ -199,11 +204,15 @@ namespace llaminar2::cpu::native_quantised::q5
         };
         return {unpack(nibbles, bits), unpack(_mm256_srli_epi16(nibbles, 4), _mm256_srli_epi16(bits, 4))};
     }
-#pragma GCC diagnostic pop
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wignored-attributes" // A vector type as template argument keeps its size and alignment here.
+    /** @brief Pair of decoded 16-column Q5 weight groups (low-nibble and high-nibble). */
+    struct DecodedGroup16
+    {
+        __m512i first;
+        __m512i second;
+    };
+
     /**
      * @brief Expand one compile-time K group of a sixteen-column strip.
      * @tparam Group Low-nibble group in [0,3]; its high nibbles form group + 4.
@@ -213,7 +222,7 @@ namespace llaminar2::cpu::native_quantised::q5
      * @return Exact unsigned five-bit weights of groups @p Group and @p Group + 4, as decode16().
      */
     template <int Group>
-    [[nodiscard, gnu::always_inline]] inline std::pair<__m512i, __m512i> decodeGroup16(
+    [[nodiscard, gnu::always_inline]] inline DecodedGroup16 decodeGroup16(
         const std::uint8_t *unit, int column, __m512i fifth) noexcept
     {
         const auto nibbles = multi_scale::load<__m512i>(unit + Q5NativePayload::nibbleOffset(Group, column));
@@ -232,7 +241,6 @@ namespace llaminar2::cpu::native_quantised::q5
         return {merge(nibbles, _mm512_set1_epi32(0x08040201)),
                 merge(_mm512_srli_epi16(nibbles, 4), _mm512_set1_epi32(static_cast<int>(0x80402010u)))};
     }
-#pragma GCC diagnostic pop
 #endif
 
     /**
@@ -262,9 +270,11 @@ namespace llaminar2::cpu::native_quantised::q5
               bool SingleSubchunk = false>
     inline void projectRange(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
-        int chunk, int first, int last, bool accumulate, int subchunk = 0)
+        int chunk, int first, int last, bool accumulate, int subchunk = 0,
+        const std::uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         static_assert(!SumPairs || Rows % 2 == 0);
+        const int pf_end = (stream_end > last) ? stream_end : last;
         using Ops = multi_scale::SIMD<Lanes>;
         using I = typename Ops::I;
         using F = typename Ops::F;
@@ -285,18 +295,36 @@ namespace llaminar2::cpu::native_quantised::q5
             // (256B) in L1d, computes Q5_0 sumQ8 once per block (8x fewer calls), accumulates
             // 4 low-nibble groups and 4 high-nibble groups directly in 4 INT16 YMMs per
             // 16-col cache line (4*2*31*128 = 31744 <= 32767 -> zero saturation, zero spills),
-            // and streams cache-adaptive lookahead prefetches derived from detected private L2.
+            // and streams cache-adaptive dual-level T1 (L2) + T0 (L1d) lookahead prefetches.
             alignas(32) float acc_buf[8][8];
 #pragma GCC unroll 8
             for (int s = 0; s < 8; ++s)
                 _mm256_store_ps(acc_buf[s], accumulate ? _mm256_loadu_ps(output[0] + s * 8) : _mm256_setzero_ps());
-            const int pf_dist = avx2_cache_plan::decodePrefetchBlocksAVX2(stride);
+            const int bpr = packed.blocks_per_row;
+            const int pf_dist = avx2_cache_plan::decodeStreamPrefetchBlocksAVX2(stride);
+            const int pf_l1 = avx2_cache_plan::decodeStreamL1PrefetchBlocksAVX2(stride);
+            const bool use_t1 = avx2_cache_plan::decodeStreamPrefetchT1AVX2();
+            auto emit_pf = [&](const char *p1, const char *p0, std::size_t off) noexcept {
+                if (use_t1)
+                {
+                    if (p1 != nullptr) _mm_prefetch(p1 + off, _MM_HINT_T1);
+                    if (p0 != nullptr) _mm_prefetch(p0 + off, _MM_HINT_T0);
+                }
+                else if (p1 != nullptr)
+                {
+                    _mm_prefetch(p1 + off, _MM_HINT_T0);
+                }
+            };
             const __m256i ones16 = _mm256_set1_epi16(1);
             const std::uint8_t *unit = chunk_base + static_cast<std::size_t>(first) * stride;
             for (int kb = first; kb < last; ++kb, unit += stride)
             {
-                const int pf_kb = std::min(kb + pf_dist, last - 1);
-                const char *const pf = reinterpret_cast<const char *>(chunk_base + static_cast<std::size_t>(pf_kb) * stride);
+                const char *const pf_t1 = avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
+                    unit, next_chunk_data, kb, pf_end, bpr, pf_dist, stride);
+                const char *const pf_t0 = use_t1
+                    ? avx2_cache_plan::resolveFixedStreamPrefetchPtrAVX2(
+                          unit, next_chunk_data, kb, pf_end, bpr, pf_l1, stride)
+                    : nullptr;
                 const Q8_1Block &a = input[0][kb];
                 const float a_scale = nativeQuantisedFP16ScaleToFP32(a.d);
                 [[maybe_unused]] __m256i center_vec{};
@@ -307,19 +335,20 @@ namespace llaminar2::cpu::native_quantised::q5
                 {
                     const int s0 = z * 2;
                     const int col0 = z * 16;
-                    _mm_prefetch(pf + z * 64 + 0, _MM_HINT_T0);
-                    _mm_prefetch(pf + z * 64 + 256, _MM_HINT_T0);
-                    _mm_prefetch(pf + z * 64 + 512, _MM_HINT_T0);
-                    _mm_prefetch(pf + z * 64 + 768, _MM_HINT_T0);
-                    _mm_prefetch(pf + 1024 + z * 64, _MM_HINT_T0);
+                    const std::size_t zoff = static_cast<std::size_t>(z) * 64u;
+                    emit_pf(pf_t1, pf_t0, zoff + 0u);
+                    emit_pf(pf_t1, pf_t0, zoff + 256u);
+                    emit_pf(pf_t1, pf_t0, zoff + 512u);
+                    emit_pf(pf_t1, pf_t0, zoff + 768u);
+                    emit_pf(pf_t1, pf_t0, 1024u + zoff);
                     if (z == 0)
                     {
-                        _mm_prefetch(pf + Q5NativePayload::bytes + 0, _MM_HINT_T0);
-                        _mm_prefetch(pf + Q5NativePayload::bytes + 64, _MM_HINT_T0);
+                        emit_pf(pf_t1, pf_t0, Q5NativePayload::bytes + 0u);
+                        emit_pf(pf_t1, pf_t0, Q5NativePayload::bytes + 64u);
                         if constexpr (Asymmetric)
                         {
-                            _mm_prefetch(pf + Q5NativePayload::bytes + 128, _MM_HINT_T0);
-                            _mm_prefetch(pf + Q5NativePayload::bytes + 192, _MM_HINT_T0);
+                            emit_pf(pf_t1, pf_t0, Q5NativePayload::bytes + 128u);
+                            emit_pf(pf_t1, pf_t0, Q5NativePayload::bytes + 192u);
                         }
                     }
                     const __m256i fifth0 = multi_scale::load<__m256i>(unit + Q5NativePayload::fifthOffset(0, col0));
@@ -377,9 +406,14 @@ namespace llaminar2::cpu::native_quantised::q5
         }
         const int pass_begin = SingleSubchunk ? (subchunk * Lanes) : 0;
         const int pass_end = SingleSubchunk ? ((subchunk + 1) * Lanes) : 64;
+        const int bpr = packed.blocks_per_row;
         const int pf_dist = (Lanes == 16)
-            ? avx512_cache_plan::decodePrefetchBlocksAVX512(stride)
+            ? avx512_cache_plan::decodeStreamPrefetchBlocksAVX512(stride)
             : avx2_cache_plan::decodePrefetchBlocksAVX2(stride);
+        const int pf_l1 = (Lanes == 16)
+            ? avx512_cache_plan::decodeStreamL1PrefetchBlocksAVX512(stride)
+            : 1;
+        const bool use_t1 = (Lanes == 16) && avx512_cache_plan::decodeStreamPrefetchT1AVX512();
         for (int pass = pass_begin; pass < pass_end; pass += Lanes * strips)
         {
             F partial[Rows][strips]{};
@@ -398,8 +432,25 @@ namespace llaminar2::cpu::native_quantised::q5
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
                 if constexpr (Lanes == 16)
                 {
-                    const char *const pf = reinterpret_cast<const char *>(
-                        chunk_base + static_cast<std::size_t>(std::min(kb + pf_dist, last - 1)) * stride);
+                    const char *const pf_t1 = avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                        unit, (Rows == 1 && !SingleSubchunk) ? next_chunk_data : nullptr,
+                        kb, pf_end, bpr, pf_dist, stride);
+                    const char *const pf_t0 = use_t1
+                        ? avx512_cache_plan::resolveFixedStreamPrefetchPtrAVX512(
+                              unit, (Rows == 1 && !SingleSubchunk) ? next_chunk_data : nullptr,
+                              kb, pf_end, bpr, pf_l1, stride)
+                        : nullptr;
+                    auto emit_pf = [&](std::size_t off) noexcept {
+                        if (use_t1)
+                        {
+                            if (pf_t1 != nullptr) _mm_prefetch(pf_t1 + off, _MM_HINT_T1);
+                            if (pf_t0 != nullptr) _mm_prefetch(pf_t0 + off, _MM_HINT_T0);
+                        }
+                        else if (pf_t1 != nullptr)
+                        {
+                            _mm_prefetch(pf_t1 + off, _MM_HINT_T0);
+                        }
+                    };
                     float a_scales[Rows];
                     [[maybe_unused]] int centers[Rows];
 #pragma GCC unroll 12
@@ -416,16 +467,23 @@ namespace llaminar2::cpu::native_quantised::q5
                         const int column = pass + strip * 16;
                         if constexpr (Rows <= 2)
                         {
-                            _mm_prefetch(pf + column * 4 + 0, _MM_HINT_T0);
-                            _mm_prefetch(pf + column * 4 + 256, _MM_HINT_T0);
-                            _mm_prefetch(pf + column * 4 + 512, _MM_HINT_T0);
-                            _mm_prefetch(pf + column * 4 + 768, _MM_HINT_T0);
-                            _mm_prefetch(pf + 1024 + column * 4, _MM_HINT_T0);
+                            const std::size_t col_off = static_cast<std::size_t>(column) * 4u;
+                            emit_pf(col_off + 0u);
+                            emit_pf(col_off + 256u);
+                            emit_pf(col_off + 512u);
+                            emit_pf(col_off + 768u);
+                            emit_pf(1024u + col_off);
                             if (strip == 0)
                             {
-                                _mm_prefetch(pf + Q5NativePayload::bytes + pass * 2, _MM_HINT_T0);
+                                emit_pf(Q5NativePayload::bytes + static_cast<std::size_t>(pass) * 2u);
+                                if constexpr (strips == 4)
+                                    emit_pf(Q5NativePayload::bytes + 64u);
                                 if constexpr (Asymmetric)
-                                    _mm_prefetch(pf + Q5NativePayload::bytes + 128 + pass * 2, _MM_HINT_T0);
+                                {
+                                    emit_pf(Q5NativePayload::bytes + 128u + static_cast<std::size_t>(pass) * 2u);
+                                    if constexpr (strips == 4)
+                                        emit_pf(Q5NativePayload::bytes + 192u);
+                                }
                             }
                         }
                         const __m512i fifth_vec =
@@ -614,14 +672,16 @@ namespace llaminar2::cpu::native_quantised::q5
     template <int Lanes, bool Asymmetric, bool SumPairs, CPUProjectionNumericalPolicy Policy, std::size_t Rows>
     inline void projectPolicy(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
-        int chunk, int first, int last, bool accumulate, int tile_blocks)
+        int chunk, int first, int last, bool accumulate, int tile_blocks,
+        const std::uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         if constexpr (Lanes == 8 && Rows == 1 && !SumPairs)
         {
             if (tile_blocks <= 0)
                 throw std::invalid_argument("AVX2 Q5 K tiles require a positive block count");
         }
-        projectRange<Lanes, Asymmetric, SumPairs, Policy>(packed, input, output, chunk, first, last, accumulate);
+        projectRange<Lanes, Asymmetric, SumPairs, Policy>(
+            packed, input, output, chunk, first, last, accumulate, 0, next_chunk_data, stream_end);
     }
 
     /**
@@ -631,7 +691,8 @@ namespace llaminar2::cpu::native_quantised::q5
     template <int Lanes, bool SumPairs = false, std::size_t Rows>
     inline void dispatch(const CPUNativeQuantisedPackedWeights &packed,
         const std::array<const Q8_1Block *, Rows> &input, const std::array<float *, Rows> &output,
-        int chunk, int first, int last, bool accumulate, int tile_blocks = 0)
+        int chunk, int first, int last, bool accumulate, int tile_blocks = 0,
+        const std::uint8_t *next_chunk_data = nullptr, int stream_end = -1)
     {
         using Policy = CPUProjectionNumericalPolicy;
         if (Lanes == 8 && Rows == 1 && !SumPairs && tile_blocks == 0)
@@ -641,15 +702,15 @@ namespace llaminar2::cpu::native_quantised::q5
         {
             if (aligned)
                 return projectPolicy<Lanes, true, SumPairs, Policy::GPUAlignedExpert>(packed, input, output, chunk,
-                    first, last, accumulate, tile_blocks);
+                    first, last, accumulate, tile_blocks, next_chunk_data, stream_end);
             return projectPolicy<Lanes, true, SumPairs, Policy::BackendNative>(packed, input, output, chunk, first,
-                last, accumulate, tile_blocks);
+                last, accumulate, tile_blocks, next_chunk_data, stream_end);
         }
         if (aligned)
             return projectPolicy<Lanes, false, SumPairs, Policy::GPUAlignedExpert>(packed, input, output, chunk, first,
-                last, accumulate, tile_blocks);
+                last, accumulate, tile_blocks, next_chunk_data, stream_end);
         return projectPolicy<Lanes, false, SumPairs, Policy::BackendNative>(packed, input, output, chunk, first, last,
-            accumulate, tile_blocks);
+            accumulate, tile_blocks, next_chunk_data, stream_end);
     }
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)

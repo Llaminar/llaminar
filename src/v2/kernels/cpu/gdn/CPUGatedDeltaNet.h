@@ -332,16 +332,6 @@ namespace llaminar2
             PreserveInitialState,
         };
 
-        /// Compute gate values: g = A_log * softplus(alpha + dt_bias), beta_sig = sigmoid(beta_raw)
-        static void computeGates(
-            const float *alpha, const float *beta_raw,
-            const float *A_log, const float *dt_bias,
-            float *g_out, float *beta_sig_out,
-            int seq_len, int n_heads);
-
-        /// L2 normalize vectors per head
-        static void l2normalize(float *data, int seq_len, int n_heads, int head_dim);
-
         /**
          * @brief Admit persistent query/key and scalar-gate tables before execution.
          * @param seq_len Admitted row capacity for the upcoming grouped call.
@@ -435,13 +425,9 @@ namespace llaminar2
         bool shared_valid_ = false;
         const float *shared_preserved_initial_bank_ = nullptr; ///< Immutable initial bank preserved by runShared().
         const float *shared_preserved_slots_ = nullptr; ///< Exact shared slot pointer matching shared_preserved_initial_bank_.
-        void invalidateSharedCaptureState() noexcept
-        {
-            shared_valid_ = false;
-            shared_preserved_initial_bank_ = nullptr;
-            shared_preserved_slots_ = nullptr;
-            merged_decode_stripe_exp_valid_ = false;
-        }
+        bool team_prep_ok_ = true;
+        void invalidateSharedCaptureState() noexcept;
+        void invalidateSharedCaptureStateTeam() noexcept;
         /**
          * @brief Authenticate a bound transaction before any recurrence output.
          * @param requests Fixed number of request partitions in this call.

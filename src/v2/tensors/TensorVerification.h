@@ -28,6 +28,7 @@
 #pragma once
 
 #include "../utils/Assertions.h"
+#include "../utils/LlaminarPaths.h"
 #include "../utils/Logger.h"
 #include "../utils/DebugEnv.h"
 #include "../execution/compute_stages/IComputeStage.h"
@@ -837,7 +838,7 @@ namespace llaminar2::verification
         const char *phase)
     {
         std::ostringstream dir_name;
-        dir_name << "/tmp/llaminar_verification_dump/"
+        dir_name << paths::defaultVerificationDumpDir() << "/"
                  << generateTimestamp()
                  << "_layer" << layer_idx
                  << "_" << stage_name

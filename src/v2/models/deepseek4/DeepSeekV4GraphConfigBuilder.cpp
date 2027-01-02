@@ -53,9 +53,12 @@ void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model,
 {
     auto exact = std::make_shared<const DeepSeekV4Config>(model);
     const int layers = exact->layers();
-    if (config.pp_layer_offset != 0)
-        throw std::invalid_argument(deepseek4::kPipelineParallelUnimplemented);
-    config.n_layers = layers;
+    if (config.pp_layer_offset < 0 || config.pp_layer_offset >= layers || config.n_layers < 0)
+        throw std::invalid_argument("DeepSeek-V4 graph has an invalid main-decoder PP interval");
+    if (config.n_layers == 0 || (config.pp_layer_offset == 0 && config.n_layers == layers))
+        config.n_layers = layers - config.pp_layer_offset;
+    if (config.n_layers > layers - config.pp_layer_offset)
+        throw std::invalid_argument("DeepSeek-V4 PP interval exceeds the main decoder");
     config.total_n_layers = layers;
     config.d_model = exact->hidden();
     config.n_heads = exact->heads();
@@ -78,7 +81,7 @@ void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model,
     config.moe.has_shared_expert = true;
     config.moe.norm_topk_prob = true;
     config.moe.shared_expert_gate = false;
-    config.moe.decode_histogram_token_boundary_layer = layers - 1;
+    config.moe.decode_histogram_token_boundary_layer = config.pp_layer_offset + config.n_layers - 1;
     const auto *headMix=model.findTensor("output_hc_fn.weight");
     if (!headMix) throw std::invalid_argument("DeepSeek-V4 GGUF lacks its original terminal HC matrix");
     config.deepseek4_head_mix_arithmetic=deepseek4::headMixSourceArithmetic(ggufToTensorType(headMix->type));
@@ -91,8 +94,11 @@ ModelWeights DeepSeekV4GraphConfigBuilder::buildWeights(WeightAccessor get_weigh
     weights.embedding_table = get_weight("token_embd.weight").get();
     weights.final_norm = get_weight("output_norm.weight").get();
     weights.lm_head = get_weight("output.weight").get();
-    if (!weights.embedding_table || !weights.final_norm || !weights.lm_head)
-        throw std::invalid_argument("DeepSeek-V4 requires token embedding, output norm and vocabulary head");
+    if (!weights.embedding_table && !weights.final_norm && !weights.lm_head)
+    {
+        // Middle PP stages own neither embedding nor terminal head weights;
+        // full-model callers verify required global weights via hasRequiredTerminalInputWeights().
+    }
     weights.deepseek_v4_head = {get_weight("output_hc_fn.weight").get(), get_weight("output_hc_base.weight").get(),
                                 get_weight("output_hc_scale.weight").get()};
     weights.get_layer_weights = [get_weight](int layer_index)

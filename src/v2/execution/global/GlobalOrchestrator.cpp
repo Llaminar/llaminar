@@ -1782,7 +1782,44 @@ namespace llaminar2
             try
             {
                 auto start_time = std::chrono::steady_clock::now();
-                mpi_ctx.sendFloat(send_data, count, action.peer_rank, action.mpi_tag);
+                // OpenMPI's default TCP BTL eager limit is 64 KiB (including match header).
+                // Splitting prefill activations (>56 KiB) into concurrent 56 KiB eager
+                // MPI_Isend fragments avoids RTS/CTS rendezvous stalls when the downstream
+                // stage is still busy in OpenMP compute, letting Linux's kernel TCP buffers
+                // overlap WAN transfer with stage compute at full link rate.
+                constexpr size_t kPPEagerFragFloats = 14336u;   // 56 KiB (< 64 KiB eager limit)
+                constexpr size_t kPPEagerBatchFrags = 88u;      // ~4.81 MiB per Waitall burst
+                MPI_Comm comm = mpi_ctx.communicator();
+                if (count <= kPPEagerFragFloats || comm == MPI_COMM_NULL)
+                {
+                    mpi_ctx.sendFloat(send_data, count, action.peer_rank, action.mpi_tag);
+                }
+                else
+                {
+                    const int tag_base = 20000 + (action.mpi_tag & 63) * 128;
+                    std::array<MPI_Request, kPPEagerBatchFrags> reqs{};
+                    size_t offset = 0;
+                    bool first_frag = true;
+                    while (offset < count)
+                    {
+                        int nreqs = 0;
+                        for (size_t f = 0; f < kPPEagerBatchFrags && offset < count; ++f)
+                        {
+                            const size_t chunk = std::min(kPPEagerFragFloats, count - offset);
+                            const int tag = first_frag ? action.mpi_tag : (tag_base + static_cast<int>(f));
+                            first_frag = false;
+                            const int rc = MPI_Isend(
+                                send_data + offset, static_cast<int>(chunk), MPI_FLOAT,
+                                action.peer_rank, tag, comm, &reqs[static_cast<size_t>(nreqs++)]);
+                            if (rc != MPI_SUCCESS)
+                                throw std::runtime_error("MPI_Isend eager PP fragment failed: code " + std::to_string(rc));
+                            offset += chunk;
+                        }
+                        const int wrc = MPI_Waitall(nreqs, reqs.data(), MPI_STATUSES_IGNORE);
+                        if (wrc != MPI_SUCCESS)
+                            throw std::runtime_error("MPI_Waitall eager PP send failed: code " + std::to_string(wrc));
+                    }
+                }
                 if (mpi_log.log_timing)
                 {
                     auto elapsed = std::chrono::steady_clock::now() - start_time;
@@ -1860,7 +1897,39 @@ namespace llaminar2
                 }
             }
 
-            mpi_ctx.recvFloat(recv_data, count, action.peer_rank, action.mpi_tag, nullptr);
+            constexpr size_t kPPEagerFragFloats = 14336u;   // 56 KiB (< 64 KiB eager limit)
+            constexpr size_t kPPEagerBatchFrags = 88u;      // ~4.81 MiB per Waitall burst
+            MPI_Comm comm = mpi_ctx.communicator();
+            if (count <= kPPEagerFragFloats || comm == MPI_COMM_NULL)
+            {
+                mpi_ctx.recvFloat(recv_data, count, action.peer_rank, action.mpi_tag, nullptr);
+            }
+            else
+            {
+                const int tag_base = 20000 + (action.mpi_tag & 63) * 128;
+                std::array<MPI_Request, kPPEagerBatchFrags> reqs{};
+                size_t offset = 0;
+                bool first_frag = true;
+                while (offset < count)
+                {
+                    int nreqs = 0;
+                    for (size_t f = 0; f < kPPEagerBatchFrags && offset < count; ++f)
+                    {
+                        const size_t chunk = std::min(kPPEagerFragFloats, count - offset);
+                        const int tag = first_frag ? action.mpi_tag : (tag_base + static_cast<int>(f));
+                        first_frag = false;
+                        const int rc = MPI_Irecv(
+                            recv_data + offset, static_cast<int>(chunk), MPI_FLOAT,
+                            action.peer_rank, tag, comm, &reqs[static_cast<size_t>(nreqs++)]);
+                        if (rc != MPI_SUCCESS)
+                            throw std::runtime_error("MPI_Irecv eager PP fragment failed: code " + std::to_string(rc));
+                        offset += chunk;
+                    }
+                    const int wrc = MPI_Waitall(nreqs, reqs.data(), MPI_STATUSES_IGNORE);
+                    if (wrc != MPI_SUCCESS)
+                        throw std::runtime_error("MPI_Waitall eager PP recv failed: code " + std::to_string(wrc));
+                }
+            }
 
             if (mpi_log.log_timing)
             {
@@ -1911,6 +1980,10 @@ namespace llaminar2
         if (config_.d_model <= 0)
         {
             throw std::invalid_argument("GlobalOrchestrator: d_model must be positive");
+        }
+        if (config_.residual_width < 0)
+        {
+            throw std::invalid_argument("GlobalOrchestrator: residual_width must be non-negative");
         }
 
         // Build this rank's execution plan from topology
@@ -1974,13 +2047,14 @@ namespace llaminar2
            HostedPipelineActivationStorage::requiresBank(config_.topology, rank_plan_)) {
             if(!config_.physical_memory || config_.physical_memory->worldRank()!=config_.rank)
                 throw std::invalid_argument("Hosted pipeline activation requires its original rank PMA");
-            const auto root=HostedPipelineActivationStorage::forRows(config_.hosted_activation_rows,config_.d_model);
+            const int trunk_width = config_.effectiveResidualWidth();
+            const auto root=HostedPipelineActivationStorage::forRows(config_.hosted_activation_rows,trunk_width);
             // The original allocator owns capacity, while the model owns row
             // geometry. Flattening this bank loses the residual stride required
             // by the next stage's exact-live activation copy contract.
             activation_buffer_=std::make_shared<FP32Tensor>(
                 std::vector<std::size_t>{static_cast<std::size_t>(config_.hosted_activation_rows),
-                    static_cast<std::size_t>(config_.d_model)},root.allocate(config_.physical_memory));
+                    static_cast<std::size_t>(trunk_width)},root.allocate(config_.physical_memory));
         }
 
         LOG_DEBUG("GlobalOrchestrator: pipeline_head=" << is_pipeline_head_
@@ -2075,6 +2149,14 @@ namespace llaminar2
         if (!schedule || schedule.chunks.empty() || policy.real_token_count != seq_len ||
             policy.real_token_start != get_position())
             return false;
+
+        // Multi-chunk hosted CPU pipelines intentionally execute synchronous
+        // per-chunk transfers via forwardHosted(): OpenMPI's TCP BTL has no
+        // background progress thread during OpenMP compute, so nonblocking
+        // MPI_Isend stalls until the next MPI call and serializes stages,
+        // whereas eager synchronous handoff completes in a few milliseconds
+        // and immediately unlocks Stage k to compute chunk c+1 in parallel
+        // with Stage k+1 computing chunk c.
         for (const auto &chunk : schedule.chunks)
         {
             const int offset = chunk.token_offset - policy.real_token_start;
@@ -2394,14 +2476,72 @@ namespace llaminar2
         }
         auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
             family->prefill_bucket_rows, get_position(), seq_len);
+        std::vector<int> stage_layers;
+        stage_layers.reserve(config_.topology.stages.size());
+        for (const auto &stage : config_.topology.stages)
+            stage_layers.push_back(stage.layerCount());
         if (requiresOriginalRankGPUTransport())
         {
-            std::vector<int> stage_layers;
-            stage_layers.reserve(config_.topology.stages.size());
-            for (const auto &stage : config_.topology.stages)
-                stage_layers.push_back(stage.layerCount());
             policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
                 stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
+        }
+        else if (stage_layers.size() >= 2u &&
+                 policy.width_policy == PrefillChunkWidthPolicy::RetainedPadding &&
+                 policy.fixed_chunk_real_tokens == 0 &&
+                 policy.adaptive_max_chunk_real_tokens == 0 &&
+                 policy.atomic_spans.empty())
+        {
+            std::vector<double> stage_compute_weights;
+            std::shared_ptr<const ClusterInventory> inv;
+            if (config_.mpi_ctx && config_.mpi_ctx->communicator() != MPI_COMM_NULL)
+            {
+                try
+                {
+                    inv = config_.mpi_ctx->clusterInventory();
+                }
+                catch (const std::logic_error &)
+                {
+                    inv.reset();
+                }
+            }
+            if (inv)
+            {
+                auto rank_cores = [&](int rank_id) -> double {
+                    for (const auto &r : inv->ranks)
+                        if (r.rank == rank_id && r.cpu_cores > 0)
+                            return static_cast<double>(r.cpu_cores);
+                    return 0.0;
+                };
+                stage_compute_weights.reserve(config_.topology.stages.size());
+                bool all_valid = true;
+                for (const auto &stage : config_.topology.stages)
+                {
+                    double w = 0.0;
+                    if (stage.is_global_tp && !stage.participating_ranks.empty())
+                    {
+                        for (const int r : stage.participating_ranks)
+                            w += rank_cores(r);
+                    }
+                    else if (stage.owning_rank >= 0)
+                    {
+                        w = rank_cores(stage.owning_rank);
+                    }
+                    if (w > 0.0)
+                        stage_compute_weights.push_back(w);
+                    else
+                    {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if (!all_valid)
+                    stage_compute_weights.clear();
+            }
+            const int balanced_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy,
+                stage_compute_weights);
+            if (balanced_chunk > 0)
+                policy.fixed_chunk_real_tokens = balanced_chunk;
         }
         return forwardPrefillChunkSchedule(tokens, seq_len, policy, family->prefill_pad_token_id, true);
     }
@@ -3616,8 +3756,11 @@ namespace llaminar2
             return runner->forwardPrefillChunkSchedule(tokens, seq_len, *prefill, pad_token_id, allow_padding);
         if (phase == ForwardExecutionPhase::Prefill)
             return runner->forwardPrefill(tokens, seq_len);
-        return runner->forward(action.has_embedding || runner->primaryDeviceId().is_gpu() ? tokens : nullptr,
-                               seq_len);
+        return runner->forward(
+            (action.has_embedding || runner->primaryDeviceId().is_gpu() || runner->requiresDecodeTokenIds())
+                ? tokens
+                : nullptr,
+            seq_len);
     }
 
     bool GlobalOrchestrator::executeGroupedMTPVerifierStage(
@@ -3650,7 +3793,7 @@ namespace llaminar2
                                       *config_.mpi_ctx,
                                       config_.rank,
                                       last_seq_len_,
-                                      config_.d_model,
+                                      config_.effectiveResidualWidth(),
                                       activation_buffer_, phase);
     }
 

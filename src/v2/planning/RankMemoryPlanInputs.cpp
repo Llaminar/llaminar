@@ -26,6 +26,7 @@
 #include "planning/RankMemoryPlanInputs.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "execution/global/HostedPipelineActivationStorage.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
 #include "backends/NativeContextPreparation.h"
@@ -328,11 +329,28 @@ namespace llaminar2
     {
         const auto &ngram=plan.runtime.ngram_table_policy;
         ngram.validate();
+        if (ngram.isCPUFixedHeadSharded())
+        {
+            if (!profile.flash_next || profile.flash_next->ple_heads != 16 ||
+                profile.flash_next->ple_head_offsets.size() != 16 ||
+                profile.flash_next->ple_head_vocab_sizes.size() != 16 ||
+                !plan.usesGlobalTP() || plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
+                plan.prev_rank || plan.next_rank || !plan.primary_device.isCPU() ||
+                plan.first_layer != 0 || (plan.last_layer >= 0 && plan.last_layer != profile.mainLayerCount() - 1) ||
+                !plan.has_embedding || !plan.has_lm_head ||
+                plan.global_tp_domain_size < 2 || plan.global_tp_domain_size > 16 ||
+                (16 % plan.global_tp_domain_size) != 0 ||
+                plan.global_tp_rank_in_domain < 0 ||
+                plan.global_tp_rank_in_domain >= plan.global_tp_domain_size)
+                throw std::invalid_argument(
+                    "CPU FixedHeadSharded requires full-main global CPU TP with degree dividing 16 (2/4/8/16)");
+            return ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU;
+        }
         const bool consumerLocal = ngram.isGPUAdaptive() &&
             ngram.gpu_adaptive.placement.mode == AdaptiveGPUCachePlacementMode::ConsumerLocal && plan.usesLocalTP();
         const bool sharedReaders=ngram.isGPUAdaptive() &&
             ngram.gpu_adaptive.placement.mode==AdaptiveGPUCachePlacementMode::DeclaredRankLocal && plan.usesLocalTP();
-        if(ngram.isFixedHeadSharded() || consumerLocal || sharedReaders)
+        if(ngram.isGPUFixedHeadSharded() || consumerLocal || sharedReaders)
         {
             const auto &devices=plan.local_tp_devices;
             if(!profile.flash_next || !plan.usesLocalTP() || !plan.local_pp_devices.empty() ||
@@ -370,7 +388,7 @@ namespace llaminar2
                 }
             }
         }
-        return (ngram.isFixedHeadSharded() || consumerLocal || sharedReaders)?ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal:
+        return (ngram.isGPUFixedHeadSharded() || consumerLocal || sharedReaders)?ImmutableRowTableTPTopology::HomogeneousFullMainRankLocal:
             ImmutableRowTableTPTopology::None;
     }
 
@@ -485,8 +503,11 @@ namespace llaminar2
             cfg.generation_request_capacity =
                 std::max(1, request.plan.runtime.mtp.max_request_batch);
             cfg.max_seq_len = request.plan.runtime.max_seq_len;
-            cfg.activation_seq_len = resolveActivationBufferSeqLen(cfg.max_seq_len, device,
-                modelCapabilitiesOf(profile.architecture).prefill_in_chunks);
+            cfg.activation_seq_len =
+                (device.is_cpu() && request.plan.runtime.moe_expert_storage_policy.enabled())
+                    ? resolveBucketedActivationBufferSeqLen(cfg.max_seq_len)
+                    : resolveActivationBufferSeqLen(cfg.max_seq_len, device,
+                          modelCapabilitiesOf(profile.architecture).prefill_in_chunks);
             /* Memory planning describes resident capacity, not whether this
              * request executes MTP. An MTP-off request may deliberately retain
              * the same sidecar/checkpoint envelope as a later enabled request. */
@@ -727,6 +748,43 @@ namespace llaminar2
                 device,
                 request.plan.weight_shard.shard_index,
                 request.plan.weight_shard.total_shards);
+            if (request.plan.usesGlobalTP() && cfg.total_shards > 1)
+            {
+                if (profile.deepseek_v4)
+                {
+                    if (const auto &retained = request.plan.runtime.retained_local_tp_assignment;
+                        retained && retained->worldSize() == cfg.total_shards)
+                    {
+                        cfg.bindTensorParallelAssignment(retained->forRank(cfg.shard_index));
+                    }
+                    else
+                    {
+                        std::vector<DeviceId> devices(
+                            static_cast<size_t>(cfg.total_shards), device);
+                        auto assignment = DeepSeekV4TensorParallelGeometry::partition(
+                                *profile.deepseek_v4, cfg.total_shards)
+                            .bindParticipants(devices, profile.d_ff, profile.vocab_size);
+                        if (originalSharedExpertTPGeometry(profile, request.plan.runtime.mtp).has_value())
+                            assignment = bindOriginalSharedExpertTP(profile, request.plan.runtime.mtp, assignment);
+                        cfg.bindTensorParallelAssignment(assignment.forRank(cfg.shard_index));
+                    }
+                }
+                else if (profile.n_heads > 0 && profile.n_kv_heads > 0 &&
+                         profile.d_ff > 0 && profile.vocab_size > 0)
+                {
+                    std::vector<DeviceId> devices(
+                        static_cast<size_t>(cfg.total_shards), device);
+                    const auto assignment = TensorParallelConfig::equalSplit(
+                        cfg.total_shards,
+                        profile.n_heads,
+                        profile.n_kv_heads,
+                        profile.d_ff,
+                        profile.vocab_size,
+                        devices);
+                    cfg.bindTensorParallelAssignment(
+                        assignment.forRank(cfg.shard_index));
+                }
+            }
             if (device.is_cuda() && profile.flash_next.has_value() &&
                 cfg.total_shards == 1 && !request.plan.usesLocalTP() &&
                 !request.plan.usesLocalPP() && !request.plan.usesGlobalTP() &&
@@ -734,6 +792,7 @@ namespace llaminar2
             {
                 cfg.cuda_qfn_persistent_megakernels = true;
             }
+            cfg.ngram_tp_topology = ngram_topology;
             device_configs.push_back(std::move(cfg));
         }
 

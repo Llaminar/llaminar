@@ -31,10 +31,12 @@ public:
      * @param owner Prepared sidecar matching this exact CPU participant.
      * @param arena Exact arena backing the reusable attention/FFN roots and original ring.
      * @param step NextN only: host cell with the running proposal index.
+     * @param terminalActiveRows Optional live row prefix in [1, blockSize] for the terminal layer (Track 113 tight_rows); 0 runs all blockRows.
      * @return Name of the final HC trunk producer for the target-owned output head.
      */
     static std::string appendBlocks(ComputeGraph &graph, const std::string &predecessor,
-        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const BufferArena &arena, const std::int32_t *step = nullptr);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, const BufferArena &arena,
+        const std::int32_t *step = nullptr, int terminalActiveRows = 0);
 
 private:
     /**
@@ -45,9 +47,11 @@ private:
      * @param owner Exact prepared draft source (retained for the stages' lifetime).
      * @param layer Manifest layer ordinal; selects its expert engines and two clamp policies.
      * @param arena Original arena, already validated for this graph family.
+     * @param activeRows Optional live row prefix in [1, blockSize] (0 runs all blockRows).
      * @return Name of the completed residual publication edge.
      */
     static std::string append(ComputeGraph &graph, const std::string &predecessor, const std::string &prefix,
-        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, const BufferArena &arena);
+        std::shared_ptr<const DeepSeekV4PreparedDrafter> owner, std::size_t layer, const BufferArena &arena,
+        int activeRows = 0);
 };
 } // namespace llaminar2::deepseek4

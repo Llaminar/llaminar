@@ -299,9 +299,14 @@ namespace llaminar2
         // One original participant owns the full source interval. CPU TP1
         // keeps its existing whole-matrix ownership; a rank-local GPU TP1
         // retains the same source-authenticated fragment policy and identity sum.
+        const bool global_cpu_tp =
+            scope == ExecutionDomainScope::GLOBAL && hasMultipleParticipants() &&
+            std::all_of(participants.begin(), participants.end(),
+                        [](const GlobalDeviceAddress &p) { return p.isCPU(); });
         return (participants.size() == 1 && (participants.front().isCPU() ||
                 (participants.front().isGPU() && scope == ExecutionDomainScope::RANK_LOCAL))) ||
-            (isDomainScopedTP() && hasMultipleParticipants());
+            (isDomainScopedTP() && hasMultipleParticipants()) ||
+            global_cpu_tp;
     }
 
     bool ExecutionDomainDefinition::samePhysicalParticipants(const ExecutionDomainDefinition &other) const

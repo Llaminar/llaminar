@@ -366,6 +366,16 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
                     EXPECT_FALSE(decoded.prefix_cache.storage_authored);
                     EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
                 }
+                else if (field == "/configuration/scatter_weights" ||
+                         field == "/configuration/scatter_cache_dir")
+                {
+                    const auto decoded = deserializeOrchestrationConfig(missing.dump());
+                    if (field == "/configuration/scatter_weights")
+                        EXPECT_EQ(decoded.scatter_weights, ModelWeightScatterMode::Auto);
+                    else
+                        EXPECT_TRUE(decoded.scatter_cache_dir.empty());
+                    EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
+                }
                 else
                     EXPECT_THROW((void)deserializeOrchestrationConfig(missing.dump()), std::invalid_argument)
                         << path << "/" << key;
@@ -563,7 +573,12 @@ TEST(Test__OrchestrationConfigDocument, FixedHeadDistributionRoundTripAndStrictA
     EXPECT_THROW((void)deserializeOrchestrationConfig(bad.dump()),std::invalid_argument);
     bad=Json::parse(document);bad["schema_version"]=8;
     EXPECT_THROW((void)deserializeOrchestrationConfig(bad.dump()),std::invalid_argument);
-    for(const auto mode:{ImmutableRowStoragePreference::Automatic,ImmutableRowStoragePreference::RAM,
+    auto cpu_sharded = example(DeviceType::CPU);
+    cpu_sharded.ngram_table_policy = {ImmutableRowStoragePreference::RAM};
+    cpu_sharded.ngram_table_policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
+    const auto cpu_doc = serializeOrchestrationConfig(cpu_sharded);
+    EXPECT_EQ(deserializeOrchestrationConfig(cpu_doc).ngram_table_policy, cpu_sharded.ngram_table_policy);
+    for(const auto mode:{ImmutableRowStoragePreference::Automatic,
         ImmutableRowStoragePreference::MemoryMapped,ImmutableRowStoragePreference::HostAdaptiveRAMSSD})
     {
         c.ngram_table_policy.storage=mode;
@@ -607,7 +622,7 @@ namespace
 
 TEST(OrchestrationConfigDocument, FrozenMTPDepthScopeRoundTripsLosslesslyAtCurrentSchema)
 {
-    static_assert(kOrchestrationConfigDocumentSchemaVersion == 15);
+    static_assert(kOrchestrationConfigDocumentSchemaVersion == 16);
     for (const auto width : {MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket,
                              MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope,
                              MTPVerifierPhysicalWidthPolicy::ExactLogicalRows})
@@ -622,7 +637,7 @@ TEST(OrchestrationConfigDocument, FrozenMTPDepthScopeRoundTripsLosslesslyAtCurre
         EXPECT_EQ(decoded.mtp.depth_policy.scope, internal.mtp.depth_policy.scope);
         EXPECT_EQ(serializeOrchestrationConfig(decoded), document);
         const auto json = Json::parse(document);
-        EXPECT_EQ(json.at("schema_version"), 15);
+        EXPECT_EQ(json.at("schema_version"), 16);
         const auto &scope = json.at("configuration").at("mtp").at("depth_policy").at("scope");
         EXPECT_EQ(scope.size(), 10);
         EXPECT_TRUE(scope.at("verifier_width_policy").is_string());
@@ -718,7 +733,7 @@ TEST(OrchestrationConfigDocument, FrozenMTPDepthScopeCannotAuthorStartupOrReques
 TEST(OrchestrationConfigDocument, AdaptiveFullRAMBackingRejectsOldSchemaAndMissingField){
     OrchestrationConfig config;config.ngram_table_policy.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD;
     config.ngram_table_policy.gpu_adaptive.source_backing=AdaptiveImmutableRowBacking::RAM;
-    const auto valid=nlohmann::json::parse(serializeOrchestrationConfig(config));EXPECT_EQ(valid.at("schema_version"),15);
+    const auto valid=nlohmann::json::parse(serializeOrchestrationConfig(config));EXPECT_EQ(valid.at("schema_version"),16);
     EXPECT_EQ(deserializeOrchestrationConfig(valid.dump()).ngram_table_policy,config.ngram_table_policy);
     auto old=valid;old["schema_version"]=11;EXPECT_THROW(deserializeOrchestrationConfig(old.dump()),std::invalid_argument);
     // Schema 14 adds the typed serving-capacity intent axes (design §9.4). The

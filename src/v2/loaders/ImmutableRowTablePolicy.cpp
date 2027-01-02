@@ -145,7 +145,8 @@ bool immutableRowLookupUsesNativeDeviceStorage(ImmutableRowLookupExecution execu
 {
     switch (execution)
     {
-    case ImmutableRowLookupExecution::HostProvider: return false;
+    case ImmutableRowLookupExecution::HostProvider:
+    case ImmutableRowLookupExecution::FixedHeadShardCPU: return false;
     case ImmutableRowLookupExecution::ResidentGPU:
     case ImmutableRowLookupExecution::FixedHeadShardGPU: return true;
     case ImmutableRowLookupExecution::AdaptiveGPUCache:
@@ -169,8 +170,9 @@ void ImmutableRowTablePolicy::validate() const
     if(distribution!=ImmutableRowTableDistribution::Replicated &&
        distribution!=ImmutableRowTableDistribution::FixedHeadSharded)
         throw std::invalid_argument("Unknown immutable row distribution");
-    if(isFixedHeadSharded() && storage!=ImmutableRowStoragePreference::VRAM)
-        throw std::invalid_argument("FixedHeadSharded requires explicit VRAM; Automatic and hosted tiers are unsupported");
+    if(isFixedHeadSharded() && storage!=ImmutableRowStoragePreference::VRAM &&
+       storage!=ImmutableRowStoragePreference::RAM)
+        throw std::invalid_argument("FixedHeadSharded requires explicit VRAM or RAM; Automatic and other tiers are unsupported");
     switch (storage)
     {
     case ImmutableRowStoragePreference::Automatic:

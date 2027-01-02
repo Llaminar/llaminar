@@ -653,27 +653,14 @@ namespace llaminar2
                         inject_fp32_w_ = inj_b->data();
                     }
                 }
-#if defined(HAVE_ONEDNN) && defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
-                if (inject_fp32_w_ && desc_.inject_params && (hidden_ % 1024) == 0 && hidden_ <= 4096)
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (inject_fp32_w_ && desc_.inject_params && (hidden_ % 16) == 0 && hidden_ >= 512)
                 {
-                    const auto slice = computeQwen4ExpSPRowSlice(total_rows_, rank_, participants_);
-                    if (slice.row_count >= 65)
-                    {
-                        // Pre-transpose W_inject [4, 4*H] -> W_inject_t [4*H, 4] (128 KiB for H=2048,
-                        // L2-resident) so Phase 2 fuses bit-exact oneDNN brg_matmul:avx512_core
-                        // (K_blk=1024 sequential FMA blocks summed left-to-right) directly while
-                        // normalized branch rows are hot in L1d.
-                        const size_t K = static_cast<size_t>(4 * hidden_);
-                        inject_w_t_.resize(K * 4u);
-                        for (size_t k = 0; k < K; ++k)
-                        {
-                            inject_w_t_[k * 4u + 0u] = inject_fp32_w_[0u * K + k];
-                            inject_w_t_[k * 4u + 1u] = inject_fp32_w_[1u * K + k];
-                            inject_w_t_[k * 4u + 2u] = inject_fp32_w_[2u * K + k];
-                            inject_w_t_[k * 4u + 3u] = inject_fp32_w_[3u * K + k];
-                        }
-                        inject_fused_brgemm_ = true;
-                    }
+                    // Phase 2 fuses the exact 4-branch x 16-lane fixed-tree FP32 hc_inject
+                    // directly on `inject_fp32_w_` while each normalized branch row is hot in
+                    // L1d — 0-ULP bit-exact with `FloatingPointGemmKernel::run_fp32_skinny_matmul`
+                    // across all widths (including QFN H=2560 and Qwen4-35B H=2048).
+                    inject_fused_brgemm_ = true;
                 }
 #endif
 
@@ -1267,17 +1254,18 @@ namespace llaminar2
                     tp_p2_start = Clock::now();
 
                 // Phase 2: Row-paired ResidualWrite + BranchRMSNorm directly into (+16-float
-                // padded, set-conflict-free) norm_out + inline Q8_1 quantization + bit-exact
-                // K_blk=1024 fused FP32 hc_inject while both normalized branch rows are hot in L1d.
-                const bool do_fused_inject = inject_fused_brgemm_ && b.inject_out && !inject_w_t_.empty();
+                // padded, set-conflict-free) norm_out + inline Q8_1 quantization + 0-ULP bit-exact
+                // 4-branch x 16-lane fixed-tree FP32 hc_inject while normalized rows are hot in L1d.
+                const bool do_fused_inject = inject_fused_brgemm_ && b.inject_out && inject_fp32_w_;
+                const size_t inj_K = static_cast<size_t>(4) * h;
                 const int row_pairs = (rc + 1) / 2;
 #pragma omp for schedule(static)
                 for (int pair = 0; pair < row_pairs; ++pair)
                 {
                     const int row0 = pair * 2;
                     const int live = std::min(2, rc - row0);
-                    __m128 inj_acc0 = _mm_setzero_ps();
-                    __m128 inj_acc1 = _mm_setzero_ps();
+                    float inj_acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float inj_acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
                     for (int br = 0; br < 4; ++br)
                     {
@@ -1337,75 +1325,85 @@ namespace llaminar2
 
                         if (do_fused_inject)
                         {
-                            const float *const wt_br = inject_w_t_.data() + static_cast<size_t>(br) * h * 4u;
-                            if (H == 2048)
+                            // Exact 4-tile (1 tile = 1 branch = H elements) x 16-lane AVX-512 tree,
+                            // 0-ULP bit-identical to FloatingPointGemmKernel::run_fp32_skinny_matmul.
+                            const size_t br_off = static_cast<size_t>(br) * h;
+                            const float *const b0 = inject_fp32_w_ + 0u * inj_K + br_off;
+                            const float *const b1 = inject_fp32_w_ + 1u * inj_K + br_off;
+                            const float *const b2 = inject_fp32_w_ + 2u * inj_K + br_off;
+                            const float *const b3 = inject_fp32_w_ + 3u * inj_K + br_off;
+                            const float *const n0 = norm_ptrs[0];
+                            if (live == 2)
                             {
-                                const float *const wt0 = wt_br;
-                                const float *const wt1 = wt_br + 1024u * 4u;
-                                const float *const n0 = norm_ptrs[0];
-                                if (live == 2)
+                                const float *const n1 = norm_ptrs[1];
+                                __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+                                __m512 a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+                                __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+                                __m512 a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+                                for (int i = 0; i < H; i += 16)
                                 {
-                                    const float *const n1 = norm_ptrs[1];
-                                    __m128 p00 = _mm_setzero_ps(), p01 = _mm_setzero_ps();
-                                    __m128 p10 = _mm_setzero_ps(), p11 = _mm_setzero_ps();
-                                    for (int k = 0; k < 1024; ++k)
-                                    {
-                                        const __m128 w0 = _mm_loadu_ps(wt0 + static_cast<size_t>(k) * 4u);
-                                        const __m128 w1 = _mm_loadu_ps(wt1 + static_cast<size_t>(k) * 4u);
-                                        p00 = _mm_fmadd_ps(_mm_broadcast_ss(n0 + k), w0, p00);
-                                        p10 = _mm_fmadd_ps(_mm_broadcast_ss(n1 + k), w0, p10);
-                                        p01 = _mm_fmadd_ps(_mm_broadcast_ss(n0 + 1024 + k), w1, p01);
-                                        p11 = _mm_fmadd_ps(_mm_broadcast_ss(n1 + 1024 + k), w1, p11);
-                                    }
-                                    inj_acc0 = _mm_add_ps(_mm_add_ps(inj_acc0, p00), p01);
-                                    inj_acc1 = _mm_add_ps(_mm_add_ps(inj_acc1, p10), p11);
+                                    const __m512 w0 = _mm512_loadu_ps(b0 + i);
+                                    const __m512 w1 = _mm512_loadu_ps(b1 + i);
+                                    const __m512 w2 = _mm512_loadu_ps(b2 + i);
+                                    const __m512 w3 = _mm512_loadu_ps(b3 + i);
+                                    const __m512 v0 = _mm512_loadu_ps(n0 + i);
+                                    const __m512 v1 = _mm512_loadu_ps(n1 + i);
+                                    a00 = _mm512_fmadd_ps(v0, w0, a00);
+                                    a01 = _mm512_fmadd_ps(v0, w1, a01);
+                                    a02 = _mm512_fmadd_ps(v0, w2, a02);
+                                    a03 = _mm512_fmadd_ps(v0, w3, a03);
+                                    a10 = _mm512_fmadd_ps(v1, w0, a10);
+                                    a11 = _mm512_fmadd_ps(v1, w1, a11);
+                                    a12 = _mm512_fmadd_ps(v1, w2, a12);
+                                    a13 = _mm512_fmadd_ps(v1, w3, a13);
                                 }
-                                else
+                                alignas(64) float l0[4][16], l1[4][16];
+                                _mm512_store_ps(l0[0], a00); _mm512_store_ps(l0[1], a01);
+                                _mm512_store_ps(l0[2], a02); _mm512_store_ps(l0[3], a03);
+                                _mm512_store_ps(l1[0], a10); _mm512_store_ps(l1[1], a11);
+                                _mm512_store_ps(l1[2], a12); _mm512_store_ps(l1[3], a13);
+                                for (int col = 0; col < 4; ++col)
                                 {
-                                    __m128 p00 = _mm_setzero_ps(), p01 = _mm_setzero_ps();
-                                    for (int k = 0; k < 1024; ++k)
+                                    float s0 = l0[col][0], s1 = l1[col][0];
+                                    for (int l = 1; l < 16; ++l)
                                     {
-                                        p00 = _mm_fmadd_ps(_mm_broadcast_ss(n0 + k), _mm_loadu_ps(wt0 + static_cast<size_t>(k) * 4u), p00);
-                                        p01 = _mm_fmadd_ps(_mm_broadcast_ss(n0 + 1024 + k), _mm_loadu_ps(wt1 + static_cast<size_t>(k) * 4u), p01);
+                                        s0 += l0[col][l];
+                                        s1 += l1[col][l];
                                     }
-                                    inj_acc0 = _mm_add_ps(_mm_add_ps(inj_acc0, p00), p01);
+                                    inj_acc0[col] += s0;
+                                    inj_acc1[col] += s1;
                                 }
                             }
                             else
                             {
-                                const float *const n0 = norm_ptrs[0];
-                                for (int kb = 0; kb < H; kb += 1024)
+                                __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+                                __m512 a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+                                for (int i = 0; i < H; i += 16)
                                 {
-                                    const float *const wt = wt_br + static_cast<size_t>(kb) * 4u;
-                                    if (live == 2)
-                                    {
-                                        const float *const n1 = norm_ptrs[1];
-                                        __m128 p0 = _mm_setzero_ps(), p1 = _mm_setzero_ps();
-                                        for (int k = 0; k < 1024; ++k)
-                                        {
-                                            const __m128 w = _mm_loadu_ps(wt + static_cast<size_t>(k) * 4u);
-                                            p0 = _mm_fmadd_ps(_mm_broadcast_ss(n0 + kb + k), w, p0);
-                                            p1 = _mm_fmadd_ps(_mm_broadcast_ss(n1 + kb + k), w, p1);
-                                        }
-                                        inj_acc0 = _mm_add_ps(inj_acc0, p0);
-                                        inj_acc1 = _mm_add_ps(inj_acc1, p1);
-                                    }
-                                    else
-                                    {
-                                        __m128 p0 = _mm_setzero_ps();
-                                        for (int k = 0; k < 1024; ++k)
-                                            p0 = _mm_fmadd_ps(_mm_broadcast_ss(n0 + kb + k), _mm_loadu_ps(wt + static_cast<size_t>(k) * 4u), p0);
-                                        inj_acc0 = _mm_add_ps(inj_acc0, p0);
-                                    }
+                                    const __m512 v0 = _mm512_loadu_ps(n0 + i);
+                                    a00 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(b0 + i), a00);
+                                    a01 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(b1 + i), a01);
+                                    a02 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(b2 + i), a02);
+                                    a03 = _mm512_fmadd_ps(v0, _mm512_loadu_ps(b3 + i), a03);
+                                }
+                                alignas(64) float l0[4][16];
+                                _mm512_store_ps(l0[0], a00); _mm512_store_ps(l0[1], a01);
+                                _mm512_store_ps(l0[2], a02); _mm512_store_ps(l0[3], a03);
+                                for (int col = 0; col < 4; ++col)
+                                {
+                                    float s0 = l0[col][0];
+                                    for (int l = 1; l < 16; ++l)
+                                        s0 += l0[col][l];
+                                    inj_acc0[col] += s0;
                                 }
                             }
                         }
                     }
                     if (do_fused_inject)
                     {
-                        _mm_storeu_ps(b.inject_out + static_cast<size_t>(row0) * 4u, inj_acc0);
+                        std::memcpy(b.inject_out + static_cast<size_t>(row0) * 4u, inj_acc0, 4u * sizeof(float));
                         if (live == 2)
-                            _mm_storeu_ps(b.inject_out + static_cast<size_t>(row0 + 1) * 4u, inj_acc1);
+                            std::memcpy(b.inject_out + static_cast<size_t>(row0 + 1) * 4u, inj_acc1, 4u * sizeof(float));
                     }
                 }
                 // Implicit barrier publishes q8_norm, norm_out, and fused FP32 inject_out.
@@ -2142,7 +2140,6 @@ namespace llaminar2
             CPUNativeQuantisedGemmKernel *inject_native_ = nullptr;
             const float *inject_fp32_w_ = nullptr;
             bool inject_fused_brgemm_ = false;
-            std::vector<float> inject_w_t_;
             bool down_transpose_b_ = false;
             bool up_transpose_b_ = false;
             bool inject_transpose_b_ = false;
@@ -2480,9 +2477,12 @@ namespace llaminar2
         {
             return false;
         }
-        // In Auto mode, enable for multi-row prefill buckets >= 64 rows where halving HC
-        // compute far outweighs row-slice collective setup.
-        if (mode == Qwen4ExpSequenceParallelHCMode::Auto && cfg.bucket_rows < 64)
+        // In Auto mode, enable only for same-node zero-copy shared-memory TP
+        // with multi-row prefill buckets >= 64 rows. Over cross-host TCP, splitting
+        // one AllReduce into ReduceScatter + AllGather doubles network RTTs for
+        // tiny HC compute savings.
+        if (mode == Qwen4ExpSequenceParallelHCMode::Auto &&
+            (cfg.bucket_rows < 64 || !cfg.tp_ctx->hasFastInTeamShmemAllgather()))
             return false;
         if (cfg.bucket_rows < 2)
             return false;
@@ -3078,21 +3078,25 @@ namespace llaminar2
                                     qwen4exp::cpu_detail::normalizeBranch(
                                         H, query_eps, q_src, query_gain + static_cast<size_t>(br) * h, tile_qnorm, 16);
 
-                                    for (int lane = 0; lane < 256; lane += 16)
-                                        _mm512_store_ps(partial + lane, _mm512_setzero_ps());
+                                    __m512 acc[16];
+                                    for (int j = 0; j < 16; ++j)
+                                        acc[j] = _mm512_setzero_ps();
                                     for (int seg = 0; seg < H; seg += 256)
                                     {
-                                        for (int lane = 0; lane < 256; lane += 16)
+                                        for (int j = 0; j < 16; ++j)
                                         {
-                                            _mm512_store_ps(
-                                                partial + lane,
-                                                _mm512_fmadd_ps(
-                                                    _mm512_loadu_ps(k_row + seg + lane),
-                                                    _mm512_load_ps(tile_qnorm + seg + lane),
-                                                    _mm512_load_ps(partial + lane)));
+                                            acc[j] = _mm512_fmadd_ps(
+                                                _mm512_loadu_ps(k_row + seg + j * 16),
+                                                _mm512_load_ps(tile_qnorm + seg + j * 16),
+                                                acc[j]);
                                         }
                                     }
-                                    for (int stride = 128; stride > 0; stride /= 2)
+                                    // Exact 0-ULP pairwise tree reduction matching stride = 128, 64, 32, 16, 8, 4, 2, 1.
+                                    for (int j = 0; j < 8; ++j) acc[j] = _mm512_add_ps(acc[j], acc[j + 8]);
+                                    for (int j = 0; j < 4; ++j) acc[j] = _mm512_add_ps(acc[j], acc[j + 4]);
+                                    for (int j = 0; j < 2; ++j) acc[j] = _mm512_add_ps(acc[j], acc[j + 2]);
+                                    _mm512_store_ps(partial, _mm512_add_ps(acc[0], acc[1]));
+                                    for (int stride = 8; stride > 0; stride /= 2)
                                         for (int lane = 0; lane < stride; ++lane)
                                             partial[lane] += partial[lane + stride];
                                     const float similarity = partial[0] / sqrt_h;
@@ -3258,7 +3262,8 @@ namespace llaminar2
         {
             return false;
         }
-        if (mode == Qwen4ExpSequenceParallelHCMode::Auto && cfg.bucket_rows < 64)
+        if (mode == Qwen4ExpSequenceParallelHCMode::Auto &&
+            (cfg.bucket_rows < 64 || !cfg.tp_ctx->hasFastInTeamShmemAllgather()))
             return false;
         if (cfg.bucket_rows < 2)
             return false;

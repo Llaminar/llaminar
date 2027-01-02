@@ -188,11 +188,34 @@ namespace llaminar2::cpu::native_quantised::avx512_cache_plan
         };
     }
 
-    /** @brief Host-cached L2 task row band for AVX-512 OpenMP prefill scheduling. */
-    [[nodiscard]] inline int chooseCodebookL2TaskBandAVX512(int k_blocks) noexcept
+    /** @brief Dual-distance L2 (T1) + L1 (T0) cold-DRAM panel-unpack prefetch lookahead (in K blocks). */
+    struct PanelStreamPrefetchAVX512
     {
-        return computeAVX512CacheTilingPlan(
-            detectedCacheSizesAVX512(), k_blocks, false, false, isAVX512SmtContended()).l2_task_band_rows;
+        int l2_blocks = 0; ///< Far-horizon `_MM_HINT_T1` lookahead into private L2 (0 = disabled on tiny L2)
+        int l1_blocks = 3; ///< Near-horizon `_MM_HINT_T0` lookahead into L1d
+    };
+
+    /**
+     * @brief Compute cache-adaptive dual-distance L2 (`T1`) + L1 (`T0`) lookahead for cold-DRAM
+     *        weight panel unpacking (e.g., high-entropy MoE experts and multi-token verifiers).
+     *
+     * On large-L2 server cores (>= 1.5 MiB effective L2, e.g. Emerald/Sapphire/Granite Rapids),
+     * targets +24 blocks (`T1`, ~14 KiB into L2) + +6 blocks (`T0`, ~3.5 KiB into L1d), hiding
+     * full DDR5 miss latency (~90 ns) during compact/dual-scale unpacking. Scales down smoothly
+     * on medium (768 KiB..1.5 MiB -> +12/+4) and small (<= 512 KiB -> 0/+3) L2 caches.
+     */
+    [[nodiscard]] inline constexpr PanelStreamPrefetchAVX512 computePanelStreamPrefetchAVX512(
+        const DetectedCacheSizesAVX512 &cache,
+        bool smt_contended = false) noexcept
+    {
+        const size_t raw_l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{512u * 1024u};
+        const uint32_t active_smt = (smt_contended && cache.smt_threads > 1u) ? cache.smt_threads : 1u;
+        const size_t eff_l2 = std::max<size_t>(size_t{256u * 1024u}, raw_l2 / active_smt);
+        if (eff_l2 >= size_t{1536u * 1024u})
+            return {24, 6};
+        if (eff_l2 >= size_t{768u * 1024u})
+            return {12, 4};
+        return {0, 3};
     }
 
     /**
@@ -210,10 +233,20 @@ namespace llaminar2::cpu::native_quantised::avx512_cache_plan
             return false;
         if (((n_cols * sizeof(float)) & 63u) != 0u)
             return false;
-        const size_t out_bytes = static_cast<size_t>(rows) * n_cols * sizeof(float);
+        const auto &cache = detectedCacheSizesAVX512();
+        const size_t ldc_bytes = n_cols * sizeof(float);
+        const size_t out_bytes = static_cast<size_t>(rows) * ldc_bytes;
         const size_t thresh = computeAVX512CacheTilingPlan(
-            detectedCacheSizesAVX512(), 128, false, false, false).nt_store_threshold_bytes;
-        return out_bytes >= thresh;
+            cache, 128, false, false, false).nt_store_threshold_bytes;
+        if (out_bytes >= thresh)
+            return true;
+        // Wide power-of-2 / 4 KiB-multiple strides (e.g. attn_q_b N=32768 -> 128 KiB stride,
+        // matching 2 MiB 16-way L2 way size) collide all rows into a single L1d/L2 set and
+        // evict L2-resident prepacked activations when written with write-allocate stores.
+        const size_t eff_l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{512u * 1024u};
+        const size_t conflict_thresh = std::max<size_t>(size_t{8u * 1024u * 1024u}, eff_l2 * 8u);
+        return rows >= 64 && ldc_bytes >= size_t{65536u} && ((ldc_bytes & 4095u) == 0u) &&
+               out_bytes >= conflict_thresh;
     }
 
     /**
@@ -241,5 +274,123 @@ namespace llaminar2::cpu::native_quantised::avx512_cache_plan
     [[nodiscard]] inline int decodePrefetchBlocksAVX512(size_t block_stride) noexcept
     {
         return decodePrefetchBlocksAVX512(block_stride, detectedCacheSizesAVX512());
+    }
+
+    /**
+     * @brief Whether M=1 cold-DRAM weight streaming should target private L2 (`_MM_HINT_T1`)
+     *        rather than L1d (`_MM_HINT_T0`), gated by detected private L2 capacity (`>= 1.5 MiB`).
+     *
+     * On large-L2 server cores (e.g. Emerald Rapids / Sapphire Rapids 2 MiB L2), streaming
+     * `_MM_HINT_T1` ~8.5 KiB ahead avoids L1d fill-buffer contention and sustains full 4K-page
+     * DRAM read peak without polluting L1d activations/scales; on smaller L2 cores (<= 1 MiB)
+     * shorter `_MM_HINT_T0` lookahead avoids L2 contention.
+     */
+    [[nodiscard]] inline constexpr bool decodeStreamPrefetchT1AVX512(
+        const DetectedCacheSizesAVX512 &cache) noexcept
+    {
+        return cache.l2_bytes >= size_t{1536u * 1024u};
+    }
+
+    /** @brief Host-cached overload of decodeStreamPrefetchT1AVX512(cache). */
+    [[nodiscard]] inline bool decodeStreamPrefetchT1AVX512() noexcept
+    {
+        return decodeStreamPrefetchT1AVX512(detectedCacheSizesAVX512());
+    }
+
+    /**
+     * @brief Compute cache-adaptive L2 (`_MM_HINT_T1`) streaming prefetch lookahead (in K-blocks)
+     *        for M=1 cold-DRAM weight streams across all 22 NativeQuantised codebooks.
+     *
+     * Scales purely from detected private L2 capacity:
+     * - Large L2 (`>= 1.5 MiB`, e.g. Sapphire/Emerald/Granite Rapids 2 MiB L2): ~34 KiB ahead
+     *   (16 blocks for Q8_0 2176 B, 21 for Q6_K 1664 B, 30 for Q4_K 1152 B), matching peak
+     *   memory-level parallelism across 4 KiB page crossings while using < 2% of L2.
+     * - Medium L2 (`512 KiB .. < 1.5 MiB`, e.g. Skylake-X / Zen 4 / Ice Lake): ~8.5 KiB ahead.
+     * - Small L2 (`< 512 KiB`): ~3 KiB ahead via `_MM_HINT_T0`.
+     */
+    [[nodiscard]] inline constexpr int decodeStreamPrefetchBlocksAVX512(
+        size_t block_stride,
+        const DetectedCacheSizesAVX512 &cache) noexcept
+    {
+        const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
+        const size_t l2 = cache.l2_bytes > 0 ? cache.l2_bytes : size_t{512u * 1024u};
+        const size_t target_bytes = (l2 >= size_t{1536u * 1024u}) ? size_t{34816u}
+                                  : (l2 >= size_t{512u * 1024u})  ? size_t{8704u}
+                                                                  : size_t{3072u};
+        const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
+        return std::clamp(dist, 1, 32);
+    }
+
+    /** @brief Host-cached overload of decodeStreamPrefetchBlocksAVX512(block_stride, cache). */
+    [[nodiscard]] inline int decodeStreamPrefetchBlocksAVX512(size_t block_stride) noexcept
+    {
+        return decodeStreamPrefetchBlocksAVX512(block_stride, detectedCacheSizesAVX512());
+    }
+
+    /**
+     * @brief Compute cache-adaptive L1d (`_MM_HINT_T0`) staging prefetch lookahead (in K-blocks)
+     *        paired with `decodeStreamPrefetchBlocksAVX512` on large-L2 cores.
+     *
+     * Targets `~L1d / 11` bytes (clamped to `[2176, 6528]` B -> 1..4 blocks) so data staged
+     * into L2 by `T1` arrives in L1d just ahead of consumption without displacing activations.
+     */
+    [[nodiscard]] inline constexpr int decodeStreamL1PrefetchBlocksAVX512(
+        size_t block_stride,
+        const DetectedCacheSizesAVX512 &cache) noexcept
+    {
+        const size_t stride = (block_stride >= 256u) ? block_stride : size_t{256u};
+        const size_t l1 = cache.l1d_bytes > 0 ? cache.l1d_bytes : size_t{32u * 1024u};
+        const size_t target_bytes = std::clamp<size_t>(l1 / 11u, size_t{2176u}, size_t{6528u});
+        const int dist = static_cast<int>((target_bytes + stride / 2u) / stride);
+        return std::clamp(dist, 1, 4);
+    }
+
+    /** @brief Host-cached overload of decodeStreamL1PrefetchBlocksAVX512(block_stride, cache). */
+    [[nodiscard]] inline int decodeStreamL1PrefetchBlocksAVX512(size_t block_stride) noexcept
+    {
+        return decodeStreamL1PrefetchBlocksAVX512(block_stride, detectedCacheSizesAVX512());
+    }
+
+    /** @brief Resolve fixed-stride M=1 prefetch block pointer across current and next chunk. */
+    [[nodiscard]] inline const char *resolveFixedStreamPrefetchPtrAVX512(
+        const uint8_t *unit,
+        const uint8_t *next_chunk_base,
+        int kb,
+        int kb_end,
+        int blocks_per_row,
+        int dist,
+        size_t block_stride) noexcept
+    {
+        if (kb + dist < kb_end)
+            return reinterpret_cast<const char *>(unit + static_cast<size_t>(dist) * block_stride);
+        if (next_chunk_base != nullptr)
+        {
+            const int nkb = kb + dist - kb_end;
+            if (nkb >= 0 && nkb < blocks_per_row)
+                return reinterpret_cast<const char *>(next_chunk_base + static_cast<size_t>(nkb) * block_stride);
+        }
+        return nullptr;
+    }
+
+    /** @brief Resolve superblock-coded M=1 prefetch block pointer across current and next chunk. */
+    template <typename Geometry>
+    [[nodiscard]] inline const char *resolveSuperblockStreamPrefetchPtrAVX512(
+        const uint8_t *row_base,
+        const uint8_t *next_chunk_base,
+        const Geometry &geometry,
+        int kb,
+        int kb_end,
+        int blocks_per_row,
+        int dist) noexcept
+    {
+        if (kb + dist < kb_end)
+            return reinterpret_cast<const char *>(row_base + geometry.blockOffset(0, kb + dist));
+        if (next_chunk_base != nullptr)
+        {
+            const int nkb = kb + dist - kb_end;
+            if (nkb >= 0 && nkb < blocks_per_row)
+                return reinterpret_cast<const char *>(next_chunk_base + geometry.blockOffset(0, nkb));
+        }
+        return nullptr;
     }
 } // namespace llaminar2::cpu::native_quantised::avx512_cache_plan

@@ -28,6 +28,8 @@
 #include "MoEExpertComputeStage.h"
 #include "execution/moe/MoEOverlayHostRowWork.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "kernels/cpu/CPURetainedTeamBarrier.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUProjectionWorkspaceContract.h"
 #include "../../../backends/IWorkerGPUContext.h"
 #include "../../../execution/moe/MoEExpertWeightService.h"
@@ -2709,9 +2711,123 @@ namespace llaminar2
         return true;
     }
 
+    IComputeStage::CPURetainedTeamMode MoELocalExpertStage::cpuRetainedTeamMode() const noexcept
+    {
+        const bool one_row =
+            (params_.graph_row_capacity == 1u) ||
+            (params_.graph_row_capacity == 0u && params_.input_rows &&
+             params_.input_rows->row_capacity == 1u);
+        if (params_.device_id.is_gpu() || usesDeferredCompletion() ||
+            retained_cpu_compute_stage_ == nullptr || !one_row ||
+            params_.cpu_canonical_route_ticket_return ||
+            params_.cpu_joint_route_producer ||
+            params_.d_model <= 0 || params_.expert_intermediate <= 0 ||
+            params_.top_k <= 0 || params_.top_k > 16 ||
+            (params_.d_model % Q8_1Block::BLOCK_SIZE) != 0 ||
+            (params_.expert_intermediate % Q8_1Block::BLOCK_SIZE) != 0 ||
+            !cpu::native_quantised::CPUNativeQuantisedGemmKernel::supportsStandaloneMoEOneRowInTeam(
+                params_.d_model, params_.expert_intermediate, 1u))
+        {
+            return CPURetainedTeamMode::None;
+        }
+        bool checked_any = false;
+        bool looks_native = false;
+        const auto check_triple = [&](ITensorGemm *g, ITensorGemm *u, ITensorGemm *d) noexcept {
+            checked_any = true;
+            looks_native =
+                dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(g) != nullptr &&
+                dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(u) != nullptr &&
+                dynamic_cast<const cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(d) != nullptr;
+        };
+        if (params_.overlay_participant_residency)
+        {
+            if (auto lease = params_.overlay_participant_residency->acquireLatest();
+                lease && lease->containsModelLayer(params_.layer_idx))
+            {
+                const auto &layer = lease->layerForModelLayer(params_.layer_idx);
+                const size_t nexp = std::min(layer.resident_mask.size(), layer.experts.size());
+                for (size_t e = 0; e < nexp; ++e)
+                {
+                    if (layer.resident_mask[e] && layer.experts[e].gate())
+                    {
+                        check_triple(layer.experts[e].gate().get(), layer.experts[e].up().get(),
+                                     layer.experts[e].down().get());
+                        break;
+                    }
+                }
+            }
+        }
+        if (!checked_any && !params_.prepared_gate_gemm.empty() &&
+            params_.prepared_gate_gemm.size() == params_.prepared_up_gemm.size() &&
+            params_.prepared_gate_gemm.size() == params_.prepared_down_gemm.size())
+        {
+            for (size_t e = 0; e < params_.prepared_gate_gemm.size(); ++e)
+            {
+                if (params_.prepared_gate_gemm[e])
+                {
+                    check_triple(params_.prepared_gate_gemm[e], params_.prepared_up_gemm[e],
+                                 params_.prepared_down_gemm[e]);
+                    break;
+                }
+            }
+        }
+        if (!checked_any && params_.gate_exps && params_.up_exps && params_.down_exps)
+        {
+            checked_any = true;
+            looks_native =
+                native_quantised_formats::forQuantType(tensorTypeName(params_.gate_exps->native_type())) &&
+                native_quantised_formats::forQuantType(tensorTypeName(params_.up_exps->native_type())) &&
+                native_quantised_formats::forQuantType(tensorTypeName(params_.down_exps->native_type()));
+        }
+        if (!checked_any && params_.cpu_workspace_source.has_value())
+        {
+            checked_any = true;
+            looks_native =
+                native_quantised_formats::forQuantType(tensorTypeName(params_.cpu_workspace_source->gate)) &&
+                native_quantised_formats::forQuantType(tensorTypeName(params_.cpu_workspace_source->up)) &&
+                native_quantised_formats::forQuantType(tensorTypeName(params_.cpu_workspace_source->down));
+        }
+        // Admit layers with 0 resident local experts (pure empty pass-through) or verified native experts.
+        if (checked_any && !looks_native)
+            return CPURetainedTeamMode::None;
+        return CPURetainedTeamMode::CollectiveTeam;
+    }
+
     bool MoELocalExpertStage::execute(IDeviceContext *ctx)
     {
-        return executePacketOnCurrentThread(ctx);
+        if (!::llaminar::v2::inLexicalWorkshare())
+            return executePacketOnCurrentThread(ctx);
+        const int tid = omp_get_thread_num();
+        if (tid == 0)
+        {
+            retained_team_compute_stage_ = nullptr;
+            retained_team_signaled_ = false;
+            struct WorkerReleaseGuard
+            {
+                MoELocalExpertStage &self;
+                ~WorkerReleaseGuard()
+                {
+                    if (!self.retained_team_signaled_)
+                    {
+                        self.retained_team_compute_stage_ = nullptr;
+                        self.retained_team_signaled_ = true;
+                        cpu::retainedTeamBarrier();
+                    }
+                }
+            } release_guard{*this};
+            retained_team_stage_ok_ = executePacketOnCurrentThread(ctx);
+        }
+        else
+        {
+            cpu::retainedTeamBarrier();
+            if (retained_team_compute_stage_ != nullptr)
+            {
+                (void)retained_team_compute_stage_->execute(ctx);
+                cpu::retainedTeamBarrier();
+            }
+        }
+        cpu::retainedTeamBarrier();
+        return retained_team_stage_ok_;
     }
 
     bool MoELocalExpertStage::publishConcurrentManualFailure() noexcept
@@ -3816,6 +3932,17 @@ namespace llaminar2
                       std::to_string(deferred_replay->route_width)}});
             }
             pending_deferred_replay_ = deferred_replay;
+        }
+        else if (::llaminar::v2::inLexicalWorkshare())
+        {
+            retained_team_compute_stage_ = compute_stage;
+            retained_team_signaled_ = true;
+            cpu::retainedTeamBarrier();
+            const bool exec_ok = compute_stage->execute(ctx);
+            cpu::retainedTeamBarrier();
+            retained_team_compute_stage_ = nullptr;
+            if (!exec_ok)
+                return false;
         }
         else
         {

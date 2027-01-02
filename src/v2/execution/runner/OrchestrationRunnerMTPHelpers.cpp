@@ -42,7 +42,7 @@ namespace llaminar2
     std::string OrchestrationRunner::mtpDecodeHardFailureReason() const
     {
         const MTPRuntimeConfig mtp = activeMTPRequestConfig();
-        if (!mtp.enabled || !runner_)
+        if (!mtp.enabled || !runner_ || !runner_->mtpDecodeUnsupportedReason().empty())
             return {};
 
         if (!active_sampling_params_.is_greedy() &&
@@ -704,7 +704,9 @@ namespace llaminar2
         int accepted_speculative_prefix,
         bool budget_limited,
         bool rollback,
-        const MTPPublicationWitness &publication)
+        const MTPPublicationWitness &publication,
+        float observed_step_us,
+        float observed_serial_t0_us)
     {
         if (!mtp_depth_controller_)
         {
@@ -720,6 +722,8 @@ namespace llaminar2
             .rollback = rollback,
             .newly_emitted_tokens = publication.newlyEmittedTokens(),
             .publication = publication,
+            .observed_step_us = observed_step_us,
+            .observed_serial_t0_us = observed_serial_t0_us,
         };
         if (trace && mtp_stats_.verifier_runs == 1)
             publishCPUDepthTransactionTraceInitial(*mtp_depth_controller_,
@@ -3556,20 +3560,9 @@ namespace llaminar2
             !moe_overlay_inference_transaction_coordinator_ &&
             !moe_overlay_inference_transaction_follower_)
         {
-            if (traceChatGeneratedTokensEnabled())
-            {
-                LOG_INFO("[OrchestrationRunner/decodeStep] rank="
-                         << mpi_ctx_->rank()
-                         << " entering post-sampling coordinated fence");
-            }
-            mpi_ctx_->barrier();
-            if (traceChatGeneratedTokensEnabled())
-            {
-                LOG_INFO("[OrchestrationRunner/decodeStep] rank="
-                         << mpi_ctx_->rank()
-                         << " leaving post-sampling coordinated fence");
-            }
-
+            // The collective broadcast_int32 below already enforces strict MPI FIFO
+            // handoff of the root-sampled token to every worker; a preceding
+            // MPI_Barrier adds an entire extra cross-host RTT on every decode step.
             int32_t coordinated_token = static_cast<int32_t>(token);
             if (traceChatGeneratedTokensEnabled())
             {

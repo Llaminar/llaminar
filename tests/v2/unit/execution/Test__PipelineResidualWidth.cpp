@@ -5,6 +5,7 @@
  * No model or accelerator is needed: the authenticated tensor shape must keep
  * the 10240-column QFN trunk distinct from its 2560-column compute/embedding path.
  */
+#include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/local_execution/orchestrators/PipelineResidualWidth.h"
 #include "execution/prefix_cache/ResidualRowGeometry.h"
 #include <gtest/gtest.h>
@@ -106,3 +107,95 @@ TEST(PipelineResidualWidth, RejectsNarrowedResidualBoundaryBeforeAnyCopy)
     const std::array<std::size_t,2> huge{std::numeric_limits<std::size_t>::max(),10240};
     EXPECT_THROW((void)geometry.bytesForRows(huge,huge[0]),std::overflow_error);
 }
+
+/** @test Balanced CPU PP microbatching eliminates tiny tails and excess MoE weight reloads. */
+TEST(PipelineResidualWidth, BalancedCPUPPPrefillChunkSizingBalancesMoEChunks)
+{
+    const std::vector<int> buckets = {64, 128, 256, 384, 448, 512};
+
+    {
+        const int chunk = resolveBalancedCPUPPPrefillChunkRealTokens({20, 20}, buckets, 196);
+        EXPECT_EQ(chunk, 98);
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 196);
+        policy.fixed_chunk_real_tokens = chunk;
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks[0].real_count, 98);
+        EXPECT_EQ(schedule.chunks[1].real_count, 98);
+    }
+
+    {
+        const int chunk = resolveBalancedCPUPPPrefillChunkRealTokens({16, 24}, buckets, 581);
+        EXPECT_EQ(chunk, 194);
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 581);
+        policy.fixed_chunk_real_tokens = chunk;
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 3u);
+        EXPECT_EQ(schedule.chunks[0].real_count, 194);
+        EXPECT_EQ(schedule.chunks[1].real_count, 194);
+        EXPECT_EQ(schedule.chunks[2].real_count, 193);
+    }
+
+    EXPECT_EQ(resolveBalancedCPUPPPrefillChunkRealTokens({20, 20}, buckets, 96), 0);
+    EXPECT_EQ(resolveBalancedCPUPPPrefillChunkRealTokens({40}, buckets, 581), 0);
+    EXPECT_EQ(resolveBalancedCPUPPPrefillChunkRealTokens({36, 4}, buckets, 581), 0);
+    EXPECT_EQ(resolveBalancedCPUPPPrefillChunkRealTokens(
+        {20, 20}, exactPrefillGraphWidths(512), 581, PrefillChunkWidthPolicy::ExactRetained), 0);
+}
+
+/** @test Cross-host TCP CPU TP chunking avoids >2 MiB AllReduce zero-window stalls while leaving <=2 MiB untouched. */
+TEST(PipelineResidualWidth, CrossHostCPUTPPrefillChunkSizingStaysUnderTCPWindowCliff)
+{
+    const std::vector<int> buckets = {64, 128, 256, 384, 448, 512};
+
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(2048, buckets, 196), 0);
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(2048, buckets, 256), 0);
+
+    {
+        const int chunk = resolveCrossHostCPUTPPrefillChunkRealTokens(2048, buckets, 581);
+        EXPECT_EQ(chunk, 146);
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 581);
+        policy.fixed_chunk_real_tokens = chunk;
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 4u);
+        EXPECT_EQ(schedule.chunks[0].real_count, 146);
+        EXPECT_EQ(schedule.chunks[1].real_count, 146);
+        EXPECT_EQ(schedule.chunks[2].real_count, 146);
+        EXPECT_EQ(schedule.chunks[3].real_count, 143);
+    }
+
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(0, buckets, 581), 0);
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(
+        2048, exactPrefillGraphWidths(512), 581, PrefillChunkWidthPolicy::ExactRetained), 0);
+}
+
+/** @test Heterogeneous CPU PP stage compute weights prevent misclassifying compute-balanced splits (e.g. 5:1 on 4c:1c) as imbalanced. */
+TEST(PipelineResidualWidth, HeterogeneousCPUPPStageWeightsAndCrossHostTPWireWidth)
+{
+    const std::vector<int> buckets = {64, 128, 256, 384, 448, 512};
+
+    // Unweighted {5, 1} looks 5:1 imbalanced (returns 0), whereas with {4.0, 1.0} core weights
+    // the effective stage times are 5/4=1.25 vs 1/1=1.0 (balanced!) -> selects balanced microbatches.
+    EXPECT_EQ(resolveBalancedCPUPPPrefillChunkRealTokens({5, 1}, buckets, 480), 0);
+    const int hetero_chunk = resolveBalancedCPUPPPrefillChunkRealTokens(
+        {5, 1}, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, {4.0, 1.0});
+    EXPECT_GT(hetero_chunk, 0);
+    EXPECT_LT(hetero_chunk, 480);
+
+    // Cross-host TCP CPU TP: FP16 wire width (2 bytes/elem) halves wire bytes per token vs FP32,
+    // and active small-rank pipelined P2P transport skips unnecessary MoE chunk slicing (returns 0).
+    const int fp32_chunk = resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, sizeof(float), /*pipelined_p2p_transport=*/false);
+    const int fp16_chunk = resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, 2u, /*pipelined_p2p_transport=*/false);
+    EXPECT_GT(fp32_chunk, 0);
+    EXPECT_GT(fp16_chunk, fp32_chunk);
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, 2u, /*pipelined_p2p_transport=*/true), 0);
+    EXPECT_EQ(resolveCrossHostCPUTPPrefillChunkRealTokens(
+        4096, buckets, 480, PrefillChunkWidthPolicy::RetainedPadding, sizeof(float), /*pipelined_p2p_transport=*/true), 0);
+}
+

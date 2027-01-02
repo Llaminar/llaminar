@@ -804,6 +804,8 @@ namespace llaminar2
         bool isGraphCapturable() const override { return false; }
         /** @return true because ExpertOverlay local expert work is an explicit heterogeneous replay unit. */
         bool isManualGraphBoundary() const override { return true; }
+        /** @brief Run M=1 CPU native-quantised local expert decode inside a retained OpenMP team. */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
         /**
          * @brief Admit CPU work behind one mapped canonical-route ticket.
          *
@@ -1187,6 +1189,10 @@ namespace llaminar2
             cpu_current_batch_llep_transient_arrivals_;
         /** Exact durable epoch whose immutable bank supplies owner engines. */
         uint64_t cpu_current_batch_llep_parent_epoch_ = 0;
+        /** Retained-team worker rendezvous state for M=1 CPU decode. */
+        MoEExpertComputeStage *retained_team_compute_stage_ = nullptr;
+        bool retained_team_signaled_ = false;
+        bool retained_team_stage_ok_ = false;
     };
 
     /**

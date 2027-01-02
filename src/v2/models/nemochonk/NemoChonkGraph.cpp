@@ -12,19 +12,24 @@
 #include "../../backends/BackendManager.h"
 #include "../../backends/ExplicitGPUStream.h"
 #include "../../kernels/IKVCache.h"
+#include "../../kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../../transfer/TransferEngine.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
+#include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../execution/compute_stages/stages/LMHeadStage.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/compute_stages/stages/PooledKVBlockForward.h"
 #include "../../execution/compute_stages/stages/nemochonk/NemoChonkMegakernelStages.h"
+#include "../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../execution/mtp/MTPForwardConstruction.h"
 #include "../../execution/serving/CPUServingStateBank.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelContext.h"
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../loaders/WeightManager.h"
+#include "../../tensors/NativeQuantisedFormatInfo.h"
+#include "../../utils/DebugEnv.h"
 
 #include <algorithm>
 #include <cstring>
@@ -373,21 +378,25 @@ namespace llaminar2
         const std::int32_t *live_position = device.is_cpu() ? input.position_ids : nullptr;
         // Only prefill bucket / grouped MTP verifier graphs carry live row count in
         // sequence_lengths_device; M=1 decode carries total cached sequence length there.
+        // On CPU, dynamic stage hooks (updateDynamicParams / updateDynamicPositionIds /
+        // updatePrefillReplayParams) own exact per-replay past_len and row counts.
         const std::int32_t *live_rows_dev =
-            (total_tokens > 1 &&
+            (device.is_gpu() && total_tokens > 1 &&
              (input.execution_phase == ForwardExecutionPhase::Prefill ||
               input.execution_role == ForwardExecutionRole::GroupedMTPVerifier))
                 ? input.sequence_lengths_device
                 : nullptr;
         const int *seq_cached_ptr =
-            input.kv_cache ? input.kv_cache->deviceSequenceCachedTokenCountPtr(0) : nullptr;
+            (device.is_gpu() && input.kv_cache) ? input.kv_cache->deviceSequenceCachedTokenCountPtr(0) : nullptr;
         const std::int32_t *past_len_dev =
             live_position ? live_position
-            : seq_cached_ptr
-                ? seq_cached_ptr
-                : (input.position_ids_device
-                       ? static_cast<const std::int32_t *>(input.position_ids_device)
-                       : nullptr);
+            : (device.is_gpu()
+                ? (seq_cached_ptr
+                       ? seq_cached_ptr
+                       : (input.position_ids_device
+                              ? static_cast<const std::int32_t *>(input.position_ids_device)
+                              : nullptr))
+                : nullptr);
         const bool is_mtp_verifier = (input.execution_role == ForwardExecutionRole::GroupedMTPVerifier);
         // The requests of a serving step follow each other with equally many rows.
         const auto seats = input.servingSeats();
@@ -422,6 +431,31 @@ namespace llaminar2
         int mqa_ordinal = 0;
         const int first_layer = core_.config().pp_layer_offset;
         const int layer_count = core_.config().n_layers;
+        const auto cpu_storage_cache =
+            !device.is_gpu() ? core_.config().moe.cpu_expert_storage_cache : nullptr;
+        const CpuRoutedExpertAccessPhase cpu_access_phase =
+            is_mtp_verifier
+                ? CpuRoutedExpertAccessPhase::Verifier
+                : (input.execution_phase == ForwardExecutionPhase::Prefill
+                       ? CpuRoutedExpertAccessPhase::Prefill
+                       : CpuRoutedExpertAccessPhase::Decode);
+
+        // Precompute the next SSD-managed MoE layer for each layer (handling non-contiguous mixer-only layers).
+        std::vector<int> next_ssd_moe_layer(static_cast<std::size_t>(layer_count), -1);
+        if (cpu_storage_cache)
+        {
+            int next_l = -1;
+            for (int local_l = layer_count - 1; local_l >= 0; --local_l)
+            {
+                const int layer = first_layer + local_l;
+                next_ssd_moe_layer[static_cast<std::size_t>(local_l)] = next_l;
+                if (cfg.isMoELayer(static_cast<uint32_t>(layer)) &&
+                    cpu_storage_cache->managesLayer(layer))
+                {
+                    next_l = layer;
+                }
+            }
+        }
 
         for (int local_l = 0; local_l < layer_count; ++local_l)
         {
@@ -433,6 +467,37 @@ namespace llaminar2
             const bool is_gdp = cfg.isGDPLayer(ul);
             const bool is_moe = cfg.isMoELayer(ul);
             const bool has_ffn = cfg.hasFFN(ul);
+            const bool layer_cpu_ssd_moe =
+                is_moe && cpu_storage_cache && cpu_storage_cache->managesLayer(layer);
+            std::shared_ptr<cpu::nemochonk::CPUShortcutRouteHandoff> shortcut_handoff;
+            NemoChonkCPUShortcutPrefetchParams shortcut_prefetch_params{};
+            if (layer_cpu_ssd_moe)
+            {
+                TensorBase *router_tensor = findTensor(lp + "ffn_gate_inp.weight", nc.ffn.router);
+                TensorBase *router_bias_tensor = findTensor(lp + "exp_probs_b.bias", nc.ffn.router_bias);
+                if (router_tensor)
+                {
+                    cpu_storage_cache->registerScoreRoutedLayer(
+                        layer,
+                        router_tensor,
+                        router_bias_tensor,
+                        static_cast<int>(cfg.moe().top_k),
+                        /*use_sigmoid=*/true);
+                }
+                shortcut_handoff = std::make_shared<cpu::nemochonk::CPUShortcutRouteHandoff>();
+                shortcut_prefetch_params.storage_cache = cpu_storage_cache;
+                shortcut_prefetch_params.handoff = shortcut_handoff;
+                shortcut_prefetch_params.access_phase = cpu_access_phase;
+                shortcut_prefetch_params.router_w = makeMat(
+                    nc.ffn.router, lp + "ffn_gate_inp.weight",
+                    static_cast<int>(cfg.moe().expert_count), H);
+                shortcut_prefetch_params.router_bias = router_bias_tensor;
+                shortcut_prefetch_params.num_experts = static_cast<int>(cfg.moe().expert_count);
+                shortcut_prefetch_params.top_k = static_cast<int>(cfg.moe().top_k);
+                shortcut_prefetch_params.expert_scale = cfg.moe().weights_scale;
+                shortcut_prefetch_params.expert_norm = cfg.moe().weights_norm;
+                shortcut_prefetch_params.router_bias_on_logits = cfg.moe().router_bias_on_logits;
+            }
 
             // 1. Mixer megakernel (GDP or MQA+DSA) with fused previous-layer epilogue
             const std::string mixer_node = "nemochonk_L" + std::to_string(layer) +
@@ -488,10 +553,13 @@ namespace llaminar2
                 p.h_local = gdp_h_local;
                 p.d_k = static_cast<int>(cfg.gdp().key_head_dim);
                 p.d_v = static_cast<int>(cfg.gdp().value_head_dim);
+                p.batch_size = std::max(1, input.batch_size);
                 p.max_rows = total_tokens;
                 p.device_live_rows = live_rows_dev;
                 p.rms_eps = cfg.rmsNormEps();
                 p.decay_min = cfg.gdp().decay_min;
+                p.verifier_serial_mode = is_mtp_verifier;
+                p.cpu_shortcut_prefetch = shortcut_prefetch_params;
 
                 stageResidency(device).prepare(p);
 
@@ -544,12 +612,15 @@ namespace llaminar2
                 p.idx_dim = static_cast<int>(cfg.mqa().indexer_dim);
                 p.idx_top_k = static_cast<int>(cfg.mqa().indexer_top_k);
                 p.max_seq_len = core_.config().max_seq_len;
+                p.batch_size = std::max(1, input.batch_size);
                 p.max_rows = total_tokens;
                 p.past_len = past_len;
                 p.device_live_rows = live_rows_dev;
                 p.device_past_len = past_len_dev;
                 p.rms_eps = cfg.rmsNormEps();
                 p.ln_eps = cfg.mqa().layer_norm_eps;
+                p.verifier_serial_mode = is_mtp_verifier;
+                p.cpu_shortcut_prefetch = shortcut_prefetch_params;
 
                 stageResidency(device).prepare(p);
 
@@ -613,6 +684,7 @@ namespace llaminar2
             fp.num_experts = static_cast<int>(cfg.moe().expert_count);
             fp.top_k = static_cast<int>(cfg.moe().top_k);
             fp.expert_intermediate = static_cast<int>(cfg.moe().expert_intermediate);
+            fp.batch_size = std::max(1, input.batch_size);
             fp.max_rows = total_tokens;
             fp.device_live_rows = live_rows_dev;
             fp.rms_eps = cfg.rmsNormEps();
@@ -620,6 +692,7 @@ namespace llaminar2
             fp.expert_scale = cfg.moe().weights_scale;
             fp.expert_norm = cfg.moe().weights_norm;
             fp.router_bias_on_logits = cfg.moe().router_bias_on_logits;
+            fp.verifier_serial_mode = is_mtp_verifier;
 
             if (!is_moe)
             {
@@ -635,27 +708,37 @@ namespace llaminar2
                 fp.router_w = makeMat(nc.ffn.router, lp + "ffn_gate_inp.weight", fp.num_experts, H);
                 fp.router_bias = findTensor(lp + "exp_probs_b.bias", nc.ffn.router_bias);
                 fp.latent_down = makeMat(nc.ffn.latent_down, lp + "ffn_latent_down.weight", D_latent, H);
-                fp.routed_up_exps.resize(fp.num_experts);
-                fp.routed_down_exps.resize(fp.num_experts);
-                const auto *exp_reg = weight_mgr ? &weight_mgr->expertGemmRegistry() : nullptr;
-                for (int e = 0; e < fp.num_experts; ++e)
+                if (layer_cpu_ssd_moe)
                 {
-                    if (exp_reg)
+                    fp.cpu_expert_storage_cache = cpu_storage_cache;
+                    fp.cpu_shortcut_handoff = shortcut_handoff;
+                    fp.next_moe_layer_idx = next_ssd_moe_layer[static_cast<std::size_t>(local_l)];
+                    fp.cpu_access_phase = cpu_access_phase;
+                }
+                else
+                {
+                    fp.routed_up_exps.resize(fp.num_experts);
+                    fp.routed_down_exps.resize(fp.num_experts);
+                    const auto *exp_reg = weight_mgr ? &weight_mgr->expertGemmRegistry() : nullptr;
+                    for (int e = 0; e < fp.num_experts; ++e)
                     {
-                        fp.routed_up_exps[e].direct_engine =
-                            exp_reg->getEngine(device, layer, e, ExpertGemmRegistry::WeightRole::UP);
-                        fp.routed_down_exps[e].direct_engine =
-                            exp_reg->getEngine(device, layer, e, ExpertGemmRegistry::WeightRole::DOWN);
-                    }
-                    if (!fp.routed_up_exps[e].direct_engine)
-                    {
-                        const std::string up_slot = "moe_L" + std::to_string(layer) + "_up_e" + std::to_string(e);
-                        fp.routed_up_exps[e].prepared_ref = findPreparedRef(up_slot, device);
-                    }
-                    if (!fp.routed_down_exps[e].direct_engine)
-                    {
-                        const std::string dn_slot = "moe_L" + std::to_string(layer) + "_down_e" + std::to_string(e);
-                        fp.routed_down_exps[e].prepared_ref = findPreparedRef(dn_slot, device);
+                        if (exp_reg)
+                        {
+                            fp.routed_up_exps[e].direct_engine =
+                                exp_reg->getEngine(device, layer, e, ExpertGemmRegistry::WeightRole::UP);
+                            fp.routed_down_exps[e].direct_engine =
+                                exp_reg->getEngine(device, layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                        }
+                        if (!fp.routed_up_exps[e].direct_engine)
+                        {
+                            const std::string up_slot = "moe_L" + std::to_string(layer) + "_up_e" + std::to_string(e);
+                            fp.routed_up_exps[e].prepared_ref = findPreparedRef(up_slot, device);
+                        }
+                        if (!fp.routed_down_exps[e].direct_engine)
+                        {
+                            const std::string dn_slot = "moe_L" + std::to_string(layer) + "_down_e" + std::to_string(e);
+                            fp.routed_down_exps[e].prepared_ref = findPreparedRef(dn_slot, device);
+                        }
                     }
                 }
             }
@@ -723,10 +806,12 @@ namespace llaminar2
         hp.norm_w = core_.modelFinalNorm();
         hp.d_model = H;
         hp.d_latent = D_latent;
+        hp.batch_size = std::max(1, input.batch_size);
         hp.max_rows = total_tokens;
         hp.device_live_rows = live_rows_dev;
         hp.device_cached_tokens_mut = seq_cached_mut;
         hp.device_ring_head_mut = seq_ring_head_mut;
+        hp.cpu_kv_cache = !device.is_gpu() ? input.kv_cache : nullptr;
         hp.max_ctx = core_.config().max_seq_len;
         hp.rms_eps = cfg.rmsNormEps();
 
@@ -930,6 +1015,7 @@ namespace llaminar2
             mp.eh_proj = makeMat(weights.fc, lp + "nextn.eh_proj.weight", H, 2 * H);
             mp.d_model = H;
             mp.d_latent = D_latent;
+            mp.batch_size = std::max(1, input.batch_size);
             mp.max_rows = total_tokens;
             mp.device_live_rows = live_rows_dev;
             mp.rms_eps = cfg.rmsNormEps();
@@ -942,6 +1028,42 @@ namespace llaminar2
         // 3. blk.40 NoPE Sparse MQA + DSA megakernel (plain residual, slot mqa_mtp_ordinal)
         TensorBase *pre_exp_norm_w = findTensor(lp + "ffn_pre_exp_norm.weight", nullptr);
         const bool has_pre_exp_norm = (pre_exp_norm_w != nullptr);
+        const auto cpu_storage_cache =
+            !device.is_gpu() ? core_.config().moe.cpu_expert_storage_cache : nullptr;
+        const bool layer_cpu_ssd_moe =
+            !input.kv_cache_only && cpu_storage_cache && cpu_storage_cache->managesLayer(source_layer);
+        std::shared_ptr<cpu::nemochonk::CPUShortcutRouteHandoff> shortcut_handoff;
+        NemoChonkCPUShortcutPrefetchParams shortcut_prefetch_params{};
+        if (layer_cpu_ssd_moe)
+        {
+            TensorBase *router_tensor = findTensor(lp + "ffn_gate_inp.weight", weights.fa_block.moe_gate);
+            TensorBase *router_bias_tensor = findTensor(lp + "exp_probs_b.bias", nullptr);
+            if (router_tensor)
+            {
+                cpu_storage_cache->registerScoreRoutedLayer(
+                    source_layer,
+                    router_tensor,
+                    router_bias_tensor,
+                    static_cast<int>(cfg.moe().top_k),
+                    /*use_sigmoid=*/true);
+            }
+            if (has_pre_exp_norm)
+            {
+                shortcut_handoff = std::make_shared<cpu::nemochonk::CPUShortcutRouteHandoff>();
+                shortcut_prefetch_params.storage_cache = cpu_storage_cache;
+                shortcut_prefetch_params.handoff = shortcut_handoff;
+                shortcut_prefetch_params.access_phase = CpuRoutedExpertAccessPhase::Decode;
+                shortcut_prefetch_params.router_w = makeMat(
+                    weights.fa_block.moe_gate, lp + "ffn_gate_inp.weight",
+                    static_cast<int>(cfg.moe().expert_count), H);
+                shortcut_prefetch_params.router_bias = router_bias_tensor;
+                shortcut_prefetch_params.num_experts = static_cast<int>(cfg.moe().expert_count);
+                shortcut_prefetch_params.top_k = static_cast<int>(cfg.moe().top_k);
+                shortcut_prefetch_params.expert_scale = cfg.moe().weights_scale;
+                shortcut_prefetch_params.expert_norm = cfg.moe().weights_norm;
+                shortcut_prefetch_params.router_bias_on_logits = cfg.moe().router_bias_on_logits;
+            }
+        }
         {
             NemoChonkMQADSAMegakernelStage::Params p;
             p.layer_idx = source_layer;
@@ -988,14 +1110,17 @@ namespace llaminar2
             p.idx_dim = static_cast<int>(cfg.mqa().indexer_dim);
             p.idx_top_k = static_cast<int>(cfg.mqa().indexer_top_k);
             p.max_seq_len = core_.config().max_seq_len;
+            p.batch_size = std::max(1, input.batch_size);
             p.max_rows = total_tokens;
             p.past_len = past_len;
             p.device_live_rows = live_rows_dev;
             p.device_past_len = past_len_dev;
             p.device_cached_tokens_mut = mtp_kv_cached_mut;
             p.device_ring_head_mut = mtp_kv_ring_head_mut;
+            p.cpu_kv_cache = !device.is_gpu() ? input.kv_cache : nullptr;
             p.rms_eps = cfg.rmsNormEps();
             p.ln_eps = cfg.mqa().layer_norm_eps;
+            p.cpu_shortcut_prefetch = shortcut_prefetch_params;
 
             const std::string mqa_node = prefix + "mqa_dsa";
             stageResidency(device).prepare(p);
@@ -1048,6 +1173,7 @@ namespace llaminar2
             fp.num_experts = static_cast<int>(cfg.moe().expert_count);
             fp.top_k = static_cast<int>(cfg.moe().top_k);
             fp.expert_intermediate = static_cast<int>(cfg.moe().expert_intermediate);
+            fp.batch_size = std::max(1, input.batch_size);
             fp.max_rows = total_tokens;
             fp.rms_eps = cfg.rmsNormEps();
             fp.relu_clamp = cfg.moe().relu_clamp;
@@ -1061,22 +1187,32 @@ namespace llaminar2
             fp.router_w = makeMat(weights.fa_block.moe_gate, lp + "ffn_gate_inp.weight", fp.num_experts, H);
             fp.router_bias = findTensor(lp + "exp_probs_b.bias", nullptr);
             fp.latent_down = makeMat(nullptr, lp + "ffn_latent_down.weight", D_latent, H);
-            fp.routed_up_exps.resize(fp.num_experts);
-            fp.routed_down_exps.resize(fp.num_experts);
-            const auto *exp_reg = weight_mgr ? &weight_mgr->expertGemmRegistry() : nullptr;
-            for (int e = 0; e < fp.num_experts; ++e)
+            if (layer_cpu_ssd_moe)
             {
-                if (exp_reg)
+                fp.cpu_expert_storage_cache = cpu_storage_cache;
+                fp.cpu_shortcut_handoff = shortcut_handoff;
+                fp.next_moe_layer_idx = -1;
+                fp.cpu_access_phase = CpuRoutedExpertAccessPhase::Decode;
+            }
+            else
+            {
+                fp.routed_up_exps.resize(fp.num_experts);
+                fp.routed_down_exps.resize(fp.num_experts);
+                const auto *exp_reg = weight_mgr ? &weight_mgr->expertGemmRegistry() : nullptr;
+                for (int e = 0; e < fp.num_experts; ++e)
                 {
-                    fp.routed_up_exps[e].direct_engine =
-                        exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
-                    fp.routed_down_exps[e].direct_engine =
-                        exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                    if (exp_reg)
+                    {
+                        fp.routed_up_exps[e].direct_engine =
+                            exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::UP);
+                        fp.routed_down_exps[e].direct_engine =
+                            exp_reg->getEngine(device, source_layer, e, ExpertGemmRegistry::WeightRole::DOWN);
+                    }
+                    if (!fp.routed_up_exps[e].direct_engine)
+                        fp.routed_up_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_up_e" + std::to_string(e), device);
+                    if (!fp.routed_down_exps[e].direct_engine)
+                        fp.routed_down_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_down_e" + std::to_string(e), device);
                 }
-                if (!fp.routed_up_exps[e].direct_engine)
-                    fp.routed_up_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_up_e" + std::to_string(e), device);
-                if (!fp.routed_down_exps[e].direct_engine)
-                    fp.routed_down_exps[e].prepared_ref = findPreparedRef("moe_L" + std::to_string(source_layer) + "_down_e" + std::to_string(e), device);
             }
 
             const std::string ffn_node = prefix + "moe";
@@ -1125,6 +1261,7 @@ namespace llaminar2
             hp.norm_w = findTensor(lp + "nextn.shared_head_norm.weight", weights.final_norm);
             hp.d_model = H;
             hp.d_latent = D_latent;
+            hp.batch_size = std::max(1, input.batch_size);
             hp.max_rows = total_tokens;
             hp.rms_eps = cfg.rmsNormEps();
             stageResidency(device).prepare(hp);
@@ -1187,6 +1324,56 @@ namespace llaminar2
                 mtp_final_projection.serial_equivalent_partition_width,
                 nullptr);
 
+        std::optional<LMHeadStage::CPUShadowScreenConfig> cpu_shadow_cfg;
+        bool cpu_terminal_allgather_fused = false;
+        const char *cpu_shadow_env = DebugEnv::envValue("LLAMINAR_CPU_MTP_LM_HEAD_SHADOW");
+        const bool cpu_shadow_enabled = !cpu_shadow_env || !DebugEnv::isFalseyEnvValue(cpu_shadow_env);
+        if (!device.is_gpu() &&
+            !core_.config().paged_serving_state &&
+            input.cpu_greedy_shadow_argmax &&
+            cpu_shadow_enabled &&
+            total_tokens == 1 &&
+            !live_rows_dev &&
+            output.hidden != nullptr && output.hidden->native_type() == TensorType::FP32 &&
+            output.logits != nullptr && output.logits->native_type() == TensorType::FP32 &&
+            mtp_final_projection.serial_equivalent_partition_width == 0 &&
+            mtp_final_projection.lm_head_vocab_size >= 4096 &&
+            mtp_final_projection.lm_head_weight != nullptr &&
+            core_.preparedWeightStore() != nullptr &&
+            lm_prepared_ref.has_value() &&
+            core_.preparedWeightStore()->contains(*lm_prepared_ref) &&
+            native_quantised_formats::forQuantType(
+                tensorTypeName(mtp_final_projection.lm_head_weight->native_type())) != nullptr)
+        {
+            auto *native_lm_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(
+                core_.preparedWeightStore()->gemmKernel(*lm_prepared_ref));
+            const auto shadow_slab =
+                native_lm_kernel
+                    ? cpu::lm_head_shadow::getOrBuildCPULMHeadShadowSlab(native_lm_kernel->packedWeights())
+                    : nullptr;
+            if (shadow_slab && shadow_slab->valid())
+            {
+                const bool use_col_tp =
+                    mtp_logits_collective != MTPTerminalLogitsCollective::None &&
+                    core_.config().tp_ctx != nullptr &&
+                    core_.config().tp_ctx->degree() > 1;
+                LMHeadStage::CPUShadowScreenConfig scfg{};
+                scfg.mode = static_cast<std::uint8_t>(cpu::lm_head_shadow::CPULMHeadShadowMode::ExactCertified);
+                scfg.vocab_offset = use_col_tp ? (core_.config().tp_device_idx * core_.config().vocab_local) : 0;
+                scfg.full_vocab = core_.config().vocab_size;
+                scfg.refine_top_k = 64;
+                scfg.compact_producer_tag = cpu::lm_head_shadow::CPULMHeadShadowCompactResult::kProducerMTP0;
+                if (use_col_tp && output.gathered_logits)
+                {
+                    scfg.gathered_logits = output.gathered_logits;
+                    scfg.gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+                    scfg.tp_ctx = core_.config().tp_ctx;
+                    cpu_terminal_allgather_fused = true;
+                }
+                cpu_shadow_cfg = std::move(scfg);
+            }
+        }
+
         auto makeLMParams = [&](std::optional<LMHeadStage::FusedShardLocalArgmax> fused_cfg) {
             return LMHeadStage::Params{
                 .device_id = device,
@@ -1201,6 +1388,7 @@ namespace llaminar2
                 .use_prefill_replay_row_offset = false,
                 .compute_all_positions = true,
                 .fused_shard_local_argmax = std::move(fused_cfg),
+                .cpu_shadow_screen = cpu_shadow_cfg,
                 .lm_head_shadow_screen_policy = core_.config().lm_head_shadow_screen_policy,
                 .input_buffer_id = BufferId::MTP_HIDDEN,
                 .output_buffer_id = BufferId::MTP_LOGITS,
@@ -1274,18 +1462,20 @@ namespace llaminar2
             terminal_dep = shard_stage_name;
         }
 
-        const std::string terminal_node = core_.addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
-            .collective = mtp_logits_collective,
-            .local_logits = output.logits,
-            .full_logits = output.gathered_logits,
-            .rows = DeviceRowRange::fullyActive(total_tokens),
-            .input_id = BufferId::MTP_LOGITS,
-            .output_id = BufferId::MTP_LOGITS_GATHERED,
-            .device = device,
-            .stage_name = prefix + "lm_head_allgather",
-            .compact_shard_argmax = use_compact_shard_argmax,
-            .compact_shard_argmax_top2 = use_fused_lm_head_argmax && device.is_cuda(),
-        });
+        const std::string terminal_node = cpu_terminal_allgather_fused
+            ? terminal_dep
+            : core_.addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
+                .collective = mtp_logits_collective,
+                .local_logits = output.logits,
+                .full_logits = output.gathered_logits,
+                .rows = DeviceRowRange::fullyActive(total_tokens),
+                .input_id = BufferId::MTP_LOGITS,
+                .output_id = BufferId::MTP_LOGITS_GATHERED,
+                .device = device,
+                .stage_name = prefix + "lm_head_allgather",
+                .compact_shard_argmax = use_compact_shard_argmax,
+                .compact_shard_argmax_top2 = use_fused_lm_head_argmax && device.is_cuda(),
+            });
         core_.sealInferenceTransactionGraph(graph, terminal_node);
         return graph;
     }

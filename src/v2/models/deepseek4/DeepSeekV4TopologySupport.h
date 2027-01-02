@@ -2,13 +2,15 @@
  * @file DeepSeekV4TopologySupport.h
  * @brief The DeepSeek-V4 dense-topology admission contract and its diagnostics.
  *
- * DeepSeekV4Graph owns a full-depth layer interval. DenseCUDADomain checks
- * the multi-participant text continuation; other ExpertOverlay layouts must
+ * DeepSeekV4Graph supports both full-depth and pipeline-sliced layer intervals
+ * over the hc * H Hyper-Connections residual trunk. DenseCUDADomain checks the
+ * rank-local CUDA multi-participant continuation, and DenseCPUDomain checks the
+ * multi-rank NODE_LOCAL/GLOBAL CPU continuation; other ExpertOverlay layouts
  * retain a single dense continuation, base-model and shared-expert owner.
- * No pipeline stage set splits the original main layers.
  *
  * Routed experts are not dense work: additional ExpertOverlay tiers may have
- * any number of participants (for example a CPU tier over two NUMA endpoints).
+ * any number of participants (for example a CPU tier over remote hosts or
+ * NUMA endpoints).
  *
  * Multi-device MoE requests are canonicalized into a single-domain
  * ExpertOverlay before TP/PP validation, which retires the simple selectors
@@ -22,7 +24,7 @@ namespace llaminar2::deepseek4
 {
 /** @brief Admission diagnostic for a dense request without the original bound native source/domain. */
 inline constexpr const char *kDenseTensorParallelDomainRequired =
-    "DeepSeek V4: dense tensor parallelism requires an original model directory and a bound rank-local CUDA continuation";
+    "DeepSeek V4: dense tensor parallelism requires an original model directory and a bound rank-local CUDA or multi-rank CPU continuation";
 
 /** @brief Admission diagnostic for any pipeline split of the main layers. */
 inline constexpr const char *kPipelineParallelUnimplemented =

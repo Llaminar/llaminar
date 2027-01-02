@@ -96,7 +96,7 @@ namespace llaminar2
         /** @brief Optional CPU M=1 Q4_0 shadow-screened + shortlisted LMHead contract (Track 70/77 CPU symmetry). */
         struct CPUShadowScreenConfig
         {
-            std::uint8_t mode = 0; ///< Matches `cpu::lm_head_shadow::CPULMHeadShadowMode` (1=Shortlist, 2=Unrefined, 3=Exact).
+            std::uint8_t mode = 0; ///< Matches `cpu::lm_head_shadow::CPULMHeadShadowMode` (1=Shortlist, 2=Unrefined, 3=Exact, 4=NativeCompactArgmax).
             ITensor *gathered_logits = nullptr;      ///< Optional `[1, full_vocab]` gathered logits (`MTP_LOGITS_GATHERED`).
             BufferId gathered_logits_buffer_id = BufferId::MTP_LOGITS_GATHERED;
             int vocab_offset = 0;                    ///< Global vocabulary offset of this shard.
@@ -227,8 +227,10 @@ namespace llaminar2
             if (!params_.device_id.is_gpu())
             {
                 if (params_.cpu_shadow_screen.has_value() &&
-                    params_.cpu_shadow_screen->gathered_logits != nullptr &&
-                    params_.cpu_shadow_screen->tp_ctx != nullptr)
+                    params_.cpu_shadow_screen->mode != 0 &&
+                    params_.cpu_shadow_screen->tp_ctx != nullptr &&
+                    (params_.cpu_shadow_screen->gathered_logits != nullptr ||
+                     params_.cpu_shadow_screen->skip_dense_logits_write))
                     return true;
                 if (params_.cpu_verifier_compact_argmax.has_value() &&
                     params_.cpu_verifier_compact_argmax->tp_ctx != nullptr)

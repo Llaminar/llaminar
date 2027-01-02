@@ -434,6 +434,8 @@ namespace llaminar2
             std::vector<std::shared_ptr<ITensorGemm>> moe_owned_kernels;
             /** Original selected source triplets and native engines; never a whole-owner alias. */
             std::shared_ptr<const MoEOverlayParticipantResidencyRegistry::JointLayer> cpu_joint_layer;
+            /** Optional process-local RCU residency endpoint for direct CPU apportioned Global TP. */
+            std::shared_ptr<MoEOverlayParticipantResidency> cpu_apportioned_residency_endpoint;
             std::shared_ptr<void> moe_packed_gate_lifetime;
             std::shared_ptr<void> moe_packed_up_lifetime;
             std::shared_ptr<void> moe_packed_down_lifetime;
@@ -833,6 +835,8 @@ namespace llaminar2
             cpu_grouped_active_experts_.clear();
         }
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::MOE_EXPERT_FFN; }
         /**
@@ -1768,6 +1772,10 @@ namespace llaminar2
         /** @brief Residency generation currently certified by the bound tables. */
         uint64_t sparse_overlay_engine_binding_generation_ = 0;
         MoEOverlayParticipantBankLease cpu_joint_invocation_bank_; ///< One execute-scoped reader, never an idle bank cache.
+        MoEOverlayParticipantBankLease cpu_apportioned_retained_lease_; ///< Execute-scoped master-acquired lease for retained CPU waves.
+        uint64_t cpu_apportioned_residency_epoch_ = 0; ///< Last synchronized epoch for direct CPU apportioned Global TP.
+        void refreshCPUApportionedResidency(MoEOverlayParticipantBankLease &lease_out);
+        void clearCPUApportionedResidencyPointers() noexcept;
         const MoEOverlayParticipantLayerBank *cpu_joint_invocation_layer_ = nullptr; ///< Execute-scoped O(1) view into the leased layer bank.
         bool cpu_joint_invocation_layer_has_local_ = false; ///< Cached non-empty completeness proof for the bound immutable bank.
         bool cpu_joint_tables_dirty_ = false; ///< Whether legacy vector tables need clearing on release.
@@ -1939,6 +1947,29 @@ namespace llaminar2
          * @return Whether all routed projections and their original output publication completed.
          */
         bool executeSingleToken(IDeviceContext *ctx, MoEOverlayServicePhaseHint phase);
+
+        /**
+         * @brief Execute M=1 CPU canonical/sparse-overlay native-quantised MoE inside a retained OpenMP team.
+         */
+        bool executeCPUSparseOverlayOneRowInTeam(IDeviceContext *ctx);
+
+        struct RetainedOneRowSharedState
+        {
+            uint8_t mode = 0; ///< 0=fail, 1=empty_done, 2=run_native_plan, 3=collective_q8_then_plan
+            bool ok = false;
+            bool has_canonical_rows = false;
+            int num_active = 0;
+            size_t down_act_blocks = 0;
+            const void *plan_ptr = nullptr;
+            void *cpu_moe_kernel_ptr = nullptr;
+            float *packed_records = nullptr;
+            float *output = nullptr;
+            int expert_ids[16] = {};
+            int route_slots[16] = {};
+            float weights[16] = {};
+            float *down_ptrs[16] = {};
+        };
+        RetainedOneRowSharedState retained_one_row_state_{};
 
         /**
          * @brief Execute verifier-sized batches with grouped serial-row math.
@@ -2451,6 +2482,16 @@ namespace llaminar2
         void unbindWorkspace() override;
         bool hasWorkspace() const override;
         DeviceWorkspaceManager *getWorkspace() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                (!params_.force_decode_equivalent_verifier_prefill || params_.seq_len >= 2) &&
+                params_.input && params_.gate_w && params_.up_w && params_.down_w && params_.output &&
+                params_.seq_len >= 1)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
     private:
         Params params_;
@@ -2491,6 +2532,9 @@ namespace llaminar2
          */
         std::shared_ptr<FP32Tensor> owned_cpu_scratch_gate_;
         std::shared_ptr<FP32Tensor> owned_cpu_scratch_up_;
+        std::vector<Q8_1Block> shared_in_q8_;
+        std::vector<Q8_1Block> shared_act_q8_;
+        std::vector<int> shared_row_indices_;
         mutable int scratch_seq_len_ = 0;
         /**
          * @brief True once explicit preparation has populated grouped-decode state.
@@ -2716,6 +2760,15 @@ namespace llaminar2
         void unbindWorkspace() override;
         bool hasWorkspace() const override;
         DeviceWorkspaceManager *getWorkspace() const override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            if (!params_.device_id.is_gpu() &&
+                ownsGateArithmetic() &&
+                params_.input && params_.gate_inp && params_.shared_output)
+                return CPURetainedTeamMode::CollectiveTeam;
+            return CPURetainedTeamMode::None;
+        }
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
 
         /**
          * @return Immutable graph-local arithmetic authority selected during lowering.
@@ -2924,6 +2977,16 @@ namespace llaminar2
         {
             return "moe_canonical_route_reduce";
         }
+        /** @brief Run M=1 CPU canonical ordered route fold inside a retained OpenMP team. */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (params_.device_id.is_cpu() && params_.seq_len == 1 &&
+                    !params_.node_local_route_exchange &&
+                    !params_.gated_shared_residual &&
+                    !params_.node_local_shared_expert_output)
+                       ? CPURetainedTeamMode::CollectiveTeam
+                       : CPURetainedTeamMode::None;
+        }
         /** @return A sparse cohort peer is an active, graph-local publisher even for M1. */
         bool isCollectiveStage() const override
         {
@@ -3049,6 +3112,12 @@ namespace llaminar2
             pinned_route_evidence_views_;
         mutable std::unique_ptr<IMoEKernel> owned_moe_kernel_;
         mutable IMoEKernel *moe_kernel_ = nullptr;
+        bool retained_team_prep_ok_ = false;
+        bool retained_team_packed_ = false;
+        size_t retained_team_gathered_ = 0u;
+        const float *retained_team_route_rows_ = nullptr;
+        const float *retained_team_route_weights_ = nullptr;
+        float *retained_team_output_ = nullptr;
     };
 
     /**
@@ -3089,6 +3158,12 @@ namespace llaminar2
         std::string name() const override
         {
             return "moe_canonical_route_gather";
+        }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (params_.device_id.is_cpu() && params_.seq_len == 1)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
         }
         size_t estimatedFlops() const override { return 0u; }
         bool supportsBackend(ComputeBackendType backend) const override;
@@ -3143,6 +3218,12 @@ namespace llaminar2
         std::string name() const override
         {
             return "moe_canonical_output_broadcast";
+        }
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            return (params_.device_id.is_cpu() && params_.seq_len == 1)
+                       ? CPURetainedTeamMode::MasterSingle
+                       : CPURetainedTeamMode::None;
         }
         size_t estimatedFlops() const override { return 0u; }
         bool supportsBackend(ComputeBackendType backend) const override;

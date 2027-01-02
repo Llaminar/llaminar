@@ -108,6 +108,15 @@ namespace llaminar2
         TUNED, ///< Force tuned CPU-centric bootstrap defaults
     };
 
+    /**
+     * @brief Cross-node automatic model weight and PLE scattering policy
+     */
+    enum class ModelWeightScatterMode : std::uint8_t
+    {
+        Auto, ///< Automatically scatter missing GGUF/PLE files from rank 0 over MPI
+        Off,  ///< Require all model files to be pre-staged on every host
+    };
+
     // CollectiveBackendType is defined in CollectiveBackendType.h
 
     // =========================================================================
@@ -558,9 +567,10 @@ namespace llaminar2
         // Prefix Cache and MTP
         // =========================================================================
 
-        PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents. ///< Enabled bounded tiered prefix-state cache settings
+        PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents and bounded tiered prefix-state cache settings
         ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference; resolved only by final PMA admission.
-        MoERoutedExpertStoragePolicy moe_expert_storage_policy; ///< Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
+        MoERoutedExpertStoragePolicy moe_expert_storage_policy{
+            .mode = MoERoutedExpertStorageMode::Automatic}; ///< CPU routed-expert storage policy (auto: planner evaluates resident vs SSD).
         /**
          * @brief GGUF-selected dynamic MTP with an explicit serial opt-out.
          *
@@ -582,6 +592,13 @@ namespace llaminar2
 
         bool shard_weights = false;           ///< Enable weight sharding
         bool disable_weight_sharding = false; ///< Disable weight sharding (--no-shard-weights)
+
+        // =========================================================================
+        // Cross-Node Model File Scattering
+        // =========================================================================
+
+        ModelWeightScatterMode scatter_weights = ModelWeightScatterMode::Auto; ///< Auto-scatter missing GGUF/PLE files from rank 0 over MPI
+        std::string scatter_cache_dir;                                         ///< Optional local SSD cache directory for scattered files
 
         // =========================================================================
         // Heterogeneous Mode

@@ -1451,6 +1451,7 @@ namespace llaminar2
                     return local_name;
                 };
 
+                std::string first_local_tier_dispatch_node;
                 for (size_t tier_index = 0; tier_index < overlay_plan->routed_tiers.size(); ++tier_index)
                 {
                     const std::string rank_batch_entry = last_return_reduce;
@@ -1998,7 +1999,12 @@ namespace llaminar2
                                 dispatch_dependency);
                             distributed_rank_batch_dispatch_nodes.push_back(
                                 batch_dispatch_name);
-                            if (!rank_batch_entry.empty())
+                            const bool overlap_remote_dispatch_with_prior_local_tier =
+                                !device.is_gpu() && !dispatch_ticket_storage &&
+                                !rank_batch_entry.empty() &&
+                                !first_local_tier_dispatch_node.empty();
+                            if (!rank_batch_entry.empty() &&
+                                !overlap_remote_dispatch_with_prior_local_tier)
                             {
                                 graph.addDependency(
                                     batch_dispatch_name,
@@ -2088,6 +2094,15 @@ namespace llaminar2
                             graph.addDependency(
                                 batch_return_name,
                                 batch_dispatch_name);
+                            if (overlap_remote_dispatch_with_prior_local_tier)
+                            {
+                                graph.addDependency(
+                                    batch_return_name,
+                                    rank_batch_entry);
+                                graph.addDependency(
+                                    first_local_tier_dispatch_node,
+                                    batch_dispatch_name);
+                            }
                             rank_batch_lanes.push_back({
                                 .dispatch = batch_dispatch_name,
                                 .returned = batch_return_name,
@@ -2357,6 +2372,10 @@ namespace llaminar2
                                 graph.addDependency(
                                     sparse_dispatch_name,
                                     dispatch_predecessor);
+                            else if (!device.is_gpu() && !dispatch_ticket_storage &&
+                                     rank_batch_entry.empty() &&
+                                     first_local_tier_dispatch_node.empty())
+                                first_local_tier_dispatch_node = sparse_dispatch_name;
                             previous_dispatch_node = sparse_dispatch_name;
                             if (distributed_overlay ||
                                 source_participant == target_participant)

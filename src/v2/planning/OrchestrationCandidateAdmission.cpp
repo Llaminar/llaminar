@@ -216,9 +216,9 @@ namespace llaminar2
             if (retainsMTPGraphCapacity(candidate.config.mtp))
                 preparation->requireMTP();
         }
-        resolveModelCollectiveStartupPolicy(candidate.config, profile);
         resolveModelPlacementStartupPolicy(candidate.config, profile);
         const auto &inventory = candidate.membership.inventory();
+        resolveModelCollectiveStartupPolicy(candidate.config, profile, !inventory.hasAnyGPU());
         const auto &weight_load = preparation->weightLoadGeometry();
 
         ExecutionPlanBuilder builder;

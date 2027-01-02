@@ -27,6 +27,7 @@
 #include "../../../tensors/TensorKernels.h"
 #include "../../../utils/DebugEnv.h"
 #include "../../../utils/Logger.h"
+#include "../../../utils/OpenMPUtils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -727,6 +728,14 @@ namespace llaminar2
         clearKernelVerifierStateWorkspace();
     }
 
+    void ShortConv1dStage::prepareForRetainedTeam(IDeviceContext *)
+    {
+        if (cpuRetainedTeamMode() != CPURetainedTeamMode::CollectiveTeam)
+            return;
+        bindKernelWorkspace();
+        (void)ensureVerifierStateCaptureWorkspaceBound();
+    }
+
     bool ShortConv1dStage::execute(IDeviceContext *ctx)
     {
         if (!ensureContext(ctx, "ShortConv1dStage"))
@@ -745,10 +754,13 @@ namespace llaminar2
         }
 
         // Bind stage stream to kernel before execution
-        bindStageStream(params_.kernel);
-        bindKernelWorkspace();
-        if (!ensureVerifierStateCaptureWorkspaceBound())
-            return false;
+        if (!::llaminar::v2::inLexicalWorkshare())
+        {
+            bindStageStream(params_.kernel);
+            bindKernelWorkspace();
+            if (!ensureVerifierStateCaptureWorkspaceBound())
+                return false;
+        }
 
         auto *input_base = requireTensorBasePtr(params_.input, "input");
         auto *output_base = requireTensorBasePtr(params_.output, "output");
@@ -1001,7 +1013,9 @@ namespace llaminar2
         {
             const size_t first_pad = static_cast<size_t>(kernel_seq_len) * static_cast<size_t>(params_.channels);
             const size_t pad_count = static_cast<size_t>(params_.seq_len - kernel_seq_len) * static_cast<size_t>(params_.channels);
-            std::memset(output_data + first_pad, 0, pad_count * sizeof(float));
+            OMP_SINGLE([&]() {
+                std::memset(output_data + first_pad, 0, pad_count * sizeof(float));
+            });
         }
 
         LOG_TRACE("[ShortConv1dStage] Executed: seq_len=" << params_.seq_len

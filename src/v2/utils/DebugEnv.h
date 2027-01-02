@@ -706,7 +706,7 @@ namespace llaminar2
      *
      * Environment Variables:
      *   LLAMINAR_SNAPSHOT_TENSOR_DUMP      - Enable tensor dump to disk (default: 0)
-     *   LLAMINAR_SNAPSHOT_DUMP_DIR         - Output directory (default: "/tmp/llaminar_tensor_dumps")
+     *   LLAMINAR_SNAPSHOT_DUMP_DIR         - Output directory (default: "~/.llaminar/dumps/tensors")
      *   LLAMINAR_SNAPSHOT_DUMP_LAYERS      - Comma-separated layer indices to dump (default: "all")
      *                                        Examples: "21", "0,5,21", "all"
      *   LLAMINAR_SNAPSHOT_DUMP_STAGES      - Comma-separated stage names to dump (default: "all")
@@ -730,7 +730,7 @@ namespace llaminar2
     struct SnapshotConfig
     {
         bool tensor_dump_enabled = false;                    ///< Enable raw tensor dump to disk
-        std::string dump_dir = "/tmp/llaminar_tensor_dumps"; ///< Output directory for dumps
+        std::string dump_dir;                                ///< Output directory for dumps (default: ~/.llaminar/dumps/tensors)
         std::set<int> dump_layers;                           ///< Layer indices to dump (empty=all)
         std::set<std::string> dump_stages;                   ///< Stage names to dump (empty=all)
         int dump_rank = 0;                                   ///< MPI rank to dump (-1=all)
@@ -806,7 +806,7 @@ namespace llaminar2
      *
      * Environment Variables:
      * - LLAMINAR_STAGE_DUMP_ENABLED=1          Master enable for stage dumping
-     * - LLAMINAR_STAGE_DUMP_DIR=/path          Output directory (default: /tmp/llaminar_stage_dumps)
+     * - LLAMINAR_STAGE_DUMP_DIR=/path          Output directory (default: ~/.llaminar/dumps/stages)
      * - LLAMINAR_STAGE_DUMP_TYPES=GEMM,ATTENTION  Stage types to dump (default: all)
      * - LLAMINAR_STAGE_DUMP_NAMES=layer0_attention  Stage names to dump (default: all)
      * - LLAMINAR_STAGE_DUMP_LAYERS=0,1,5       Layer indices to dump (default: all)
@@ -854,7 +854,7 @@ namespace llaminar2
     struct StageDumpConfig
     {
         bool enabled = false;                               ///< Master enable for stage dumping
-        std::string dump_dir = "/tmp/llaminar_stage_dumps"; ///< Output directory
+        std::string dump_dir;                               ///< Output directory (default: ~/.llaminar/dumps/stages)
         std::set<std::string> dump_types;                   ///< Stage types to dump (empty=all)
         std::set<std::string> dump_names;                   ///< Stage names to dump (empty=all)
         std::set<int> dump_layers;                          ///< Layer indices to dump (empty=all)
@@ -1674,8 +1674,8 @@ namespace llaminar2
             /// Write machine-readable overlay profiling rows at timeline flush.
             /// (env: LLAMINAR_MOE_EP_PROFILE_CSV)
             bool profile_csv_enabled = false;
-            /// CSV output path. Truthy env values use this default; non-bool env values are paths.
-            std::string profile_csv_path = "/tmp/llaminar_moe_ep_profile.csv";
+            /// CSV output path. Truthy env values use ~/.llaminar/profiles/moe_ep_profile.csv; non-bool env values are paths.
+            std::string profile_csv_path;
         } moe_expert_overlay;
 
         bool tp_timing = false;                    ///< Enable TP forward timing breakdown (env: LLAMINAR_TP_TIMING)

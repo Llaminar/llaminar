@@ -1759,8 +1759,8 @@ namespace llaminar2
                         !std::equal(cohort->participants().begin(),cohort->participants().end(),row.shard_cohort->participants().begin()))
                         throw std::invalid_argument("CPU expert source layers changed original domain membership");
                 }
-                if(!cohort || domain.scope!=ExecutionDomainScope::NODE_LOCAL)
-                    throw std::invalid_argument("CPU joint serving requires positive original native fragments and NODE_LOCAL membership");
+                if(!cohort || (domain.scope!=ExecutionDomainScope::NODE_LOCAL && domain.scope!=ExecutionDomainScope::GLOBAL))
+                    throw std::invalid_argument("CPU joint serving requires positive original native fragments and NODE_LOCAL or GLOBAL membership");
                 std::vector<NativeCPUCollectiveProgram::Participant> members;
                 int original_node=-1;
                 for(const auto &member:cohort->participants()) {
@@ -1768,7 +1768,7 @@ namespace llaminar2
                         throw std::invalid_argument("CPU expert source contains foreign original rank");
                     const auto &rank=cluster_inventory_.ranks[static_cast<size_t>(member.world_rank)];
                     if(rank.rank!=member.world_rank || rank.cpu.numa_node!=member.address.numa_node ||
-                       (original_node>=0 && rank.node_id!=original_node))
+                       (domain.scope==ExecutionDomainScope::NODE_LOCAL && original_node>=0 && rank.node_id!=original_node))
                         throw std::invalid_argument("CPU expert source does not match original physical NODE_LOCAL/NUMA inventory");
                     original_node=rank.node_id;members.push_back({member.world_rank,member.address});
                 }

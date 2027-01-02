@@ -349,6 +349,7 @@ namespace llaminar2
             const StateResetContext &context) override;
 
         /** @brief Advance ring metadata after an externally managed append/replay. */
+        bool advanceExternalSequenceMetadata(int seq_idx, int added_tokens) override;
 
         // =====================================================================
         // Sharding (Tensor Parallelism) Accessors

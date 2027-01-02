@@ -409,6 +409,13 @@ enum class CompressedAccess : std::uint8_t
     Selected, ///< Indexer-selected entries (ratio 4).
 };
 
+/** @brief Setup-owned CPU attention arithmetic contract (mirrors CUDA Hopper BF16 serving vs FP32 verifier). */
+enum class DeepSeekV4AttentionArithmetic : std::uint8_t
+{
+    FixedFP32 = 0,              ///< 0-ULP cross-ISA / serial-row bit-exact FP32 control & verifier contract.
+    TileBF16WithFP32Totals = 1, ///< 3-ISA cache-adaptive tiled serving path (AMX BF16 / AVX-512 & AVX2 FMA + FP32 online softmax).
+};
+
 /**
  * @brief Sparse sink attention for one layer.
  * @details For query row p: keys are the raw kv of positions
@@ -458,6 +465,7 @@ struct SparseAttentionArgs
     const CPUPagedRows *pages = nullptr;     ///< CPU serving: the compressed kv of one request in its pages, instead of pool.
     unsigned tailTile = 0;                   ///< Joined prefill: attend only for the last rows from a multiple of this; 0 = every row.
     PieceSeat paged{};                       ///< As in CompressorPoolArgs. A layer without a pool has a seat for its raw window.
+    DeepSeekV4AttentionArithmetic arithmetic = DeepSeekV4AttentionArithmetic::FixedFP32; ///< Setup-owned CPU arithmetic contract.
 };
 
 /**

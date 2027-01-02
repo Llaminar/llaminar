@@ -28,7 +28,7 @@ namespace llaminar2::deepseek4
      */
     [[nodiscard]] inline DeepSeekV4PromptImageLayout graphPromptImageLayout(const GraphConfig &config)
     {
-        if (!config.deepseek_v4) return DeepSeekV4PromptImageLayout::None;
+        if (!config.deepseek_v4 || config.pp_layer_offset != 0) return DeepSeekV4PromptImageLayout::None;
         const int participants = config.tp_config ? config.tp_config->worldSize() : 1;
         return deepSeekV4PromptImageLayout(config.deepseek_v4->visionCapable(), participants,
             participants > 1 ? config.tp_config->promptEmbeddingPublication() : PromptEmbeddingPeerPublication::None);

@@ -325,6 +325,46 @@ class CompileShardTests(unittest.TestCase):
         self.assertEqual(kept_cpp, ["CMakeFiles/llaminar2_core.dir/a.cpp.o"])
         self.assertEqual(skip_cpp, ["CMakeFiles/llaminar2.dir/main.cpp.o"])
 
+    def test_filter_isolated_targets_defers_cpu_only_core_dependents(self):
+        from unittest.mock import patch
+
+        inputs_by_probe = {
+            "CMakeFiles/llaminar2_core.dir/a.cpp.o": "src/a.cpp\n",
+            "CMakeFiles/llaminar2.dir/Main.cpp.o": (
+                "src/Main.cpp\nlibllaminar2_core.so\nCMakeFiles/llaminar2_core.dir/a.cpp.o\n"
+            ),
+            "tests/v2/CMakeFiles/v2_test_amx.dir/t.cpp.o": (
+                "tests/t.cpp\nCMakeFiles/llaminar2_core.dir/a.cpp.o\n"
+            ),
+        }
+        with patch.object(shard_mod.subprocess, "check_output", side_effect=lambda cmd, **_: inputs_by_probe[cmd[-1]]):
+            kept, skipped = shard_mod.filter_isolated_targets(
+                Path("/unused"),
+                "cpp",
+                [
+                    "CMakeFiles/llaminar2_core.dir/a.cpp.o",
+                    "CMakeFiles/llaminar2.dir/Main.cpp.o",
+                    "tests/v2/CMakeFiles/v2_test_amx.dir/t.cpp.o",
+                ],
+            )
+        self.assertEqual(kept, ["CMakeFiles/llaminar2_core.dir/a.cpp.o"])
+        self.assertEqual(
+            skipped,
+            [
+                "CMakeFiles/llaminar2.dir/Main.cpp.o",
+                "tests/v2/CMakeFiles/v2_test_amx.dir/t.cpp.o",
+            ],
+        )
+        with patch.object(
+            shard_mod.subprocess,
+            "check_output",
+            return_value="src/Main.cpp\nlibllaminar2_core.so\n",
+        ):
+            with self.assertRaises(RuntimeError):
+                shard_mod.verify_shard_isolation(
+                    Path("/unused"), "cpp", ["CMakeFiles/llaminar2.dir/Main.cpp.o"]
+                )
+
     def test_resolve_object_source_path_resolves_tests_subdir_and_parent_segments(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

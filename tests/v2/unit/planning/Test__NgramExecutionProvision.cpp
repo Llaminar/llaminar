@@ -1214,3 +1214,106 @@ TEST(RetainedM1WorkspaceAdmission, OriginalTP4ContinuationPricesSealedWorkspace)
     }
 }
 #endif
+
+/** @test Cross-node CPU FixedHeadSharded + RAM admits exact half-head source ranges and round-trips over the admission wire. */
+TEST(NgramExecutionProvision, CPUFixedHeadShardedRAMAdmitsExactHalfRangesAndWireRoundTrips)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &profile = source.metadata().memoryProfile();
+    ASSERT_TRUE(profile.flash_next.has_value());
+    ASSERT_EQ(profile.flash_next->ple_heads, 16u);
+
+    ImmutableRowTablePolicy policy;
+    policy.storage = ImmutableRowStoragePreference::RAM;
+    policy.distribution = ImmutableRowTableDistribution::FixedHeadSharded;
+    EXPECT_TRUE(policy.isCPUFixedHeadSharded());
+    EXPECT_FALSE(policy.isGPUFixedHeadSharded());
+    EXPECT_NO_THROW(policy.validate());
+
+    std::size_t sum_native_bytes = 0;
+    for (int shard = 0; shard < 2; ++shard)
+    {
+        RankExecutionPlan plan;
+        plan.rank = shard;
+        plan.hostname = shard == 0 ? "amx-host-0" : "amx-host-1";
+        plan.primary_device = GlobalDeviceAddress::cpu(0, plan.hostname);
+        plan.first_layer = 0;
+        plan.last_layer = profile.mainLayerCount() - 1;
+        plan.has_embedding = true;
+        plan.has_lm_head = true;
+        plan.global_tp_domain_id = 0;
+        plan.global_tp_domain_size = 2;
+        plan.global_tp_rank_in_domain = shard;
+        plan.weight_shard.total_shards = 2;
+        plan.weight_shard.shard_index = shard;
+        plan.runtime.max_seq_len = 64;
+        plan.runtime.batch_size = 1;
+        plan.runtime.mtp.enabled = false;
+        plan.runtime.mtp.draft_tokens = 0;
+        plan.runtime.mtp.graph_capacity_draft_tokens = 0;
+        plan.runtime.ngram_table_policy = policy;
+
+        RankInventory inventory;
+        inventory.rank = shard;
+        inventory.hostname = plan.hostname;
+        inventory.cpu_worker_threads = 4;
+        inventory.cpu_cores = 4;
+        inventory.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+        inventory.cpu.memory_bytes = 64ull << 30;
+        inventory.cpu.free_memory_bytes = 60ull << 30;
+
+        auto configs = buildRankMemoryPlanInputs({
+            .model = profile,
+            .plan = plan,
+            .inventory = inventory,
+            .weight_load_geometry = std::nullopt,
+            .snapshot_capacity = std::nullopt,
+            .captured_prefill_buckets = std::nullopt});
+        ASSERT_EQ(configs.size(), 1u);
+        configs[0].activation_seq_len = 32;
+        EXPECT_EQ(configs[0].ngram_tp_topology, ImmutableRowTableTPTopology::HomogeneousFullMainGlobalCPU);
+
+        const auto frozen = MemoryPlanner::plan(profile, configs).physicalPlan();
+        ASSERT_TRUE(frozen.fits());
+        const std::vector<std::vector<DevicePlanConfig>> groups{configs};
+        const auto req = MemoryPlanner::immutableRowTableAdmissionRequest(
+            profile, policy, groups, {}, ImmutableRowTableHostPlacement::taskPolicy());
+        ASSERT_TRUE(req.has_value());
+
+        // Verify admission wire serialization & parsing on sender_rank == shard.
+        const auto frame = ImmutableRowTableAdmissionSendFrame::prepare(
+            std::span<const ImmutableRowTableAdmissionRequest>(&*req, 1u), shard, &profile);
+        const auto decoded = parseImmutableRowTableAdmissionRequests(frame.bytes(), shard, &profile);
+        ASSERT_EQ(decoded.size(), 1u);
+
+        const auto chosen = ImmutableRowTablePlacementPlanner::select(decoded.front(), frozen);
+        ASSERT_TRUE(chosen.placement->isCPUFixedHeadShard());
+        EXPECT_FALSE(chosen.placement->isFixedHeadShards());
+        EXPECT_TRUE(chosen.physical_plan.fits());
+        EXPECT_EQ(chosen.placement->lookupForConsumer({shard, DeviceId::cpu()}),
+                  ImmutableRowLookupExecution::FixedHeadShardCPU);
+
+        const auto coords = chosen.placement->cpuFixedHeadCoordinates();
+        EXPECT_EQ(coords.shard_index, shard);
+        EXPECT_EQ(coords.total_shards, 2);
+        EXPECT_EQ(coords.first_head, static_cast<std::size_t>(shard * 8));
+        EXPECT_EQ(coords.head_count, 8u);
+
+        const auto range = chosen.placement->cpuFixedHeadSourceRange();
+        const std::uint64_t expected_begin = shard == 0 ? 0 : profile.flash_next->ple_head_offsets[8];
+        const std::uint64_t expected_end = shard == 0
+            ? profile.flash_next->ple_head_offsets[8]
+            : profile.flash_next->ple_table_rows;
+        EXPECT_EQ(range.firstRow(), expected_begin);
+        EXPECT_EQ(range.rows(), expected_end - expected_begin);
+        sum_native_bytes += range.nativeBytes();
+
+        const auto *host_bom = chosen.physical_plan.find({shard, DeviceId::cpu()});
+        ASSERT_NE(host_bom, nullptr);
+        const auto expected_ram = ImmutableRowTable::physicalBytesForNativeExtent(
+            range.nativeBytes(), ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM));
+        EXPECT_EQ(host_bom->bytes(PhysicalMemoryOwner::ImmutableTableStorage), expected_ram);
+    }
+    EXPECT_EQ(sum_native_bytes, profile.flash_next->ple_table_native_bytes);
+}

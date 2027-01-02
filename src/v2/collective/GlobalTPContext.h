@@ -274,6 +274,10 @@ namespace llaminar2
         bool allreduce(TensorBase *tensor) override;
         bool allreduce(TensorBase *tensor, const std::string &stage_name, size_t count = 0) override;
         bool allreduceFloats(float *data, size_t count) override;
+        bool allreduceWithPrecision(TensorBase *tensor, const std::string &stage_name, size_t count,
+                                    const std::string &precision) override;
+        bool allreduceFloatsWithPrecision(float *data, size_t count,
+                                          const std::string &precision) override;
         bool broadcast(TensorBase *tensor, int source_index) override;
         bool allgather(const TensorBase *local_shard, TensorBase *global_tensor) override;
         bool allgatherFloats(const float *send_data, float *recv_data, size_t send_count) override;

@@ -158,7 +158,8 @@ namespace llaminar2
                 return participant.isGPU() && participant.device_type == backend;
             });
         }
-        if (domain->scope == ExecutionDomainScope::NODE_LOCAL &&
+        if ((domain->scope == ExecutionDomainScope::NODE_LOCAL ||
+             domain->scope == ExecutionDomainScope::GLOBAL) &&
             domain->world_ranks.size() == domain->participants.size())
         {
             return std::all_of(domain->participants.begin(), domain->participants.end(), [](const auto &participant) {

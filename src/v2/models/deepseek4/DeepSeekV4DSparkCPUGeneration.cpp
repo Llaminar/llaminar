@@ -64,14 +64,24 @@ const DeepSeekV4DrafterManifest &manifest(const std::shared_ptr<const DeepSeekV4
     return source->manifest();
 }
 
-/** @return The draft graph of this pair's method under one immutable proposal law. */
-ComputeGraph buildDraft(const std::shared_ptr<const DeepSeekV4PreparedDrafter> &sidecar, const FrozenModelWeightSet &target,
-    DSparkCPUTransactionWords &words, const std::int32_t *anchor, DSparkDraftHeadPolicy policy, const BufferArena &arena)
+/** @return The retained draft graph family of this pair's method under one immutable proposal law. */
+std::vector<ComputeGraph> buildDraftFamily(const std::shared_ptr<const DeepSeekV4PreparedDrafter> &sidecar,
+    const FrozenModelWeightSet &target, DSparkCPUTransactionWords &words, const std::int32_t *anchor,
+    DSparkCPUCausalStoppingControl *stopping, DSparkDraftHeadPolicy policy, const BufferArena &arena)
 {
     const auto *seed = policy.selection == DSparkDraftSelection::Greedy ? nullptr : &words.seed;
-    return manifest(sidecar).method() == DrafterMethod::LearnedNextN
-        ? buildNextNCPUStepGraph(sidecar, target, {&words.before, anchor, seed, &words.step}, policy, arena)
-        : DSparkCPUProposalGraph::build(sidecar, target, {&words.before, anchor, seed}, policy, arena);
+    std::vector<ComputeGraph> family;
+    if (manifest(sidecar).method() == DrafterMethod::LearnedNextN)
+    {
+        family.push_back(buildNextNCPUStepGraph(sidecar, target, {&words.before, anchor, seed, &words.step}, policy, arena));
+        return family;
+    }
+    const int rows = manifest(sidecar).blockSize();
+    family.reserve(static_cast<std::size_t>(rows));
+    for (int cap = 1; cap <= rows; ++cap)
+        family.push_back(DSparkCPUProposalGraph::build(
+            sidecar, target, {&words.before, anchor, seed, stopping}, policy, arena, cap));
+    return family;
 }
 
 /** @brief Invoke one prepared CPU graph; an execution failure is fatal, not an ordinary decode fallback. */
@@ -92,8 +102,8 @@ DSparkCPUGeneration::DSparkCPUGeneration(const DSparkCPUCanonicalStorage &storag
       target_(sealPrefill(original, sidecar), cache, storage.target()),
       state_(target_, {.owner = device_, .originalFrontier = &view_.transaction.before,
           .executedRows = &view_.transaction.evaluated, .acceptedRows = &view_.transaction.accepted}, sidecar),
-      greedyDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, DSparkDraftHeadPolicy::greedy(), arena_)),
-      compactDraft_(buildDraft(sidecar, targetWeights, view_.transaction, view_.response.anchor, authoredDraft, arena_)),
+      greedyDraftByCap_(buildDraftFamily(sidecar, targetWeights, view_.transaction, view_.response.anchor, &stoppingControl_, DSparkDraftHeadPolicy::greedy(), arena_)),
+      compactDraftByCap_(buildDraftFamily(sidecar, targetWeights, view_.transaction, view_.response.anchor, &stoppingControl_, authoredDraft, arena_)),
       storageCache_(original.config().moe.cpu_expert_storage_cache)
 {
     require(authoredDraft.selection == DSparkDraftSelection::Stochastic && authoredDraft.topK == storage.proposalSupport(),
@@ -105,8 +115,8 @@ void DSparkCPUGeneration::appendWorkspaceParticipants(std::vector<WorkspaceGraph
 {
     using W = WorkspaceGraphParticipantRole;
     for (const auto &leaf : target_.leaves()) family.push_back({.graph = &leaf, .role = W::GroupedVerifier});
-    family.push_back({.graph = &greedyDraft_, .role = W::Prefill});
-    family.push_back({.graph = &compactDraft_, .role = W::Prefill});
+    for (const auto &g : greedyDraftByCap_) family.push_back({.graph = &g, .role = W::Prefill});
+    for (const auto &g : compactDraftByCap_) family.push_back({.graph = &g, .role = W::Prefill});
     state_.appendWorkspaceParticipants(family);
 }
 
@@ -139,6 +149,8 @@ void DSparkCPUGeneration::reset() noexcept
     std::fill_n(view_.response.control, kDeviceGenerationControlCount, 0);
     *view_.response.anchor = -1;
     view_.transaction = {};
+    stoppingControl_ = {};
+    lastDraftActiveCap_ = 0;
     if (storageCache_)
         storageCache_->clearDraftHorizon();
 }
@@ -185,16 +197,21 @@ void DSparkCPUGeneration::recordCalibrationSample(int probedK, std::uint64_t dra
     const int dk = std::max(1, priceCalibrator_.kHigh - priceCalibrator_.kLow);
     if (method_ == DrafterMethod::DSparkBlock)
     {
-        // Block drafter pays the same fixed draft cost for every verified K >= 0.
-        const double draftAvg = 0.5 * (static_cast<double>(priceCalibrator_.draftHighNs) +
-                                       static_cast<double>(priceCalibrator_.draftLowNs));
+        // Track 113 K-aware pricing: terminal-layer trimming and causal head/Markov early stopping make
+        // draft cost increase gently with K (with k=0 skipping target_lm + markov_w2 when !storageCache_).
+        const double dLow = static_cast<double>(priceCalibrator_.draftLowNs);
+        const double dHigh = static_cast<double>(priceCalibrator_.draftHighNs);
+        const double dSlope = (dHigh > dLow) ? ((dHigh - dLow) / static_cast<double>(dk)) : 0.0;
         const double tHigh = static_cast<double>(priceCalibrator_.targetHighNs);
         const double tLow = static_cast<double>(priceCalibrator_.targetLowNs);
-        const double slope = (tHigh > tLow) ? ((tHigh - tLow) / static_cast<double>(dk)) : 0.0;
-        const double tZero = std::max(0.5 * tLow, tLow - slope * static_cast<double>(priceCalibrator_.kLow));
+        const double tSlope = (tHigh > tLow) ? ((tHigh - tLow) / static_cast<double>(dk)) : 0.0;
+        const double tZero = std::max(0.5 * tLow, tLow - tSlope * static_cast<double>(priceCalibrator_.kLow));
         for (int k = 0; k < RuntimePriceCalibrator::kEntries; ++k)
         {
-            const double total = draftAvg + tZero + slope * static_cast<double>(k);
+            const double dEst = (k == 0 && !storageCache_)
+                ? (0.78 * std::min(dLow, dHigh))
+                : std::max(std::min(dLow, dHigh), dLow + dSlope * static_cast<double>(k - priceCalibrator_.kLow));
+            const double total = dEst + tZero + tSlope * static_cast<double>(k);
             priceCalibrator_.table[static_cast<std::size_t>(k)] =
                 std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(total));
         }
@@ -253,7 +270,7 @@ DSparkVerificationDepth DSparkCPUGeneration::propose(DeviceGraphExecutor &execut
     DSparkVerificationDepthInput live, int capacity, int forcedDepth)
 {
     const auto &request = *active_;
-    auto &draft = request.draft == DSparkDraftSelection::Greedy ? greedyDraft_ : compactDraft_;
+    auto &draftByCap = request.draft == DSparkDraftSelection::Greedy ? greedyDraftByCap_ : compactDraftByCap_;
     const auto price = activePrice(request);
     const auto choose = [&](int available) {
         live.scheduledCap = available;
@@ -261,11 +278,36 @@ DSparkVerificationDepth DSparkCPUGeneration::propose(DeviceGraphExecutor &execut
     };
     if (method_ == DrafterMethod::DSparkBlock)
     {
-        execute(draft, executor, context);
+        if (forcedDepth == 0)
+        {
+            lastDraftActiveCap_ = 0;
+            return {0};
+        }
+        const int trimmedCap = (forcedDepth > 0)
+            ? std::min(forcedDepth, capacity)
+            : dsparkMaxFeasibleDepth(request.depth, capacity, price);
+        const int activeCap = std::clamp(trimmedCap, 1, blockRows_);
+        lastDraftActiveCap_ = activeCap;
+        // Enable exact causal ConfidenceCost early stopping before target_lm (j=0) and each markov_w2 hop (j>0).
+        // When SSD H-OPT storageCache_ is active, preserve full activeCap horizon lookahead for prefetching.
+        stoppingControl_.enabled =
+            (forcedDepth < 0 && request.depth == DSparkVerificationDepthMode::ConfidenceCost && !storageCache_);
+        stoppingControl_.liveCapacity = capacity;
+        stoppingControl_.price = price;
+        stoppingControl_.chosenDepth = -1;
+        execute(draftByCap[static_cast<std::size_t>(activeCap - 1)], executor, context);
         if (forcedDepth >= 0)
             return {std::min(forcedDepth, capacity)};
+        if (stoppingControl_.enabled)
+        {
+            if (stoppingControl_.chosenDepth >= 0)
+                return {stoppingControl_.chosenDepth};
+            if (stoppingControl_.chosenDepth == -2)
+                return {};
+        }
         return choose(capacity);
     }
+    auto &draft = draftByCap.front();
     const int limit = forcedDepth >= 0 ? std::min(forcedDepth, capacity) : capacity;
     DSparkVerificationDepth chosen;
     for (int step = 0; step < limit; ++step)
@@ -419,7 +461,9 @@ DSparkCPUWindowResult DSparkCPUGeneration::decode(DeviceGraphExecutor &executor,
         {
             const int availableDrafts =
                 (capacity > 0)
-                    ? (method_ == DrafterMethod::DSparkBlock ? blockRows_ : depth.proposals)
+                    ? (method_ == DrafterMethod::DSparkBlock
+                           ? std::min(blockRows_, lastDraftActiveCap_)
+                           : depth.proposals)
                     : 0;
             std::array<std::int32_t, 32> horizonTokens{};
             std::array<float, 32> horizonConfs{};

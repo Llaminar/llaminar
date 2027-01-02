@@ -260,11 +260,17 @@ namespace llaminar2
                     {
                         const DeepSeekV4Config exact(*source);
                         const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);
-                        (void)deepseek4::DenseCUDADomain::bind(*plan, geometry);
-                        // --mmproj is admitted: rank admission seals rooted image
+                        const auto bound = deepseek4::DenseDomain::bind(*plan, geometry);
+                        // --mmproj is admitted on CUDA: rank admission seals rooted image
                         // publication from the original continuation member.
                         // A server can take more requests in one session, so its rank plan checks their number (DenseTPAdmission).
-                        if ((config.batch_size != 1 && !config.servesRequests()) || config.tp_allreduce_precision_override != "fp32")
+                        const bool precision_ok = bound.isCPU()
+                            ? (config.tp_allreduce_precision_override.empty() ||
+                               config.tp_allreduce_precision_override == "fp16" ||
+                               config.tp_allreduce_precision_override == "bf16" ||
+                               config.tp_allreduce_precision_override == "fp32")
+                            : (config.tp_allreduce_precision_override == "fp32");
+                        if ((config.batch_size != 1 && !config.servesRequests()) || !precision_ok)
                             throw std::invalid_argument("DeepSeek-V4 dense TP requires one request and FP32 collective precision");
                     }
                 }
@@ -842,9 +848,38 @@ namespace llaminar2
                     continue;
                 }
 
-                // Check head divisibility for this domain (an MQA model replicates its single KV head)
+                // Check head divisibility for this domain:
+                // - DeepSeek-V4 replicates its single MQA latent and shards query heads by whole wo_a groups.
+                // - NemoChonk and DeepSeek-V4.1 MQA replicate their single KV head across TP ranks.
+                // - Cross-node GLOBAL CPU TP replicates GQA KV heads via equalSplit
+                //   when n_kv_heads < domain_tp_degree and query heads divide evenly.
+                const bool all_cpu = std::all_of(
+                    domain.devices.begin(), domain.devices.end(),
+                    [](const GlobalDeviceAddress &dev) { return dev.isCPU(); });
+                if (model.architecture() == "deepseek4" && all_cpu)
+                {
+                    if (const auto *source = model.ggufDirectory())
+                    {
+                        try
+                        {
+                            const DeepSeekV4Config exact(*source);
+                            const auto geom = DeepSeekV4MemoryGeometry::fromConfig(exact);
+                            (void)DeepSeekV4TensorParallelGeometry::partition(geom, domain_tp_degree);
+                        }
+                        catch (const std::invalid_argument &error)
+                        {
+                            result.addError(error.what());
+                        }
+                    }
+                    continue;
+                }
                 const bool replicated_single_kv = (n_kv_heads == 1 && (model.architecture() == "nemochonk" || model.architecture() == kDeepSeekV41Architecture));
-                if (!replicated_single_kv && n_kv_heads % domain_tp_degree != 0)
+                const bool replicated_global_cpu_gqa =
+                    domain.scope == TPScope::GLOBAL && all_cpu &&
+                    n_kv_heads > 0 && n_kv_heads < domain_tp_degree &&
+                    n_heads > 0 && (n_heads % domain_tp_degree == 0) &&
+                    (n_heads % n_kv_heads == 0);
+                if (!replicated_single_kv && !replicated_global_cpu_gqa && n_kv_heads % domain_tp_degree != 0)
                 {
                     std::ostringstream oss;
                     oss << "Domain '" << domain.name << "' has " << domain_tp_degree

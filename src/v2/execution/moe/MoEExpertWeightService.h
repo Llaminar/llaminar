@@ -108,6 +108,11 @@ public:
     {
         if (!device.is_cpu())
             return notApplicable();
+        // On a single-NUMA-node host every page physically resides on node 0; using
+        // aggregateDomain() avoids forcing MADV_NOHUGEPAGE 4 KiB base pages across
+        // tens of GiB of MoE experts (which otherwise thrashes dTLB and L3 page tables).
+        if (NUMAAllocator::instance().numNUMANodes() <= 1)
+            return aggregateDomain();
         const int node = cpuBackendNUMANode();
         return node >= 0 ? boundNode(node) : aggregateDomain();
     }

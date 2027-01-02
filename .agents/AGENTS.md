@@ -48,6 +48,7 @@ Each layer collapses participant-local compute between mandatory graph boundarie
 Every prefill and decode megakernel must satisfy:
 
 - **Complete codebook coverage.** Support **all** supported NativeQuantised codebooks (plus applicable floating weight encodings), never only one model's weight mix. Compile-time specializations accelerate hot codebook pairs, backed by a complete general entry point—never an automatic fallback to unfused stages.
+- **Single-OpenMP-team CPU execution.** A CPU megakernel operates within the scope of **a single OpenMP team** (`OMP_WORKSHARE_REGION`) per contiguous compute wave for **both prefill and decode**, eliminating inter-op fork/join overhead and keeping worker-scoped hardware state (e.g., `AMXWorkerRegionGuard` tile configs) and hot scratch resident across stages. Every compute-only CPU megakernel executes with **at most one OpenMP team fork** (zero nested forks; inner GEMM, quantization, and elementwise helpers participate directly in the active team via worksharing). When an SSD-backed MoE megakernel blocks on NVMe I/O (`wait()` / `waitNextBatch()`), it yields the OpenMP team across the blocking wait so compute workers never spin or starve `io_uring` and repack threads, then runs one retained team per arriving compute wave. Enforce the `<= 1` team-fork budget across both decode and prefill in CPU megakernel replay tests via `OpenMPTeamForkEvidence`.
 - **Zero spills and TU hygiene.** Compile with zero memory register spills on every shipping GPU target (`cmake/GpuSpillGuard.cmake`) and stay under the 7,000-line translation-unit ceiling (sharding cleanly along cohesive boundaries).
 - **Capture-safe, live-work, deterministic, backend-symmetric.** Execute inside complete captured graphs on exact non-null streams with pre-bound persistent workspace, device-read live row counts, live-work sizing, fixed-order deterministic reductions, PyTorch/HF KLD parity certification, `ProductionTestPreflight` replay regressions, and symmetry across CUDA, ROCm, and CPU (using tensor cores / matrix instructions for GPU prefill where supported and physical-core/NUMA/SIMD locality on CPU).
 
@@ -100,6 +101,7 @@ Every prefill and decode megakernel must satisfy:
 37. **Keep workflow docs timeless.** Skills hold stable procedures; dashboards/plans under `docs/v2/projects/YYYY-MM/` hold dated measurements and next steps. Tuning dashboards stay within 15,000 UTF-8 bytes (replace superseded entries); full plans/proofs have no dashboard byte limit.
 38. **Keep names and docs synchronized.** Update code, tests, help, `README.md`, `AGENTS.md`, skills, and source sanitizers together when modes or CLI options change.
 39. **Keep changes scoped and the tree clean.** Preserve unrelated user edits, remove generated debris, never commit local results, and publish large corpora via Git LFS in `Llaminar/corpora`.
+40. **Store all default local saved files under `~/.llaminar/`.** Unless a user passes an explicit CLI flag or path override, every local cache, profile, trace, dump, or log written by Llaminar resolves through `llaminar2::paths` (`src/v2/utils/LlaminarPaths.h`) into a structured subdirectory beneath `~/.llaminar/` (overridable as a root via `$LLAMINAR_HOME`): `kvcache/`, `cache/scattered/`, `profiles/`, `traces/`, `dumps/{tensors,stages,verification,effective_kv}/`, and `logs/`. Create parent directories automatically on write (`paths::ensureDirectoryExists` / `paths::ensureParentDirectoryExists`); never hardcode `/tmp/` or `~/.cache/` defaults for saved files in `src/v2/` (enforced by `v2_unit_llaminar_paths` and `check_llaminar_paths_policy.py`).
 
 ## Architecture Orientation
 
@@ -139,7 +141,7 @@ Prefer the narrowest code-owned source over duplicating tables in docs:
 
 - Use `ASSERT*` (`src/v2/utils/Assertions.h`) for internal invariants and structured errors for recoverable user input.
 - Use `VERIFY_TENSOR*` (`src/v2/tensors/TensorVerification.h`) instead of ad hoc hot-path NaN scans.
-- Use `OMP_WORKSHARE_REGION` (`src/v2/utils/OpenMPUtils.h`) for kernels usable inside or outside OpenMP teams.
+- Use `OMP_WORKSHARE_REGION` (`src/v2/utils/OpenMPUtils.h`) for CPU kernels and megakernels so helpers participate in a single outer OpenMP team without nested forks (enforced by `OpenMPTeamForkEvidence` and `check_cpu_openmp_fork_note_policy.py`).
 - Use typed tensor APIs and `typed_data()`; register kernels via `KernelFactory`.
 - Keep `V2_Unit_Static_NoDefaultStreamInGPUCode` and all static architecture policies green.
 - Use `libfort` for aligned terminal tables following repository style; keep ordinary logs structured.
