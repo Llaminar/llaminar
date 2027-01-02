@@ -96,7 +96,7 @@ public:
         }
         record_(prepared_stream_);
         // The native bindings publish their own exact completed receive roots.
-        if (type_ == ComputeStageType::QWEN4EXP_NGRAM_LOOKUP)
+        if (type_ == ComputeStageType::IMMUTABLE_LOOKUP)
             for (const auto &operand : operands_)
                 if (operand.access != Operand::Access::Read) gpu.publish(operand.tensor.get());
         return true;
@@ -401,7 +401,7 @@ std::string Qwen4ExpFixedHeadPipelinePort::appendStorage(ComputeGraph &graph, co
         std::vector<Operand>{{scratch_role, scratch_, Access::Write}, {control_role, bank(control_role), Access::ReadWrite}},
         [ids](void *stream) { ids.enqueue(stream); }), participant_.device, dependencies);
     appendNode(graph, pack, std::make_unique<FixedHeadPipelineStage>(participant_.device, pack,
-        ComputeStageType::QWEN4EXP_NGRAM_LOOKUP,
+        ComputeStageType::IMMUTABLE_LOOKUP,
         (response.captureIdentity() ^ reinterpret_cast<std::uintptr_t>(kernels_.get())) | 1u,
         std::vector<Operand>{{scratch_role, scratch_, Access::ReadWrite}, {control_role, bank(control_role), Access::ReadWrite}},
         [self, count, scratch = edge.scratch, rows_offset, error](void *stream) {
@@ -473,7 +473,7 @@ void Qwen4ExpFixedHeadPipelinePort::appendConsumer(ComputeGraph &fragment, const
         previous = std::move(name);
     };
     const auto add = [&](std::string name, std::vector<Operand> operands, std::function<void(void *)> record,
-        ComputeStageType type = ComputeStageType::QWEN4EXP_NGRAM_LOOKUP, std::uint64_t identity = 0,
+        ComputeStageType type = ComputeStageType::IMMUTABLE_LOOKUP, std::uint64_t identity = 0,
         std::shared_ptr<const ResidentImmutableRowTable> table = {},
         std::optional<Qwen4ExpPLEGatherSnapshot> gather_output = {}) {
         if (!identity) {
@@ -520,7 +520,7 @@ void Qwen4ExpFixedHeadPipelinePort::appendConsumer(ComputeGraph &fragment, const
         [self, payload_rows, error, raw_ids, local, assembled](void *stream) {
             self->kernels_->pack({payload_rows, error, deviceAt<std::int64_t>(raw_ids), deviceAt<std::byte>(local),
                 q::kNgramHeads, self->owner_.first_head, assembled.count, 0}, stream);
-        }, ComputeStageType::QWEN4EXP_NGRAM_LOOKUP, 0, table_);
+        }, ComputeStageType::IMMUTABLE_LOOKUP, 0, table_);
     for (const auto &edge : edges_) {
         const auto name = prefix + "fixed_pipeline_response_" + std::to_string(edge.storage.first_head);
         const auto response_rows = *response_offset;
@@ -608,7 +608,7 @@ void Qwen4ExpFixedHeadPipelinePort::appendConsumer(ComputeGraph &fragment, const
     add(terminal, std::move(decode_operands), [self, output_owner, decode](void *stream) mutable {
         decode.output = deviceAt<float>(output_owner);
         self->kernels_->decode(decode, stream);
-    }, ComputeStageType::QWEN4EXP_NGRAM_LOOKUP, 0, {},
+    }, ComputeStageType::IMMUTABLE_LOOKUP, 0, {},
         Qwen4ExpPLEGatherSnapshot(*output_owner, capacity,
             product(q::kNgramHeads, table_->rangeView().rowElements()), output.byteOffset));
 }

@@ -8850,7 +8850,7 @@ TEST(Test__GraphSegmentCache, NativeTransfersPreserveFortyEightCPUServiceCutpoin
   graph.setHeterogeneousTicketUnitContract(cut,GraphHeterogeneousTicketUnitContract{.identity=cut});
   addFakeSegmentStage(graph,service,false,true,ComputeStageType::MOE_LOCAL_EXPERT,false,false,false,nullptr,DeviceId::cpu(),false,
       ManualGraphBoundaryScheduling::ConcurrentTicketService,ConcurrentManualFailureRole::DeviceIngressPublisher);append(service);
-  addFakeSegmentStage(graph,native,true,false,ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER,false,false,false,nullptr,DeviceId::cuda(0));append(native);
+  addFakeSegmentStage(graph,native,true,false,ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER,false,false,false,nullptr,DeviceId::cuda(0));append(native);
   dynamic_cast<FakeSegmentStage*>(graph.getNode(native)->stage.get())->collective_authority_=CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
  }
  addFakeSegmentStage(graph,"terminal",true,false,ComputeStageType::COPY,false,false,false,nullptr,DeviceId::cuda(0));append("terminal");graph.setTerminalNode("terminal");
@@ -8881,7 +8881,7 @@ TEST(Test__GraphSegmentCache, NativeTransferAuthorityKeepsReadinessAndRuntimeCol
   EXPECT_EQ(cache.runtime_collective_capture_requirement,DeviceGraphExecutor::GraphSegmentCache::RuntimeCollectiveCaptureRequirement::Required);
  }
  for(const bool ready:{false,true}){
-  ComputeGraph graph;addFakeSegmentStage(graph,"native",ready,false,ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER,false,false,false,nullptr,DeviceId::cuda(0));
+  ComputeGraph graph;addFakeSegmentStage(graph,"native",ready,false,ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER,false,false,false,nullptr,DeviceId::cuda(0));
   auto* stage=dynamic_cast<FakeSegmentStage*>(graph.getNode("native")->stage.get());stage->collective_authority_=CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
   const auto nativeSignature=DeviceGraphCaptureController::computeCaptureVariantSignature(graph);stage->collective_authority_=CollectiveGraphCaptureAuthority::RuntimeBackend;
   EXPECT_NE(nativeSignature,DeviceGraphCaptureController::computeCaptureVariantSignature(graph));stage->collective_authority_=CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
@@ -8893,7 +8893,7 @@ TEST(Test__GraphSegmentCache, NativeTransferAuthorityKeepsReadinessAndRuntimeCol
 
 /** @test Actual replay uses frozen native-transport plan metadata and defers its terminal without runtime collective support or a new graph scan. */
 TEST(Test__GraphSegmentCache, NativeTransferReplayRetainsCaptureStreamTerminalAuthority){
- ComputeGraph graph;addFakeSegmentStage(graph,"native",true,false,ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER,false,false,false,nullptr,DeviceId::cuda(0));
+ ComputeGraph graph;addFakeSegmentStage(graph,"native",true,false,ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER,false,false,false,nullptr,DeviceId::cuda(0));
  dynamic_cast<FakeSegmentStage*>(graph.getNode("native")->stage.get())->collective_authority_=CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
  // Cache borrows the worker during terminal observation and stream teardown.
  // The worker must outlive the cache even when an assertion returns early.

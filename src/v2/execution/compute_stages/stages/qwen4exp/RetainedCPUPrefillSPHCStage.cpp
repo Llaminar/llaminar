@@ -730,7 +730,8 @@ namespace llaminar2
             }
 
             std::string name() const override { return "RetainedCPUPrefillSPHC"; }
-            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_RESIDUAL_READ; }
+            ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+            const char *stageTypeName() const override { return "QWEN4EXP_RESIDUAL_READ"; }
             bool isCollectiveStage() const override { return true; }
             bool requiresAllreduce() const override { return false; }
 
@@ -2902,7 +2903,8 @@ namespace llaminar2
             }
 
             std::string name() const override { return "RetainedCPUPrefillSPPLE"; }
-            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_CONV; }
+            ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+            const char *stageTypeName() const override { return "QWEN4EXP_PLE_CONV"; }
             bool isCollectiveStage() const override { return true; }
             bool requiresAllreduce() const override { return false; }
 

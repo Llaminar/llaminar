@@ -153,7 +153,7 @@ public:
         require();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Compact native capture identity changed");
         binding_->enqueue(gpuExecution().nativeStream());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return CollectiveGraphCaptureAuthority::RuntimeBackend;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
@@ -235,7 +235,7 @@ public:
         }
         execution.publish(control_.owner());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
@@ -360,7 +360,7 @@ public:
         }
         execution.publish(control_.owner());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
@@ -427,7 +427,7 @@ public:
         boundary->pooledKernels().enqueueCompactNativePack(*boundary->pooledStorage(),control_,pack_,execution.nativeStream());
         execution.publish(control_.owner());return true;
     }
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}

@@ -5693,7 +5693,8 @@ namespace
             }
         }
 
-        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_GATE; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+        const char *stageTypeName() const override { return "QWEN4EXP_PLE_GATE"; }
         std::string name() const override { return "retained_cpu_ple_gate_megakernel"; }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::CPU; }
         StageBufferContract bufferContract() const override { return meta_.contract; }

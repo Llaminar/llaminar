@@ -410,7 +410,7 @@ TEST(DeepSeekV4PrefillImages, TerminalQueryRetirement)
     {
         Stage() : IComputeStage(DeviceId::cuda(0)) {}
         bool execute(IDeviceContext *) override { throw std::logic_error("cold graph only"); }
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
         bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
         StageDumpInfo buildDumpInfoImpl() const override { return {}; }
     };
@@ -441,7 +441,7 @@ TEST(DeepSeekV4PrefillImages, PeerStripeCaptureEnvelope)
     {
         explicit Stage(Role role) : IComputeStage(DeviceId::cuda(0)), role(role) {}
         bool execute(IDeviceContext *) override { throw std::logic_error("cold graph only"); }
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
         bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
         bool isCollectiveStage() const override { return role != Role::Local; }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override

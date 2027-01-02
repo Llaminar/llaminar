@@ -27,7 +27,7 @@ public:
     bool execute(IDeviceContext*)override;
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     std::uint64_t graphCaptureVariantSignature()const override;
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType)const override;
     StageBufferRequirements getBufferRequirements()const override{return {};}
@@ -66,7 +66,7 @@ public:
     /** @return Complete immutable phase/code/storage/producer identity. */
     std::uint64_t graphCaptureVariantSignature()const override;
     /** @return Participant-local native operation classification. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     /** @return Actual arbitrary counted/empty row contract. */
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType)const override;
@@ -97,7 +97,7 @@ public:
     bool execute(IDeviceContext*)override;
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     std::uint64_t graphCaptureVariantSignature()const override;
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     bool supportsBackend(ComputeBackendType)const override;
     StageBufferRequirements getBufferRequirements()const override{return {};}

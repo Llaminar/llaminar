@@ -58,7 +58,7 @@ public:
     /** @return Complete immutable operation/source/cohort/query/control/binding identity. */
     std::uint64_t graphCaptureVariantSignature() const override;
     /** @return Existing semantic native lookup type; only final decode publishes its snapshot. */
-    ComputeStageType type() const override {return ComputeStageType::QWEN4EXP_NGRAM_LOOKUP;}
+    ComputeStageType type() const override {return ComputeStageType::IMMUTABLE_LOOKUP;}
     /** @return Stable explicit graph node identity. */
     std::string name() const override {return name_;}
     /** @return Only the actual owning native backend is supported. */

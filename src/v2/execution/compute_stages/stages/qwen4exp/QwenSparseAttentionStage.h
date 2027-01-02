@@ -151,6 +151,7 @@ public:
         GraphCaptureActivityTransition transition) override;
     /** @brief Semantic graph-stage operation tag. */
     ComputeStageType type() const override;
+    const char *stageTypeName() const override;
     /** @brief Authenticate every indexer selector/geometry/binding and retained publication identity. */
     uint64_t graphCaptureVariantSignature() const override;
     /** @brief Arithmetic bound using admitted rows and actual selected-cap limit. */

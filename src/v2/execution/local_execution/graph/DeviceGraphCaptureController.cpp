@@ -1041,7 +1041,7 @@ namespace llaminar2
                 {
                     continue;
                 }
-                stage_types[computeStageTypeName(node->stage->type())]++;
+                stage_types[node->stage->stageTypeName()]++;
             }
         }
 
@@ -1087,8 +1087,7 @@ namespace llaminar2
                         if (node && node->stage)
                         {
                             diagnostic << "(type="
-                                       << computeStageTypeName(
-                                              node->stage->type())
+                                       << node->stage->stageTypeName()
                                        << ",readiness="
                                        << node->stage
                                               ->graphCaptureReadinessDebugString()
@@ -1371,7 +1370,7 @@ namespace llaminar2
                         detail
                             << " [" << stage_name
                             << ": type="
-                            << computeStageTypeName(node->stage->type())
+                            << node->stage->stageTypeName()
                             << ", launch_preparation="
                             << (node->stage->supportsGraphCaptureAfterLaunchPreparation()
                                     ? "true"

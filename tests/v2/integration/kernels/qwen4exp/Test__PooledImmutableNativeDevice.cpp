@@ -83,7 +83,7 @@ public:
         mix(reinterpret_cast<std::uintptr_t>(args_.coordinator_cache));mix(args_.frequency_fault_cell);return h?h:1;
     }
     /** @return The fixture is explicitly a native phase, never a selectable source implementation. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     /** @return Only the requested original native backend. */
     bool supportsBackend(ComputeBackendType backend)const override{return (device().is_cuda() && backend==ComputeBackendType::GPU_CUDA) || (device().is_rocm() && backend==ComputeBackendType::GPU_ROCM);}
     /** @return Exact actual source/directed-input dependencies and separately admitted output roles. */

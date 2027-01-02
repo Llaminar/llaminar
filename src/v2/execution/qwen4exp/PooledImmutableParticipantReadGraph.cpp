@@ -91,7 +91,7 @@ public:
     bool prepareGraphLaunch(IDeviceContext* context,void* stream)override{if(!context || context->deviceId()!=device() || !stream || reinterpret_cast<uintptr_t>(stream)<=2)throw std::invalid_argument("Read endpoint requires exact participant/stream");requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Read capture identity changed");if(ownerEndpoint(role_,side_))q::pooledSourceOwner(edge_->publication()->sourceWave())->acquireSetup(stream);else edge_->publication()->sourceWave()->boundary()->pooledStorage()->acquireSetup(stream);edge_->binding(role_,side_).prepare(stream);setGPUStream(stream);return true;}
     /** @brief Submit the actual fixed/sliced/counted message without a host count read. */
     bool execute(IDeviceContext* context)override{if(!context || context->deviceId()!=device())throw std::invalid_argument("Read endpoint changed device");requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Read endpoint changed");edge_->binding(role_,side_).enqueue(requireGPUStream());return true;}
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     /** @return This original bound endpoint executes native device-counted transfer kernels, independently from collective-runtime capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return native_collective_?CollectiveGraphCaptureAuthority::RuntimeBackend:CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;}
     std::string name()const override{return "PooledImmutableDirectedRead";}

@@ -52,11 +52,17 @@ namespace llaminar2
         {
             std::string name;
             ComputeStageType type;
+            const char *type_name = nullptr;
             void *event_start = nullptr;
             void *event_stop = nullptr;
             void *event_stream = nullptr;
             float gpu_ms = 0.0f;
             bool valid = false; ///< True if both events were recorded
+
+            const char *resolvedTypeName() const
+            {
+                return type_name ? type_name : computeStageTypeName(type);
+            }
         };
 
         StageTimeline() = default;
@@ -140,12 +146,14 @@ namespace llaminar2
         /**
          * @brief Set stage metadata (name + type) for a slot
          */
-        void setStageInfo(size_t idx, const std::string &name, ComputeStageType type)
+        void setStageInfo(size_t idx, const std::string &name, ComputeStageType type,
+                          const char *type_name = nullptr)
         {
             if (idx < records_.size())
             {
                 records_[idx].name = name;
                 records_[idx].type = type;
+                records_[idx].type_name = type_name;
                 records_[idx].valid = false;
                 records_[idx].gpu_ms = 0.0f;
             }
@@ -235,7 +243,7 @@ namespace llaminar2
                 {
                     LOG_ERROR("[StageTimeline] GPU stage timing sync failed at stage index "
                               << i << " name='" << rec.name << "' type="
-                              << computeStageTypeName(rec.type)
+                              << rec.resolvedTypeName()
                               << " stream=" << rec.event_stream
                               << " device_ordinal=" << gpu_ctx->deviceOrdinal());
                     return;
@@ -305,7 +313,7 @@ namespace llaminar2
                 if (!rec.valid || rec.gpu_ms <= 0.0f)
                     continue;
 
-                const char *type_name = computeStageTypeName(rec.type);
+                const char *type_name = rec.resolvedTypeName();
                 auto &entry = agg[type_name];
                 entry.type_name = type_name;
                 entry.total_ms += rec.gpu_ms;

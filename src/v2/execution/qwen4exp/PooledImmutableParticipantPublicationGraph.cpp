@@ -71,7 +71,7 @@ public:
     bool prepareGraphLaunch(IDeviceContext* context,void* stream)override{if(!context || context->deviceId()!=device() || !stream || reinterpret_cast<uintptr_t>(stream)<=2)throw std::invalid_argument("Publication requires exact participant/nondefault stream");requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Publication capture identity drift");if(ownerEndpoint(role_,side_))q::pooledSourceOwner(edge_->sourceWave())->acquireSetup(stream);else edge_->sourceWave()->boundary()->pooledStorage()->acquireSetup(stream);edge_->binding(role_,side_).prepare(stream);setGPUStream(stream);return true;}
     /** @brief Enqueue only the exact nominal message; no host model/count observation occurs. */
     bool execute(IDeviceContext* context)override{if(!context || context->deviceId()!=device())throw std::invalid_argument("Publication changed participant");requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Publication endpoint drift");edge_->binding(role_,side_).enqueue(requireGPUStream());return true;}
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     /** @return This original bound endpoint executes native device-counted transfer kernels, independently from collective-runtime capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return native_collective_?CollectiveGraphCaptureAuthority::RuntimeBackend:CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;}
     std::string name()const override{return "PooledImmutableDirectedPublication";}

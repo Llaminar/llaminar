@@ -64,7 +64,8 @@ bool Qwen4ExpBranchConcatStage::execute(IDeviceContext *context) {
     operation_({params_.rows,params_.hidden_dim,pointer(params_.hidden),pointer(params_.embedding),pointer(params_.output)},stream);
     return true;
 }
-ComputeStageType Qwen4ExpBranchConcatStage::type()const{return ComputeStageType::QWEN4EXP_BRANCH_CONCAT;}
+ComputeStageType Qwen4ExpBranchConcatStage::type()const{return ComputeStageType::MODEL_COMPUTE;}
+const char *Qwen4ExpBranchConcatStage::stageTypeName()const{return "QWEN4EXP_BRANCH_CONCAT";}
 std::size_t Qwen4ExpBranchConcatStage::estimatedMemoryBytes()const{
     return std::size_t(params_.rows.physicalRows())*std::size_t(params_.hidden_dim)*4*13;
 }

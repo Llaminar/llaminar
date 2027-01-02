@@ -93,7 +93,8 @@ namespace
     public:
         DecodedKVWorkspaceDeclaration(DeviceId device, PrefillDecodedKVLayout layout)
             : IComputeStage(device), layout_(layout) {}
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
         bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
         WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
         {
@@ -190,7 +191,8 @@ namespace
         }
 
         /** @return This graph region records genuine attention and its original raw state writer. */
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
         /** @brief Peer-striped attention is an explicit collective in the capture
          * wave. Its original endpoint issues device transfers, not NCCL launches. */
         bool isCollectiveStage() const override

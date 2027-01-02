@@ -71,7 +71,8 @@ namespace
             }
         }
 
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
         std::string name() const override { return "deepseek4_verifier_pre_sum"; }
         /** @return With CPU experts the absorbed ingress also publishes the routed return of the previous layer to its sibling. */
         bool isCollectiveStage() const override { return ingress_->isCollectiveStage(); }

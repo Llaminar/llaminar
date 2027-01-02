@@ -536,10 +536,18 @@ StageBufferContract DeepSeekV4VerifierBankStage::bufferContract() const
 
 ComputeStageType DeepSeekV4VerifierBankStage::type() const
 {
-    if (std::holds_alternative<PackRaw>(operation_)) return ComputeStageType::DEEPSEEK_V4_RAW_STORE;
-    if (std::holds_alternative<Compress>(operation_)) return ComputeStageType::DEEPSEEK_V4_COMPRESSOR_POOL;
-    if (std::holds_alternative<Select>(operation_)) return ComputeStageType::DEEPSEEK_V4_INDEXER_TOPK;
-    return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION;
+    if (std::holds_alternative<PackRaw>(operation_)) return ComputeStageType::MODEL_STATE_UPDATE;
+    if (std::holds_alternative<Compress>(operation_)) return ComputeStageType::MODEL_STATE_UPDATE;
+    if (std::holds_alternative<Select>(operation_)) return ComputeStageType::MODEL_ATTENTION;
+    return ComputeStageType::MODEL_ATTENTION;
+}
+
+const char *DeepSeekV4VerifierBankStage::stageTypeName() const
+{
+    if (std::holds_alternative<PackRaw>(operation_)) return "DEEPSEEK_V4_RAW_STORE";
+    if (std::holds_alternative<Compress>(operation_)) return "DEEPSEEK_V4_COMPRESSOR_POOL";
+    if (std::holds_alternative<Select>(operation_)) return "DEEPSEEK_V4_INDEXER_TOPK";
+    return "DEEPSEEK_V4_SPARSE_ATTENTION";
 }
 
 std::string DeepSeekV4VerifierBankStage::name() const

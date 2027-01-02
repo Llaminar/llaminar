@@ -364,7 +364,7 @@ namespace llaminar2
 
             table << std::to_string(idx)
                   << rec.name
-                  << computeStageTypeName(rec.type)
+                  << rec.resolvedTypeName()
                   << ms_str.str()
                   << fort::endr;
             ++idx;
@@ -437,7 +437,7 @@ namespace llaminar2
                 static_cast<uint64_t>(static_cast<double>(rec.gpu_ms) * 1.0e6),
                 phase,
                 device,
-                merge_tags({{"type", computeStageTypeName(rec.type)},
+                merge_tags({{"type", rec.resolvedTypeName()},
                             {"index", std::to_string(i)}}));
         }
     }

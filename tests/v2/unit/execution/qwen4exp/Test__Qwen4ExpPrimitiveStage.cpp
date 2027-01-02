@@ -71,15 +71,22 @@ TEST(Qwen4ExpPrimitiveStage, EverySemanticOperationHasMandatoryContractsAndRuns)
         Stage::CommitConvHistory{channels,{{},2},in,in,out},
         Stage::CommitTokenHistory{{{},2},hist,tok,id}};
     const std::vector<ComputeStageType> types{
-        ComputeStageType::QWEN4EXP_BRANCH_RMS_NORM,ComputeStageType::QWEN4EXP_RESIDUAL_EXPAND,
-        ComputeStageType::QWEN4EXP_RESIDUAL_DOWN,ComputeStageType::QWEN4EXP_RESIDUAL_READ,
-        ComputeStageType::QWEN4EXP_RESIDUAL_WRITE,ComputeStageType::QWEN4EXP_NGRAM_HASH,
-        ComputeStageType::QWEN4EXP_PLE_GATE,ComputeStageType::QWEN4EXP_PLE_CONV,
-        ComputeStageType::QWEN4EXP_COMMIT_CONV_HISTORY,ComputeStageType::QWEN4EXP_COMMIT_TOKEN_HISTORY};
+        ComputeStageType::MODEL_COMPUTE,ComputeStageType::MODEL_COMPUTE,
+        ComputeStageType::MODEL_COMPUTE,ComputeStageType::MODEL_COMPUTE,
+        ComputeStageType::MODEL_COMPUTE,ComputeStageType::MODEL_COMPUTE,
+        ComputeStageType::MODEL_COMPUTE,ComputeStageType::MODEL_COMPUTE,
+        ComputeStageType::MODEL_STATE_UPDATE,ComputeStageType::MODEL_STATE_UPDATE};
+    const std::vector<const char *> typeNames{
+        "QWEN4EXP_BRANCH_RMS_NORM","QWEN4EXP_RESIDUAL_EXPAND",
+        "QWEN4EXP_RESIDUAL_DOWN","QWEN4EXP_RESIDUAL_READ",
+        "QWEN4EXP_RESIDUAL_WRITE","QWEN4EXP_NGRAM_HASH",
+        "QWEN4EXP_PLE_GATE","QWEN4EXP_PLE_CONV",
+        "QWEN4EXP_COMMIT_CONV_HISTORY","QWEN4EXP_COMMIT_TOKEN_HISTORY"};
     for (std::size_t index = 0; index < operations.size(); ++index)
     {
         Stage stage({.rows={rows,{}},.operation=operations[index]});
         EXPECT_EQ(stage.type(),types[index]);
+        EXPECT_STREQ(stage.stageTypeName(),typeNames[index]);
         EXPECT_STRNE(computeStageTypeName(stage.type()),"UNKNOWN");
         EXPECT_TRUE(stage.supportsBackend(ComputeBackendType::CPU));
         EXPECT_FALSE(stage.supportsBackend(ComputeBackendType::GPU_CUDA));

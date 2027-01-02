@@ -1056,7 +1056,8 @@ namespace
             weights_.push_back(const_cast<TensorBase *>(decl_.conv.weights.tensor));
         }
 
-        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_CONV; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "QWEN4EXP_PLE_CONV"; }
         std::string name() const override { return decl_.terminal_name; }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return admission_.has_value(); }

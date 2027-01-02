@@ -680,12 +680,24 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
 ComputeStageType QwenSparseAttentionStage::type() const
 {
     return std::visit(Overload{
-        [](const PrepareReplay &) { return ComputeStageType::QWEN4EXP_QSA_PREPARE_REPLAY; },
-        [](const SnapshotPrior &) { return ComputeStageType::QWEN4EXP_QSA_SNAPSHOT_PRIOR; },
-        [](const Indexer &) { return ComputeStageType::QWEN4EXP_QSA_INDEXER; },
-        [](const SelectedAttention &) { return ComputeStageType::QWEN4EXP_QSA_ATTENTION; },
-        [](const CommitPartial &) { return ComputeStageType::QWEN4EXP_QSA_COMMIT_PARTIAL; },
-        [](const RetainCandidates &) { return ComputeStageType::QWEN4EXP_QSA_RETAIN_CANDIDATES; }
+        [](const PrepareReplay &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const SnapshotPrior &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const Indexer &) { return ComputeStageType::MODEL_ATTENTION; },
+        [](const SelectedAttention &) { return ComputeStageType::MODEL_ATTENTION; },
+        [](const CommitPartial &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const RetainCandidates &) { return ComputeStageType::MODEL_STATE_UPDATE; }
+    },params_.operation);
+}
+
+const char *QwenSparseAttentionStage::stageTypeName() const
+{
+    return std::visit(Overload{
+        [](const PrepareReplay &) { return "QWEN4EXP_QSA_PREPARE_REPLAY"; },
+        [](const SnapshotPrior &) { return "QWEN4EXP_QSA_SNAPSHOT_PRIOR"; },
+        [](const Indexer &) { return "QWEN4EXP_QSA_INDEXER"; },
+        [](const SelectedAttention &) { return "QWEN4EXP_QSA_ATTENTION"; },
+        [](const CommitPartial &) { return "QWEN4EXP_QSA_COMMIT_PARTIAL"; },
+        [](const RetainCandidates &) { return "QWEN4EXP_QSA_RETAIN_CANDIDATES"; }
     },params_.operation);
 }
 std::size_t QwenSparseAttentionStage::estimatedFlops() const

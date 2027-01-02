@@ -38,7 +38,8 @@ public:
     /** @throws std::invalid_argument For missing or empty extents. */
     explicit ServingRowHistoryStage(Params params);
     bool execute(IDeviceContext *ctx) override;
-    ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_RETAIN_CANDIDATES; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_STATE_UPDATE; }
+    const char *stageTypeName() const override { return "QWEN4EXP_PLE_RETAIN_CANDIDATES"; }
     bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::CPU; }
     std::string name() const override { return "ServingRowHistory"; }
     StageDumpInfo buildDumpInfoImpl() const override;

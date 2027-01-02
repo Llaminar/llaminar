@@ -557,18 +557,35 @@ bool DeepSeekV4PrimitiveStage::allowsZeroOutput() const
 ComputeStageType DeepSeekV4PrimitiveStage::type() const
 {
     return std::visit(Overload{
-        [](const HCRead &) { return ComputeStageType::DEEPSEEK_V4_HC_READ; },
-        [](const HCWrite &) { return ComputeStageType::DEEPSEEK_V4_HC_WRITE; },
-        [](const HCExpand &) { return ComputeStageType::DEEPSEEK_V4_HC_EXPAND; },
-        [](const HeadNormRope &) { return ComputeStageType::DEEPSEEK_V4_HEAD_NORM_ROPE; },
-        [](const CompressorStore &) { return ComputeStageType::DEEPSEEK_V4_COMPRESSOR_STORE; },
-        [](const CompressorPool &) { return ComputeStageType::DEEPSEEK_V4_COMPRESSOR_POOL; },
-        [](const RawStore &) { return ComputeStageType::DEEPSEEK_V4_RAW_STORE; },
-        [](const IndexerTopK &) { return ComputeStageType::DEEPSEEK_V4_INDEXER_TOPK; },
-        [](const SparseAttention &) { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; },
-        [](const GroupedProjection &) { return ComputeStageType::DEEPSEEK_V4_GROUPED_PROJECTION; },
-        [](const Route &) { return ComputeStageType::DEEPSEEK_V4_ROUTE; },
-        [](const AdvanceSequenceFrontier &) { return ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER; }}, params_.operation);
+        [](const HCRead &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const HCWrite &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const HCExpand &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const HeadNormRope &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const CompressorStore &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const CompressorPool &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const RawStore &) { return ComputeStageType::MODEL_STATE_UPDATE; },
+        [](const IndexerTopK &) { return ComputeStageType::MODEL_ATTENTION; },
+        [](const SparseAttention &) { return ComputeStageType::MODEL_ATTENTION; },
+        [](const GroupedProjection &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const Route &) { return ComputeStageType::MODEL_COMPUTE; },
+        [](const AdvanceSequenceFrontier &) { return ComputeStageType::MODEL_STATE_UPDATE; }}, params_.operation);
+}
+
+const char *DeepSeekV4PrimitiveStage::stageTypeName() const
+{
+    return std::visit(Overload{
+        [](const HCRead &) { return "DEEPSEEK_V4_HC_READ"; },
+        [](const HCWrite &) { return "DEEPSEEK_V4_HC_WRITE"; },
+        [](const HCExpand &) { return "DEEPSEEK_V4_HC_EXPAND"; },
+        [](const HeadNormRope &) { return "DEEPSEEK_V4_HEAD_NORM_ROPE"; },
+        [](const CompressorStore &) { return "DEEPSEEK_V4_COMPRESSOR_STORE"; },
+        [](const CompressorPool &) { return "DEEPSEEK_V4_COMPRESSOR_POOL"; },
+        [](const RawStore &) { return "DEEPSEEK_V4_RAW_STORE"; },
+        [](const IndexerTopK &) { return "DEEPSEEK_V4_INDEXER_TOPK"; },
+        [](const SparseAttention &) { return "DEEPSEEK_V4_SPARSE_ATTENTION"; },
+        [](const GroupedProjection &) { return "DEEPSEEK_V4_GROUPED_PROJECTION"; },
+        [](const Route &) { return "DEEPSEEK_V4_ROUTE"; },
+        [](const AdvanceSequenceFrontier &) { return "DEEPSEEK_V4_SEQUENCE_FRONTIER"; }}, params_.operation);
 }
 
 std::size_t DeepSeekV4PrimitiveStage::estimatedFlops() const

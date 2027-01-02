@@ -55,7 +55,8 @@ public:
     /** @throws std::invalid_argument For missing operands or a geometry that the sparse kernels do not have. */
     explicit PooledSparseAttentionStage(Params params);
     bool execute(IDeviceContext *ctx) override;
-    ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_QSA_ATTENTION; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+    const char *stageTypeName() const override { return "QWEN4EXP_QSA_ATTENTION"; }
     bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::CPU; }
     std::string name() const override { return "PooledSparseAttention"; }
     StageDumpInfo buildDumpInfoImpl() const override;

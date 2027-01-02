@@ -617,7 +617,8 @@ namespace
             AttentionScratch::each(AttentionScratch::layout(!prefill(), extent().rows, a_), i_ ? &*i_ : nullptr,
                 [&](const char *name, std::size_t bytes) { scratch(name, bytes); });
         }
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
         std::string name() const override { return "deepseek4_rocm_attention"; }
 
     private:

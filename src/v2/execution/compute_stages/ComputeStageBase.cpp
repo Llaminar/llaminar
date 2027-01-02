@@ -224,74 +224,24 @@ namespace llaminar2
             return "ATTENTION_COMPUTE";
         case ComputeStageType::QUANTIZE_Q16_1:
             return "QUANTIZE_Q16_1";
-        case ComputeStageType::QWEN4EXP_BRANCH_RMS_NORM:
-            return "QWEN4EXP_BRANCH_RMS_NORM";
-        case ComputeStageType::QWEN4EXP_RESIDUAL_EXPAND:
-            return "QWEN4EXP_RESIDUAL_EXPAND";
-        case ComputeStageType::QWEN4EXP_RESIDUAL_DOWN:
-            return "QWEN4EXP_RESIDUAL_DOWN";
-        case ComputeStageType::QWEN4EXP_RESIDUAL_READ:
-            return "QWEN4EXP_RESIDUAL_READ";
-        case ComputeStageType::QWEN4EXP_RESIDUAL_WRITE:
-            return "QWEN4EXP_RESIDUAL_WRITE";
-        case ComputeStageType::QWEN4EXP_NGRAM_HASH:
-            return "QWEN4EXP_NGRAM_HASH";
-        case ComputeStageType::QWEN4EXP_PLE_GATE:
-            return "QWEN4EXP_PLE_GATE";
-        case ComputeStageType::QWEN4EXP_PLE_CONV:
-            return "QWEN4EXP_PLE_CONV";
-        case ComputeStageType::DEEPSEEK_V4_HC_READ:
-            return "DEEPSEEK_V4_HC_READ";
-        case ComputeStageType::DEEPSEEK_V4_HC_WRITE:
-            return "DEEPSEEK_V4_HC_WRITE";
-        case ComputeStageType::DEEPSEEK_V4_HC_EXPAND:
-            return "DEEPSEEK_V4_HC_EXPAND";
-        case ComputeStageType::DEEPSEEK_V4_HEAD_NORM_ROPE:
-            return "DEEPSEEK_V4_HEAD_NORM_ROPE";
-        case ComputeStageType::DEEPSEEK_V4_COMPRESSOR_STORE:
-            return "DEEPSEEK_V4_COMPRESSOR_STORE";
-        case ComputeStageType::DEEPSEEK_V4_COMPRESSOR_POOL:
-            return "DEEPSEEK_V4_COMPRESSOR_POOL";
-        case ComputeStageType::DEEPSEEK_V4_RAW_STORE:
-            return "DEEPSEEK_V4_RAW_STORE";
-        case ComputeStageType::DEEPSEEK_V4_INDEXER_TOPK:
-            return "DEEPSEEK_V4_INDEXER_TOPK";
-        case ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION:
-            return "DEEPSEEK_V4_SPARSE_ATTENTION";
-        case ComputeStageType::DEEPSEEK_V4_GROUPED_PROJECTION:
-            return "DEEPSEEK_V4_GROUPED_PROJECTION";
-        case ComputeStageType::DEEPSEEK_V4_ROUTE:
-            return "DEEPSEEK_V4_ROUTE";
-        case ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER:
-            return "DEEPSEEK_V4_SEQUENCE_FRONTIER";
-        case ComputeStageType::QWEN4EXP_COMMIT_CONV_HISTORY:
-            return "QWEN4EXP_COMMIT_CONV_HISTORY";
-        case ComputeStageType::QWEN4EXP_COMMIT_TOKEN_HISTORY:
-            return "QWEN4EXP_COMMIT_TOKEN_HISTORY";
-        case ComputeStageType::QWEN4EXP_QSA_INDEXER:
-            return "QWEN4EXP_QSA_INDEXER";
-        case ComputeStageType::QWEN4EXP_QSA_ATTENTION:
-            return "QWEN4EXP_QSA_ATTENTION";
-        case ComputeStageType::QWEN4EXP_PLE_SNAPSHOT_PRIOR:
-            return "QWEN4EXP_PLE_SNAPSHOT_PRIOR";
-        case ComputeStageType::QWEN4EXP_PLE_RETAIN_CANDIDATES:
-            return "QWEN4EXP_PLE_RETAIN_CANDIDATES";
-        case ComputeStageType::QWEN4EXP_BRANCH_CONCAT:
-            return "QWEN4EXP_BRANCH_CONCAT";
-        case ComputeStageType::QWEN4EXP_QSA_SNAPSHOT_PRIOR:
-            return "QWEN4EXP_QSA_SNAPSHOT_PRIOR";
-        case ComputeStageType::QWEN4EXP_QSA_RETAIN_CANDIDATES:
-            return "QWEN4EXP_QSA_RETAIN_CANDIDATES";
-        case ComputeStageType::QWEN4EXP_QSA_COMMIT_PARTIAL:
-            return "QWEN4EXP_QSA_COMMIT_PARTIAL";
-        case ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE:
-            return "QWEN4EXP_POOLED_NATIVE_PHASE";
-        case ComputeStageType::QWEN4EXP_POOLED_SOURCE_PHASE:return "QWEN4EXP_POOLED_SOURCE_PHASE";
-        case ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER:return "QWEN4EXP_POOLED_DIRECTED_TRANSFER";
-        case ComputeStageType::QWEN4EXP_NGRAM_LOOKUP:
-            return "QWEN4EXP_NGRAM_LOOKUP";
-        case ComputeStageType::QWEN4EXP_QSA_PREPARE_REPLAY:
-            return "QWEN4EXP_QSA_PREPARE_REPLAY";
+        case ComputeStageType::IMMUTABLE_LOOKUP:
+            return "IMMUTABLE_LOOKUP";
+        case ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE:
+            return "IMMUTABLE_LOOKUP_NATIVE_PHASE";
+        case ComputeStageType::IMMUTABLE_LOOKUP_SOURCE_PHASE:
+            return "IMMUTABLE_LOOKUP_SOURCE_PHASE";
+        case ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER:
+            return "IMMUTABLE_LOOKUP_DIRECTED_TRANSFER";
+        case ComputeStageType::MODEL_COMPUTE:
+            return "MODEL_COMPUTE";
+        case ComputeStageType::MODEL_ATTENTION:
+            return "MODEL_ATTENTION";
+        case ComputeStageType::MODEL_STATE_UPDATE:
+            return "MODEL_STATE_UPDATE";
+        case ComputeStageType::MODEL_COLLECTIVE:
+            return "MODEL_COLLECTIVE";
+        case ComputeStageType::MODEL_MEGAKERNEL:
+            return "MODEL_MEGAKERNEL";
         case ComputeStageType::ATTENTION_OUTPUT_GATE:
             return "ATTENTION_OUTPUT_GATE";
         case ComputeStageType::GATED_RMS_NORM:
@@ -334,14 +284,6 @@ namespace llaminar2
             return "MTP_SPEC_STATE_PUBLICATION";
         case ComputeStageType::SHARD_LOCAL_ARGMAX:
             return "SHARD_LOCAL_ARGMAX";
-        case ComputeStageType::NEMOCHONK_GDP_MEGAKERNEL:
-            return "NEMOCHONK_GDP_MEGAKERNEL";
-        case ComputeStageType::NEMOCHONK_MQA_DSA_MEGAKERNEL:
-            return "NEMOCHONK_MQA_DSA_MEGAKERNEL";
-        case ComputeStageType::NEMOCHONK_FFN_MOE_MEGAKERNEL:
-            return "NEMOCHONK_FFN_MOE_MEGAKERNEL";
-        case ComputeStageType::NEMOCHONK_HEAD_MTP_MEGAKERNEL:
-            return "NEMOCHONK_HEAD_MTP_MEGAKERNEL";
         default:
             return "UNKNOWN";
         }

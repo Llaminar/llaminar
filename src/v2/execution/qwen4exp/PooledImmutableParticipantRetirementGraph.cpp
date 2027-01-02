@@ -106,7 +106,7 @@ public:
     /** @brief Enqueue the exact fixed/counted transfer under original event-aware publication. */
     bool execute(IDeviceContext* context)override{if(!context || context->deviceId()!=device())throw std::invalid_argument("Retirement changed participant");requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Retirement binding changed");edge_->binding(role_,side_).enqueue(requireGPUStream());return true;}
     /** @return Explicit participant-local graph collective role. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     /** @return This original bound endpoint executes native device-counted transfer kernels, independently from collective-runtime capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return native_collective_?CollectiveGraphCaptureAuthority::RuntimeBackend:CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;}
     /** @return Exact diagnostic leaf family. */

@@ -3182,7 +3182,7 @@ namespace llaminar2
                 {
                     auto *node = schedule[i].node;
                     if (node && node->stage)
-                        active_tl.setStageInfo(i, node->name, node->stage->type());
+                        active_tl.setStageInfo(i, node->name, node->stage->type(), node->stage->stageTypeName());
                 }
                 if (!captured_timeline)
                     stage_timeline_info_populated_ = true;
@@ -3478,7 +3478,7 @@ namespace llaminar2
             {
                 LOG_DEBUG("[DeviceGraphExecutor] Standalone CPU stage index=" << i
                           << " name=" << node->name
-                          << " type=" << computeStageTypeName(node->stage->type())
+                          << " type=" << node->stage->stageTypeName()
                           << " mode=" << static_cast<int>(node->stage->cpuRetainedTeamMode()));
             }
 
@@ -3512,7 +3512,7 @@ namespace llaminar2
                 const DeviceId stage_device = node->device.is_valid() ? node->device : node->stage->device();
                 LOG_TRACE("[VRAM_TRACE] stage.before index=" << i
                                                             << " name=" << node->name
-                                                            << " type=" << computeStageTypeName(node->stage->type())
+                                                            << " type=" << node->stage->stageTypeName()
                                                             << " device=" << stage_device.toString());
             }
 
@@ -3544,7 +3544,7 @@ namespace llaminar2
                     node->device.is_valid() ? node->device : node->stage->device();
                 LOG_ERROR("[DeviceGraphExecutor] Exception while running stage '"
                           << node->name
-                          << "' type=" << computeStageTypeName(node->stage->type())
+                          << "' type=" << node->stage->stageTypeName()
                           << " dynamic_type=" << typeid(*node->stage).name()
                           << " device=" << stage_device.to_string()
                           << " exception_type=" << typeid(e).name()
@@ -3563,7 +3563,7 @@ namespace llaminar2
                 const auto cpu_stage_end = PerfStatsCollector::Clock::now();
                 const auto ns =
                     std::chrono::duration_cast<std::chrono::nanoseconds>(cpu_stage_end - cpu_stage_start).count();
-                const std::string stage_type_name = computeStageTypeName(node->stage->type());
+                const std::string stage_type_name = node->stage->stageTypeName();
 
                 // Keep the coarse aggregate stable for existing dashboards, then
                 // add a node-level record so verifier tuning can identify the
@@ -3608,7 +3608,7 @@ namespace llaminar2
                 const DeviceId stage_device = node->device.is_valid() ? node->device : node->stage->device();
                 LOG_TRACE("[VRAM_TRACE] stage.after index=" << i
                                                            << " name=" << node->name
-                                                           << " type=" << computeStageTypeName(node->stage->type())
+                                                           << " type=" << node->stage->stageTypeName()
                                                            << " device=" << stage_device.toString());
             }
 
@@ -3724,7 +3724,7 @@ namespace llaminar2
         const DeviceId stage_device = node.device.is_valid() ? node.device : node.stage->device();
         if (isGraphCaptureActive() && annotation_observer && stage_device.is_gpu())
             annotation.emplace(annotation_observer, stage_device, node.stage->gpuStream(),
-                node.name.c_str(), computeStageTypeName(node.stage->type()));
+                node.name.c_str(), node.stage->stageTypeName());
         // HostEntry is independent of run policy: prepare before input
         // diagnostics and before collective intercepts can bypass the checked
         // runner. Preparation only retains immutable addresses, never live words.
@@ -3911,7 +3911,7 @@ namespace llaminar2
                     auto t1 = std::chrono::high_resolution_clock::now();
                     double exec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-                    const std::string stage_type_name = computeStageTypeName(node.stage->type());
+                    const std::string stage_type_name = node.stage->stageTypeName();
                     stats_.stage_times_ms[node.name] = exec_ms;
                     stats_.total_execute_ms += exec_ms;
                     stats_.total_stages_executed++;
@@ -4499,7 +4499,7 @@ namespace llaminar2
             stats_.stage_times_ms[node.name] = total_ms;
             stats_.total_execute_ms += execute_ms;
             stats_.total_stages_executed++;
-            const std::string stage_type_name = computeStageTypeName(node.stage->type());
+            const std::string stage_type_name = node.stage->stageTypeName();
             stats_.stage_type_execute_ms[stage_type_name] += execute_ms;
             stats_.stage_type_counts[stage_type_name]++;
 
@@ -4936,7 +4936,7 @@ namespace llaminar2
                 const DeviceId stage_device = node->device.is_valid() ? node->device : node->stage->device();
                 if (isGraphCaptureActive() && observer && stage_device.is_gpu())
                     annotation.emplace(observer, stage_device, node->stage->gpuStream(),
-                        node->name.c_str(), computeStageTypeName(node->stage->type()));
+                        node->name.c_str(), node->stage->stageTypeName());
                 // This retained direct branch bypasses runStage(), so it owns
                 // the same CPU preparation boundary. The diagnostic branch above
                 // delegates to runStage() and must not prepare twice.
@@ -4964,7 +4964,7 @@ namespace llaminar2
                     {{"attribution", "retained_multi_device_host_wall"},
                      {"index", std::to_string(index)},
                      {"stage_type",
-                      computeStageTypeName(node->stage->type())}});
+                      node->stage->stageTypeName()}});
                 if (cpu_fork_attribution)
                 {
                     llaminar::v2::publishOpenMPTeamForkStage(
@@ -4974,7 +4974,7 @@ namespace llaminar2
                             GraphExecutorStats::currentPhase()),
                         entry.device,
                         index,
-                        computeStageTypeName(node->stage->type()));
+                        node->stage->stageTypeName());
                 }
             }
             return stage_ok;
@@ -5182,7 +5182,7 @@ namespace llaminar2
         if (dump_info.outputs.empty())
         {
             LOG_DEBUG("[StageChecksum] stage='" << stage_name
-                                               << "' type=" << (stage ? computeStageTypeName(stage->type()) : "(unknown)")
+                                               << "' type=" << (stage ? stage->stageTypeName() : "(unknown)")
                                                << " outputs=0");
             return;
         }
@@ -5205,7 +5205,7 @@ namespace llaminar2
 
             std::ostringstream oss;
             oss << "[StageChecksum] stage='" << stage_name
-                << "' type=" << (stage ? computeStageTypeName(stage->type()) : "(unknown)")
+                << "' type=" << (stage ? stage->stageTypeName() : "(unknown)")
                 << " output='" << (output.name ? output.name : "(unnamed)")
                 << "' shape=[" << output.rows << "x" << output.cols << "]"
                 << " dtype=" << (output.dtype ? output.dtype : "(unknown)")
@@ -5464,7 +5464,7 @@ namespace llaminar2
             stats_.total_collective_ms += ms;
             stats_.total_collective_calls++;
             stats_.total_stages_executed++;
-            const std::string stage_type_name = computeStageTypeName(node.stage->type());
+            const std::string stage_type_name = node.stage->stageTypeName();
             stats_.stage_type_execute_ms[stage_type_name] += ms;
             stats_.stage_type_counts[stage_type_name]++;
 
@@ -5589,7 +5589,7 @@ namespace llaminar2
             stats_.total_collective_ms += ms;
             stats_.total_collective_calls++;
             stats_.total_stages_executed++;
-            const std::string stage_type_name = computeStageTypeName(node.stage->type());
+            const std::string stage_type_name = node.stage->stageTypeName();
             stats_.stage_type_execute_ms[stage_type_name] += ms;
             stats_.stage_type_counts[stage_type_name]++;
 
@@ -5687,7 +5687,7 @@ namespace llaminar2
                 stats_.total_collective_ms += ms;
                 stats_.total_collective_calls++;
                 stats_.total_stages_executed++;
-                const std::string stage_type_name = computeStageTypeName(node.stage->type());
+                const std::string stage_type_name = node.stage->stageTypeName();
                 stats_.stage_type_execute_ms[stage_type_name] += ms;
                 stats_.stage_type_counts[stage_type_name]++;
 

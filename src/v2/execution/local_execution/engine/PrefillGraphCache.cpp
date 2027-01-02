@@ -310,7 +310,7 @@ namespace llaminar2
                 if (reject_stage_name)
                     *reject_stage_name = name;
                 if (reject_stage_type)
-                    *reject_stage_type = computeStageTypeName(node->stage->type());
+                    *reject_stage_type = node->stage->stageTypeName();
                 if (config_.trace)
                 {
                     LOG_INFO("[PrefillGraphCache] Stage '" << name << "' "

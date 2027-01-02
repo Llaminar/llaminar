@@ -166,7 +166,8 @@ TEST(QwenSparseAttentionStage, IndexerAndAcceptanceUseExactArenaContracts)
             Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),Float(pools,BufferId::QFN_QSA_POOLED_KEYS),
             Weight(gain),Weight(gain),Weight(cosine),Weight(sine),Float(prepared,BufferId::QFN_QSA_PREPARED_QUERY),
             Float(scores,BufferId::QFN_QSA_SCORES),Int(selected,BufferId::QFN_QSA_SELECTED),Int(counts,BufferId::QFN_QSA_SELECTED_COUNT),2,positions}});
-    EXPECT_EQ(indexer.type(),ComputeStageType::QWEN4EXP_QSA_INDEXER);
+    EXPECT_EQ(indexer.type(),ComputeStageType::MODEL_ATTENTION);
+    EXPECT_STREQ(indexer.stageTypeName(),"QWEN4EXP_QSA_INDEXER");
     EXPECT_EQ(indexer.bufferContract().inouts.size(),1u);
     EXPECT_EQ(indexer.bufferContract().weight_tensors.size(),4u);
     EXPECT_TRUE(indexer.execute(&context));
@@ -191,7 +192,8 @@ TEST(QwenSparseAttentionStage, IndexerAndAcceptanceUseExactArenaContracts)
     Stage commit({.rowCapacity=rows,.tokenCapacity=tokens,.replay=control,
         .operation=Stage::CommitPartial{Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS),Float(raw,BufferId::QFN_QSA_RAW_KEY),
             Int(replay,BufferId::QFN_QSA_REPLAY,16),Float(partial,BufferId::QFN_QSA_PARTIAL_KEYS)}});
-    EXPECT_EQ(commit.type(),ComputeStageType::QWEN4EXP_QSA_COMMIT_PARTIAL);
+    EXPECT_EQ(commit.type(),ComputeStageType::MODEL_STATE_UPDATE);
+    EXPECT_STREQ(commit.stageTypeName(),"QWEN4EXP_QSA_COMMIT_PARTIAL");
     EXPECT_EQ(commit.bufferContract().inouts.size(),1u);
     EXPECT_TRUE(commit.execute(&context));
     for(int coordinate=0;coordinate<128;++coordinate) EXPECT_EQ(partial.data()[coordinate],3.0f);
@@ -426,7 +428,7 @@ public:
     /** @brief No inference operation is needed to test malformed diagnostic declarations. */
     bool execute(IDeviceContext *) override { return true; }
     /** @brief This fixture exposes the same output contract as a sparse indexer. */
-    ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_QSA_INDEXER; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
     /** @brief The declaration fixture performs no device work on any identity. */
     bool supportsBackend(ComputeBackendType) const override { return false; }
 protected:

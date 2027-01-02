@@ -195,7 +195,8 @@ namespace
             addOut(decl_.residual_read.output.tensor, decl_.residual_read.output.buffer);
         }
 
-        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_BRANCH_RMS_NORM; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+        const char *stageTypeName() const override { return "QWEN4EXP_BRANCH_RMS_NORM"; }
         std::string name() const override { return "RetainedROCmGroupedVerifierHCHeadStage"; }
         std::size_t estimatedFlops() const override { return 0; }
         std::size_t estimatedMemoryBytes() const override { return 0; }

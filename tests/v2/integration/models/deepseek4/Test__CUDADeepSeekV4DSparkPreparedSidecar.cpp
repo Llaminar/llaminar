@@ -121,7 +121,8 @@ void replayCUDACommittedContext(ComputeGraph &observed, const std::string &prede
     ASSERT_TRUE(suffix && frontier && suffix != frontier);
     EXPECT_EQ(suffix->dependencies, (std::vector<std::string>{predecessor}));
     EXPECT_EQ(frontier->dependencies, (std::vector<std::string>{contextName}));
-    EXPECT_EQ(frontier->stage->type(), ComputeStageType::DEEPSEEK_V4_SEQUENCE_FRONTIER);
+    EXPECT_EQ(frontier->stage->type(), ComputeStageType::MODEL_STATE_UPDATE);
+    EXPECT_STREQ(frontier->stage->stageTypeName(), "DEEPSEEK_V4_SEQUENCE_FRONTIER");
     const auto *sites = dynamic_cast<const ICUDANativeArrivalCaptureStage *>(suffix->stage.get());
     ASSERT_TRUE(sites);
     const auto nSites = sites->cudaLiveArrivalSites();

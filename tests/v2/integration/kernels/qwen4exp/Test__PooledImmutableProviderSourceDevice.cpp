@@ -160,7 +160,7 @@ void productionPLELookupReplay(DeviceId device, unsigned slots){
             (q::PooledNativeTensorSpan{output,BufferId::QFN_PLE_EMBEDDING,0,output->size_bytes()}),"missing","missing_gather"),std::invalid_argument);
         EXPECT_TRUE(narrowed.getExecutionOrder().empty());EXPECT_TRUE(missing.getExecutionOrder().empty());
         const auto* reader=replay.compute.getNode("ple_gather");ASSERT_TRUE(reader);
-        EXPECT_EQ(reader->stage->type(),ComputeStageType::QWEN4EXP_NGRAM_LOOKUP);
+        EXPECT_EQ(reader->stage->type(),ComputeStageType::IMMUTABLE_LOOKUP);
         const auto dump=reader->stage->getDumpInfo();ASSERT_EQ(dump.outputs.size(),1u);
         EXPECT_EQ(dump.outputs.front().rows,4u);EXPECT_EQ(dump.outputs.front().cols,16*file.columns);
         std::vector<std::uint64_t> large(64,ProviderFile::High),small(16,900);

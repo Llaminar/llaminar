@@ -54,7 +54,7 @@ public:
     /** @return Stable declaration identity; installed physical seals reject pointer/runtime drift on every query. */
     std::uint64_t graphCaptureVariantSignature()const override;
     /** @return Stable semantic native-phase type; this does not advertise a serving policy. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     /** @return Only its exact explicit GPU backend can execute this stage. */
     /** @return Original counted Begin and all subsequent actual-live native phases support partial/empty replay. */
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}

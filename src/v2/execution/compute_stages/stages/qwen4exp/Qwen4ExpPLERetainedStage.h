@@ -45,6 +45,7 @@ public:
  }
  /** @brief Return the distinct snapshot or retained-publication semantic tag. */
  ComputeStageType type() const override;
+ const char *stageTypeName() const override;
  /** @brief No arithmetic is performed: every payload bit is copied exactly. */
  std::size_t estimatedFlops() const override{return 0;}
  /** @brief Return admitted operand byte extent without claiming it is live transfer volume. */

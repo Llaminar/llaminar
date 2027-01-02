@@ -163,6 +163,8 @@ public:
     bool isGraphCapturable() const override;
     /** @return Operation-specific profiler classification. */
     ComputeStageType type() const override;
+    /** @return Specific DeepSeek-V4 verifier bank operation label. */
+    const char *stageTypeName() const override;
     /** @return Stable verifier-only operation name. */
     std::string name() const override;
     /** @return True only for the owning participant backend. */

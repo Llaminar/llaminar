@@ -155,7 +155,7 @@ public:
         requireDeclarations();if(identity_!=graphCaptureVariantSignature())throw std::logic_error("Free endpoint binding changed");edge_->binding(role_,endpoint_).enqueue(requireGPUStream());return true;
     }
     /** @return Explicit graph collective classification. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER;}
     /** @return This original bound endpoint executes native device-counted transfer kernels, independently from collective-runtime capture. */
     CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority()const noexcept override{return native_collective_?CollectiveGraphCaptureAuthority::RuntimeBackend:CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;}
     /** @return Nominal phase name. */

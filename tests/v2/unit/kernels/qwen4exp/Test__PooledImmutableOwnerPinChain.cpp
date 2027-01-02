@@ -610,7 +610,7 @@ class CurrentDemandTrunk final:public IComputeStage {
 public:
     explicit CurrentDemandTrunk(DeviceId device):IComputeStage(device){}
     bool execute(IDeviceContext*)override{return true;}
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_SOURCE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_SOURCE_PHASE;}
     bool supportsBackend(ComputeBackendType)const override{return false;}
     StageBufferRequirements getBufferRequirements()const override{return {};}
     StageBufferContract bufferContract()const override{return {};}

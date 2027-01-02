@@ -1475,7 +1475,11 @@ namespace
 
         ComputeStageType type() const override
         {
-            return decl_.attn_stage ? ComputeStageType::QWEN4EXP_QSA_ATTENTION : ComputeStageType::GEMM;
+            return decl_.attn_stage ? ComputeStageType::MODEL_ATTENTION : ComputeStageType::GEMM;
+        }
+        const char *stageTypeName() const override
+        {
+            return decl_.attn_stage ? "QWEN4EXP_QSA_ATTENTION" : "GEMM";
         }
         std::string name() const override { return "RetainedROCmGroupedVerifierQSAPostStage"; }
         bool isCollectiveStage() const override { return decl_.inline_out_peer_push.has_value(); }

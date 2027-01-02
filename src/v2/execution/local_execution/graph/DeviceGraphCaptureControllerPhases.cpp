@@ -176,7 +176,7 @@ namespace llaminar2
                 return false;
             }
             executable_stage_types[
-                computeStageTypeName(node->stage->type())]++;
+                node->stage->stageTypeName()]++;
         }
         for (const auto &[stage_type, count] : executable_stage_types)
         {
@@ -1216,7 +1216,7 @@ namespace llaminar2
                         "decode",
                         ctx ? ctx->deviceId().toString() : std::string{},
                         {{"stage", stage_name},
-                         {"stage_type", computeStageTypeName(node->stage->type())},
+                         {"stage_type", node->stage->stageTypeName()},
                          {"preparation_dependent",
                           node->stage->supportsGraphCaptureAfterLaunchPreparation()
                               ? "true"
@@ -1459,7 +1459,7 @@ namespace llaminar2
                             .stage_name = stage_name,
                             .stage_type =
                                 node && node->stage
-                                    ? computeStageTypeName(node->stage->type())
+                                    ? node->stage->stageTypeName()
                                     : "invalid",
                         };
                         const auto stage_record_begin =

@@ -68,6 +68,7 @@ public:
     explicit CUDAServingPLEStage(Params params);
     bool execute(IDeviceContext *ctx) override;
     ComputeStageType type() const override;
+    const char *stageTypeName() const override;
     bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_CUDA; }
     std::string name() const override;
     StageBufferContract bufferContract() const override;

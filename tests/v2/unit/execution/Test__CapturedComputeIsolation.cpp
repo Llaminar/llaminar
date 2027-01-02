@@ -97,7 +97,7 @@ TEST(CapturedComputeIsolation, RejectsCommunicationServiceRoutingAndStatefulStag
     for(auto kind:{ComputeStageType::ALLREDUCE,ComputeStageType::NATIVE_ALLGATHER,
         ComputeStageType::DEVICE_COUNTED_ALLGATHER,ComputeStageType::TP_KV_CACHE_STATE_ALLGATHER,
         ComputeStageType::LOCAL_PP_TRANSFER,ComputeStageType::MOE_ROUTER,ComputeStageType::MOE_PROJECTION_PHASE,
-        ComputeStageType::QWEN4EXP_NGRAM_HASH,ComputeStageType::KV_CACHE_APPEND,ComputeStageType::ATTENTION})
+        ComputeStageType::MODEL_COMPUTE,ComputeStageType::KV_CACHE_APPEND,ComputeStageType::ATTENTION})
         EXPECT_THROW(admit(shape(),provenance(),kind,stage(),bindings()),std::invalid_argument);
 }
 /** @brief Params supplement the stage contract: beta*C, bias, fusion, counts and MPI are never silently omitted. */

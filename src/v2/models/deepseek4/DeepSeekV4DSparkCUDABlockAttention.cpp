@@ -93,7 +93,9 @@ public:
     /** @return This leaf never executes on a different backend. */
     bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
     /** @return Model-owned native attention stage classification. */
-    ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+    /** @return Specific DeepSeek-V4 sparse attention stage label. */
+    const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
     /** @return Distinct noncausal draft attention graph label. */
     std::string name() const override { return "dspark_cuda_block_attention"; }
     /** @return Only cold setup resolves its physical operands. */

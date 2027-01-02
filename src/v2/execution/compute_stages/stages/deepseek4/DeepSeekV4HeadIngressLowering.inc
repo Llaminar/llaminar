@@ -81,7 +81,8 @@ namespace
                 codesCount_ = static_cast<std::size_t>(mix_.m) * mix_.k;
         }
 
-        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_HC_READ; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+        const char *stageTypeName() const override { return "DEEPSEEK_V4_HC_READ"; }
         bool isCollectiveStage() const override { return prior_.cohort.has_value(); }
         bool requiresAllreduce() const override { return isCollectiveStage(); }
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override

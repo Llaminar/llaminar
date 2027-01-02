@@ -35,7 +35,7 @@ public:
     /** @return Exact native backend for the original device. */
     bool supportsBackend(ComputeBackendType backend)const override{return device().is_cuda()?backend==ComputeBackendType::GPU_CUDA:backend==ComputeBackendType::GPU_ROCM;}
     /** @return Fixture marker category, distinct from a CPU callback. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_NGRAM_LOOKUP;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP;}
     /** @return Complete immutable marker/device identity; replay never rebinds it. */
     std::uint64_t graphCaptureVariantSignature()const override{return 0x43415553414c0100ULL^reinterpret_cast<std::uintptr_t>(marker_)^(static_cast<std::uint64_t>(device().type)<<48)^static_cast<std::uint64_t>(device().ordinal);}
     /** @return No tensor snapshot is invented by the fixture terminal marker. */
@@ -123,7 +123,7 @@ public:
     /** @return Capture-only declared invalid producer, never serving code. */
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy()const override{return GraphLaunchPreparationPolicy::CaptureOnly;}
     /** @return Original participant-local native semantic kind. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE;}
     /** @param backend Candidate actual execution backend.
      * @return Only this original backend.
      */

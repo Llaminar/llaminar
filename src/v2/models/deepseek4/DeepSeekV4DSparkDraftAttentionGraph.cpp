@@ -102,7 +102,9 @@ public:
     CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
     { return device().is_cpu() ? CPURetainedTeamMode::CollectiveTeam : CPURetainedTeamMode::None; }
     /** @return Base attention category; this stage has a distinct draft-only name and contract. */
-    ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_SPARSE_ATTENTION; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_ATTENTION; }
+    /** @return Specific DeepSeek-V4 sparse attention stage label. */
+    const char *stageTypeName() const override { return "DEEPSEEK_V4_SPARSE_ATTENTION"; }
     /** @return Fixed noncausal draft attention stage. */
     std::string name() const override { return "dspark_block_attention"; }
     /** @return Only the prepared CPU participant may execute this stage. */

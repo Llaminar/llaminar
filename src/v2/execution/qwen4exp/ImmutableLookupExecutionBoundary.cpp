@@ -269,10 +269,10 @@ void requireCohortParticipant(const PooledImmutableCohortParticipant& participan
         const auto* node=participant.graph->getNode(name);
         if (!node || node->device!=device || !node->stage || node->stage->device()!=device ||
             !node->stage->supportsBackend(participant.context->backendType()) ||
-            (node->stage->type()!=ComputeStageType::QWEN4EXP_POOLED_NATIVE_PHASE &&
-             node->stage->type()!=ComputeStageType::QWEN4EXP_POOLED_SOURCE_PHASE &&
-             node->stage->type()!=ComputeStageType::QWEN4EXP_NGRAM_LOOKUP &&
-             node->stage->type()!=ComputeStageType::QWEN4EXP_POOLED_DIRECTED_TRANSFER) ||
+            (node->stage->type()!=ComputeStageType::IMMUTABLE_LOOKUP_NATIVE_PHASE &&
+             node->stage->type()!=ComputeStageType::IMMUTABLE_LOOKUP_SOURCE_PHASE &&
+             node->stage->type()!=ComputeStageType::IMMUTABLE_LOOKUP &&
+             node->stage->type()!=ComputeStageType::IMMUTABLE_LOOKUP_DIRECTED_TRANSFER) ||
             node->stage->isManualGraphBoundary() ||
             node->stage->graphLaunchPreparationPolicy()==GraphLaunchPreparationPolicy::CaptureAndReplay)
             throw std::invalid_argument("Complete pooled cohort changed its participant-local capture declaration");

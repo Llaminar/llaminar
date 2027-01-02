@@ -158,7 +158,7 @@ public:
     /** @return Component-local stable graph label. */
     std::string name()const override{return label_;}
     /** @return Existing native lookup classification. */
-    ComputeStageType type()const override{return ComputeStageType::QWEN4EXP_NGRAM_LOOKUP;}
+    ComputeStageType type()const override{return ComputeStageType::IMMUTABLE_LOOKUP;}
     /** @param type Queried backend. @return Only this exact component node's actual native backend. */
     bool supportsBackend(ComputeBackendType type)const override {return device().is_cuda()?type==ComputeBackendType::GPU_CUDA:type==ComputeBackendType::GPU_ROCM;}
     /** @return No semantic model checkpoint is fabricated by a component kernel wrapper. */

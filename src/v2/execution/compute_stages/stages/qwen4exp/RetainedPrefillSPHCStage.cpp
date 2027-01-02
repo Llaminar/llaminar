@@ -256,7 +256,8 @@ namespace llaminar2
                 }
             }
 
-            ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_RESIDUAL_READ; }
+            ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+            const char *stageTypeName() const override { return "QWEN4EXP_RESIDUAL_READ"; }
             std::string name() const override
             {
                 return params_.stage_name.empty() ? "retained_prefill_sp_hc" : params_.stage_name;

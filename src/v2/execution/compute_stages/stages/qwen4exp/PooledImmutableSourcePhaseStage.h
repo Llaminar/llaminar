@@ -66,7 +66,7 @@ public:
     std::uint64_t graphCaptureVariantSignature()const override;
     /** @return Semantic real-provider stage kind, with no serving/topology support advertisement. */
     ComputeStageType type()const override{return action_==qwen4exp::PooledSourceAction::Read?
-        ComputeStageType::QWEN4EXP_NGRAM_LOOKUP:ComputeStageType::QWEN4EXP_POOLED_SOURCE_PHASE;}
+        ComputeStageType::IMMUTABLE_LOOKUP:ComputeStageType::IMMUTABLE_LOOKUP_SOURCE_PHASE;}
     /** @return Every phase consumes only actual native invocation/live counts, including empty replay. */
     bool supportsPaddedPrefillRealLengthContract()const override{return true;}
     /** @return Only the declared actual GPU backend can execute this phase. */

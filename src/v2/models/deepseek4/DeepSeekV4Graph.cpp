@@ -128,7 +128,8 @@ public:
         return device().is_cpu() ? CPURetainedTeamMode::MasterSingle : CPURetainedTeamMode::None;
     }
 
-    ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_ROUTE; }
+    ComputeStageType type() const override { return ComputeStageType::MODEL_COMPUTE; }
+    const char *stageTypeName() const override { return "DEEPSEEK_V4_ROUTE"; }
 
     std::string name() const override { return "dsv4_hash_expert_prefetch"; }
 

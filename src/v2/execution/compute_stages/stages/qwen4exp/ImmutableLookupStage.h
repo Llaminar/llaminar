@@ -75,7 +75,7 @@ public:
     /** @brief Include source/tier/control/geometry identity and reject drift in prepared operands. */
     std::uint64_t graphCaptureVariantSignature() const override;
     /** @brief Stable semantic operation shared by all backends. */
-    ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_NGRAM_LOOKUP; }
+    ComputeStageType type() const override { return ComputeStageType::IMMUTABLE_LOOKUP; }
     /** @brief Native decoding is linear in the exact gathered values. */
     std::size_t estimatedFlops() const override;
     /** @brief Return declared maximum read/write traffic, excluding unused table bytes. */

@@ -150,7 +150,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_GDP_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_GDP_MEGAKERNEL"; }
         std::string name() const override { return "nemochonk_gdp_L" + std::to_string(params_.layer_idx); }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
@@ -285,7 +286,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_MQA_DSA_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_MQA_DSA_MEGAKERNEL"; }
         std::string name() const override { return "nemochonk_mqa_dsa_L" + std::to_string(params_.layer_idx); }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
@@ -431,7 +433,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_FFN_MOE_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_FFN_MOE_MEGAKERNEL"; }
         std::string name() const override { return "nemochonk_ffn_moe_L" + std::to_string(params_.layer_idx); }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
@@ -524,7 +527,8 @@ namespace llaminar2
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         bool execute(IDeviceContext *ctx) override;
         StageBufferContract bufferContract() const override;
-        ComputeStageType type() const override { return ComputeStageType::NEMOCHONK_HEAD_MTP_MEGAKERNEL; }
+        ComputeStageType type() const override { return ComputeStageType::MODEL_MEGAKERNEL; }
+        const char *stageTypeName() const override { return "NEMOCHONK_HEAD_MTP_MEGAKERNEL"; }
         std::string name() const override { return params_.stage_name; }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override { return true; }
