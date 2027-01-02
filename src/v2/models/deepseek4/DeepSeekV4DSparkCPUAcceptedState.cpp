@@ -8,6 +8,7 @@
 #include "DeepSeekV4DSparkCommittedContextGraph.h"
 #include "DeepSeekV4NextNCPUGraph.h"
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4GraphExtension.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "memory/BufferArena.h"
@@ -43,7 +44,7 @@ DSparkCPUAcceptedState::DSparkCPUAcceptedState(const DSparkCPUExactTargetFamily 
     DeepSeekV4VerifierBankReceipt receipt, std::shared_ptr<const DeepSeekV4PreparedDrafter> sidecar)
     : arena_(*target.verifier_->arena()), receipt_(receipt), contextLimit_(target.verifier_->config().max_seq_len)
 {
-    const auto &pending = *target.verifier_->config().deepseek_v4_verifier;
+    const auto &pending = *deepseek4::graphExtensionOrDefault(target.verifier_->config()).verifier;
     const int widths = pending.geometry().maxRows;
     const auto device = receipt.owner;
     require(sidecar && device.is_cpu() && sidecar->device() == device && pending.geometry().device == device &&

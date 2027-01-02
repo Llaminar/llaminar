@@ -10,6 +10,7 @@
 
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4GraphExtension.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "models/GraphTypes.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
@@ -28,9 +29,10 @@ namespace llaminar2::deepseek4
      */
     [[nodiscard]] inline DeepSeekV4PromptImageLayout graphPromptImageLayout(const GraphConfig &config)
     {
-        if (!config.deepseek_v4 || config.pp_layer_offset != 0) return DeepSeekV4PromptImageLayout::None;
+        const auto &dsv4_cfg = deepseek4::config(config);
+        if (!dsv4_cfg || config.pp_layer_offset != 0) return DeepSeekV4PromptImageLayout::None;
         const int participants = config.tp_config ? config.tp_config->worldSize() : 1;
-        return deepSeekV4PromptImageLayout(config.deepseek_v4->visionCapable(), participants,
+        return deepSeekV4PromptImageLayout(dsv4_cfg->visionCapable(), participants,
             participants > 1 ? config.tp_config->promptEmbeddingPublication() : PromptEmbeddingPeerPublication::None);
     }
 
@@ -56,9 +58,10 @@ namespace llaminar2::deepseek4
         route.scoring_route_scale = model.routeScale();
         const auto *const ids = route.device_id.is_gpu() ? static_cast<const std::int32_t *>(input.token_ids_device)
                                                         : reinterpret_cast<const std::int32_t *>(input.token_ids);
+        const auto &dsv4_weights = deepseek4::layerWeights(weights);
         if (model.visionCapable() && !textOnly)
         {
-            route.scoring_image_bias = weights.deepseek_v4.router_bias_vl;
+            route.scoring_image_bias = dsv4_weights.router_bias_vl;
             route.scoring_image_sentinel_base = kImageSentinelBase;
             route.scoring_image_sentinel_count = kImageSentinelCount;
             route.scoring_token_ids = ids;
@@ -67,14 +70,14 @@ namespace llaminar2::deepseek4
         }
         if (model.layer(layer).hashRouted)
         {
-            route.scoring_hash_table = weights.deepseek_v4.hash_table;
+            route.scoring_hash_table = dsv4_weights.hash_table;
             route.scoring_token_ids = ids;
             if (!route.scoring_hash_table || !ids)
                 throw std::invalid_argument("DeepSeek-V4 hash routing requires its table and execution-device token ids");
         }
         else
         {
-            route.scoring_selection_bias = weights.deepseek_v4.router_bias;
+            route.scoring_selection_bias = dsv4_weights.router_bias;
             if (!route.scoring_selection_bias)
                 throw std::invalid_argument("DeepSeek-V4 score routing requires exp_probs_b.bias");
         }

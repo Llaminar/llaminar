@@ -4,6 +4,7 @@
  */
 #include "DeviceGraphOrchestratorInternal.h"
 #include "execution/moe/CpuRoutedExpertStorageCache.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -1653,7 +1654,7 @@ namespace llaminar2
         mix_u64(generation);
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
         const bool require_exact_rows = (placement && placement->fixedHeadPipeline()) ||
-            (graph_builder_ && graph_builder_->config().deepseek_v4 &&
+            (graph_builder_ && deepseek4::config(graph_builder_->config()) &&
              deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get()));
         mix_u64(static_cast<uint64_t>(bucket_seq_len));
         if (require_exact_rows) mix_u64(1);
@@ -1869,7 +1870,7 @@ namespace llaminar2
 
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
         const bool exact = (placement && placement->fixedHeadPipeline()) ||
-            (graph_builder_ && graph_builder_->config().deepseek_v4 &&
+            (graph_builder_ && deepseek4::config(graph_builder_->config()) &&
              deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get()));
         if (exact && (policy.width_policy != PrefillChunkWidthPolicy::ExactRetained ||
             !serving_graph_family_plan_ || policy.bucket_sizes != serving_graph_family_plan_->prefill_bucket_rows))

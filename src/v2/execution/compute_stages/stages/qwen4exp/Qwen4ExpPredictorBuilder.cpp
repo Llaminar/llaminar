@@ -15,6 +15,7 @@
 #include "../../../../memory/BufferArena.h"
 #include "../../../../models/GraphTypes.h"
 #include "../../../../models/qwen4exp/Qwen4ExpBufferId.h"
+#include "../../../../models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../../../../tensors/TensorClasses.h"
 #include "../../../../execution/local_execution/graph/ComputeGraph.h"
 #include <cmath>
@@ -259,7 +260,7 @@ std::string Qwen4ExpPredictorBuilder::appendHeadRead(ComputeGraph &graph,BufferA
 {
     requireContext(c,weights);
     if (trunk_ready.empty()) throw std::invalid_argument("Dense0 head requires the direct completed recursive4H write");
-    const auto &head=weights.hyper_connection_head;
+    const auto &head = qwen4exp::headWeightBindings(weights);
     const auto norm=gain(head.norm,c.layer.source().sourceLayer(),c.hidden*4);
     if (head.inject || !head.down || !head.up || head.down->identity.layer!=c.layer.source().sourceLayer() ||
         head.up->identity.layer!=c.layer.source().sourceLayer())

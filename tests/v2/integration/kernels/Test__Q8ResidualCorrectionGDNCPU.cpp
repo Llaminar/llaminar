@@ -10,6 +10,7 @@
  */
 #include <gtest/gtest.h>
 #include "../../utils/Qwen4ExpFAOutputStageFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "backends/BackendManager.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
@@ -115,9 +116,12 @@ void provePreparedOutput(bool fa_output, std::span<const int> row_counts)
   if(fa_output)
   {
    GraphConfig config;Qwen4ExpGraphConfigBuilder::populateFromDirectory(test::qwen4MetadataFixture(false),config);
-   config.default_device=DeviceId::cpu();config.qfn_hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
-   config.qfn_gdn_output_activation=QuantizedActivationOperandPrecision::SingleQ8;
-   config.qfn_fa_output_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+   config.default_device=DeviceId::cpu();
+   qwen4exp::updateGraphExtension(config,[](auto &ext) {
+    ext.hc_up_activation=QuantizedActivationOperandPrecision::SingleQ8;
+    ext.gdn_output_activation=QuantizedActivationOperandPrecision::SingleQ8;
+    ext.fa_output_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+   });
    faBuilder=std::make_unique<test::Qwen4ExpFAOutputStageBuilder>(config);faBuilder->setPreparedWeightStore(&store);
    faGate=std::make_unique<FP32Tensor>(std::vector<std::size_t>{std::size_t(m),std::size_t(k)});
    faGraph.addNode("layer3_attn_output_gate",std::make_unique<AttentionOutputGateStage>(AttentionOutputGateStage::Params{

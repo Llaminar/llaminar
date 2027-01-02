@@ -14,6 +14,7 @@
 #include "GpuPreparedGemmHarness.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/GatedRMSNormStage.h"
 #include "backends/BackendManager.h"
@@ -131,7 +132,9 @@ public:
             head_=weights("output_hc_");
             Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false),config);
             config.default_device=device;
-            config.qfn_hc_up_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+            qwen4exp::updateGraphExtension(config,[](auto &ext) {
+                ext.hc_up_activation=QuantizedActivationOperandPrecision::TwoTermQ8;
+            });
         }
         catch(...){retire();throw;}
     }
@@ -148,9 +151,13 @@ public:
         ModelWeightBindings bindings;
         bindings.get_layer_weights=[this](int layer) {
             if(layer!=0)throw std::invalid_argument("HC fixture was asked for another physical source layer");
-            LayerWeightBindings value;value.flash_next.attention=attention_;value.flash_next.ffn=ffn_;return value;
+            LayerWeightBindings value;
+            Qwen4ExpLayerWeights<const WeightBinding *> qfn;
+            qfn.attention=attention_;qfn.ffn=ffn_;
+            qwen4exp::setLayerWeightBindings(value,std::move(qfn));
+            return value;
         };
-        bindings.hyper_connection_head=head_;
+        qwen4exp::setHeadWeightBindings(bindings,head_);
         result->setWeightBindings(bindings);
         return result;
     }

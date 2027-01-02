@@ -9,6 +9,7 @@
  */
 #include "Qwen4ExpGraphConfigBuilder.h"
 #include "Qwen4ExpConfig.h"
+#include "Qwen4ExpGraphExtension.h"
 #include "../GraphTypes.h"
 #include "../qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "../../interfaces/IModelContext.h"
@@ -80,13 +81,15 @@ void Qwen4ExpGraphConfigBuilder::populateFromDirectory(const GGUFModel &model, G
     config.mtp_verifier_outcome_ownership = MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal;
     config.mtp_request_terminal_hidden_publication = MTPRequestTerminalHiddenPublicationPolicy::GraphCapturedDeviceGeometry;
     config.mtp_shifted_prefill_hidden_publication = MTPShiftedPrefillHiddenPublicationPolicy::GraphIntegratedKVTransaction;
-    config.flash_next = std::move(exact);
-    // Planning and native graph construction consume this same immutable
-    // selection, including replay and persistent-prefix compatibility.
-    config.qfn_hc_up_activation = debugEnv().gemm.qfn_hc_up_activation;
-    config.qfn_gdn_output_activation = debugEnv().gemm.qfn_gdn_output_activation;
-    config.qfn_fa_output_activation = debugEnv().gemm.qfn_fa_output_activation;
-    config.qfn_gdn_qkv_activation = debugEnv().gemm.qfn_gdn_qkv_activation;
+    qwen4exp::updateGraphExtension(config, [&](qwen4exp::Qwen4ExpGraphExtension &ext) {
+        ext.config = std::move(exact);
+        // Planning and native graph construction consume this same immutable
+        // selection, including replay and persistent-prefix compatibility.
+        ext.hc_up_activation = debugEnv().gemm.qfn_hc_up_activation;
+        ext.gdn_output_activation = debugEnv().gemm.qfn_gdn_output_activation;
+        ext.fa_output_activation = debugEnv().gemm.qfn_fa_output_activation;
+        ext.gdn_qkv_activation = debugEnv().gemm.qfn_gdn_qkv_activation;
+    });
 }
 
 ModelWeights Qwen4ExpGraphConfigBuilder::buildWeights(WeightAccessor get_weight)
@@ -98,15 +101,15 @@ ModelWeights Qwen4ExpGraphConfigBuilder::buildWeights(WeightAccessor get_weight)
     if (!get_weight("token_embd.weight") || !get_weight("output.weight"))
         throw std::invalid_argument("Flash Next requires distinct token embedding and vocabulary head weights");
     weights.final_norm = nullptr;
-    weights.hyper_connection_head = loadHyperConnectionWeights(
-        [get_weight](const std::string &name) { return get_weight(name).get(); }, "output_hc_");
+    qwen4exp::setHeadWeights(weights, loadHyperConnectionWeights(
+        [get_weight](const std::string &name) { return get_weight(name).get(); }, "output_hc_"));
     auto base = weights.get_layer_weights;
     weights.get_layer_weights = [get_weight, base](int layer_index)
     {
         auto layer = base(layer_index);
         const std::string prefix = "blk." + std::to_string(layer_index) + ".";
-        layer.flash_next = loadQwen4ExpLayerWeights(
-            [get_weight, &prefix](const std::string &name) { return get_weight(prefix + name).get(); });
+        qwen4exp::setLayerWeights(layer, loadQwen4ExpLayerWeights(
+            [get_weight, &prefix](const std::string &name) { return get_weight(prefix + name).get(); }));
         return layer;
     };
     return weights;

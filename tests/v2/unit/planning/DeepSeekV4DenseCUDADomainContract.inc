@@ -441,8 +441,10 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDAFragmentRouterKeepsOriginalHashAndSco
     INT32Tensor hash({32u, 2u});
     FP32Tensor bias({4u});
     LayerWeights weights;
-    weights.deepseek_v4.hash_table = &hash;
-    weights.deepseek_v4.router_bias = &bias;
+    DeepSeekV4LayerWeights<TensorBase *> dsv4_weights;
+    dsv4_weights.hash_table = &hash;
+    dsv4_weights.router_bias = &bias;
+    deepseek4::setLayerWeights(weights, std::move(dsv4_weights));
     const std::int32_t recordedToken = 7; // Address identity only; no GPU dereference in the contract test.
     ForwardInput input{};
     input.token_ids_device = &recordedToken;

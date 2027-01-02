@@ -2697,10 +2697,11 @@ namespace llaminar2
             graph.addNode(norm, ComputeStageFactory::createFusedResidualNorm(p), device);
         }
         const auto owner = std::make_shared<MoERoutedPipelineKernelOwner>();
-        const bool original_m1_hidden_q8=core_.config().flash_next&&core_.config().qfn_hidden_q8_reuse_candidate&&!mtp&&!grouped&&
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(core_.config());
+        const bool original_m1_hidden_q8=qfn_ext.config&&qfn_ext.hidden_q8_reuse_candidate&&!mtp&&!grouped&&
             phase==MoEOverlayServicePhaseHint::Decode;
         if(original_m1_hidden_q8) {
-            if(rows!=1||count||core_.config().qfn_resident_ffn_candidate||deviceMoEWeightFormatIsFloating(
+            if(rows!=1||count||qfn_ext.resident_ffn_candidate||deviceMoEWeightFormatIsFloating(
                     MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(source.fragment_family).weightFormat())||
                !owner->router_q8_publication->requireOriginalM1Consumer(buffers.normalized,core_.config().d_model))
                 throw std::invalid_argument("QFN hidden Q8 reuse requires original quantized fully-active ordinary M1 rows");
@@ -2749,15 +2750,15 @@ namespace llaminar2
         // These independent diagnostic policies select only the original ROCm
         // ordinary-main native M1 transaction. Grouped verification, predictor,
         // shared/floating programs retain their declared Staged implementations.
-        const bool original_main_m1=core_.config().flash_next&&!mtp&&!grouped&&
+        const bool original_main_m1=qfn_ext.config&&!mtp&&!grouped&&
             phase==MoEOverlayServicePhaseHint::Decode;
-        if(original_main_m1&&(core_.config().qfn_gate_up_completion_candidate||core_.config().qfn_down_completion_candidate))
+        if(original_main_m1&&(qfn_ext.gate_up_completion_candidate||qfn_ext.down_completion_candidate))
         {
-            if(!device.is_rocm()||rows!=1||core_.config().qfn_resident_ffn_candidate||deviceMoEWeightFormatIsFloating(
+            if(!device.is_rocm()||rows!=1||qfn_ext.resident_ffn_candidate||deviceMoEWeightFormatIsFloating(
                 MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(source.fragment_family).weightFormat()))
                 throw std::invalid_argument("QFN completion requires the original native ROCm ordinary-main M1 program");
-            if(core_.config().qfn_gate_up_completion_candidate)local.gate_up_publication=MoEGateUpPublicationPolicy::LastProducer;
-            if(core_.config().qfn_down_completion_candidate)local.down_publication=MoEDownPublicationPolicy::LastProducerRouteFold;
+            if(qfn_ext.gate_up_completion_candidate)local.gate_up_publication=MoEGateUpPublicationPolicy::LastProducer;
+            if(qfn_ext.down_completion_candidate)local.down_publication=MoEDownPublicationPolicy::LastProducerRouteFold;
         }
         if (count) local.live_rows = DeviceRowRange::deviceCounted(rows, count);
         local.prefix = prefix + "local_routed/"; local.router_node = router;
@@ -2871,11 +2872,11 @@ namespace llaminar2
         if (!local.ungated_shared_fold && !rocm_concurrent_dual_q8_shared)
             graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
-        const bool has_retained_m1_sources = core_.config().flash_next &&
-            (mtp ? core_.config().flash_next->hasRetainedM1HCFFNPredictorSources(layer_idx)
-                 : core_.config().flash_next->hasRetainedM1HCFFNSources(layer_idx));
-        if(core_.config().flash_next && core_.config().d_model == 2560 && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
-            ((!mtp && core_.config().qfn_resident_ffn_candidate) || qfnRetainedM1HCFFNEnabled(
+        const bool has_retained_m1_sources = qfn_ext.config &&
+            (mtp ? qfn_ext.config->hasRetainedM1HCFFNPredictorSources(layer_idx)
+                 : qfn_ext.config->hasRetainedM1HCFFNSources(layer_idx));
+        if(qfn_ext.config && core_.config().d_model == 2560 && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
+            ((!mtp && qfn_ext.resident_ffn_candidate) || qfnRetainedM1HCFFNEnabled(
                 core_.config().moe.routed_expert_plan && core_.config().moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*core_.config().moe.routed_expert_plan) &&
                 has_retained_m1_sources)))

@@ -11,6 +11,7 @@
 #include "../../../utils/PreparedWeightTestHarness.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "tensors/Tensors.h"
 #include <gtest/gtest.h>
 
@@ -60,7 +61,7 @@ struct Source final
     {
         Qwen4ExpGraphConfigBuilder::populateFromDirectory(test::qwen4MetadataFixture(false), config);
         config.default_device = DeviceId::cpu();
-        config.qfn_gdn_qkv_activation = two;
+        qwen4exp::updateGraphExtension(config, [](auto &ext) { ext.gdn_qkv_activation = two; });
         prepared.binding.slice = {.source_rows=10240, .source_cols=2560, .row_count=10240, .col_count=2560};
     }
     Q8_0Tensor tensor; ///< Original source outlives its immutable prepared store.
@@ -104,7 +105,8 @@ TEST(Qwen4ExpGDNQKVRows, PreparedOriginalSourceRetainsCanonicalCompactQuery)
     }
     auto decode = query(1); decode.execution_phase = ForwardExecutionPhase::Decode;
     EXPECT_TRUE(graph.rows(decode, &source.tensor, &source.prepared.binding));
-    auto ordinary = source.config; ordinary.qfn_gdn_qkv_activation = single;
+    auto ordinary = source.config;
+    qwen4exp::updateGraphExtension(ordinary, [](auto &ext) { ext.gdn_qkv_activation = single; });
     QueryGraph unchanged(ordinary);
     EXPECT_FALSE(unchanged.rows(query(9), nullptr, nullptr));
 }

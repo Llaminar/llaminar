@@ -12,6 +12,7 @@
 #include "DeepSeekV4BufferId.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4GraphExtension.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "memory/BufferArena.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
@@ -438,11 +439,12 @@ std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &g, int
 
 RoutedProjectionWorkspaceOwnership graphProjectionOwnership(const GraphConfig &config)
 {
-    const bool native = config.deepseek_v4 && config.default_device.is_cuda() &&
+    const bool has_dsv4 = deepseek4::config(config) != nullptr;
+    const bool native = has_dsv4 && config.default_device.is_cuda() &&
         config.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
         config.tp_ctx && config.tp_ctx->isLocal() && config.tp_ctx->degree() > 1;
     const auto path = selectGPUIntermediateShardGraphPath(config.moe.routed_expert_plan.get(),
-        config.default_device, native, bool(config.deepseek_v4), retainsMTPGraphCapacity(config.mtp));
+        config.default_device, native, has_dsv4, retainsMTPGraphCapacity(config.mtp));
     const auto owner = routedProjectionWorkspaceOwnership(path);
     if (owner == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard &&
         (config.attention_state_owner != AttentionStateOwner::ModelBanks || config.isHybridQ16() ||

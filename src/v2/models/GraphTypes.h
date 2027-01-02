@@ -46,9 +46,7 @@
 #include "../loaders/WeightPlan.h"
 #include "../utils/DebugEnv.h"
 #include "../utils/ToolCallTypes.h"
-#include "qwen4exp/Qwen4ExpWeights.h"
-#include "deepseek4/DeepSeekV4Weights.h"
-#include "nemochonk/NemoChonkWeights.h"
+#include "ModelGraphExtension.h"
 #include "../execution/serving/ModelServingState.h"
 #include <algorithm>
 #include <cctype>
@@ -72,10 +70,6 @@ namespace llaminar2
     // Forward declarations
     class TensorBase;
     class ReadAheadNativeResourceFamily;
-    class Qwen4ExpConfig;
-    class DeepSeekV4Config;
-    namespace deepseek4 { class DeepSeekV4VerifierWorkspace; class DeepSeekV4ServingRows; }
-    class NemoChonkConfig;
     class ResolvedImmutableRowTablePlacement;
     class IKVCache;
     class PooledKVBlockForward;
@@ -137,19 +131,34 @@ namespace llaminar2
         int d_ff = 0;           ///< FFN intermediate dimension
         int vocab_size = 0;     ///< Vocabulary size
 
-        /// Exact Flash Next metadata contract. Null denotes the ordinary single residual stream.
-        std::shared_ptr<const Qwen4ExpConfig> flash_next;
+        /// Opaque immutable model-owned graph extension (null for generic/synthetic models).
+        std::shared_ptr<const IModelGraphExtension> model_extension;
 
-        /// Exact DeepSeek-V4 metadata contract (Sinkhorn hyper-connections, compressed sparse
-        /// attention, sqrt-softplus routing). Mutually exclusive with flash_next.
-        std::shared_ptr<const DeepSeekV4Config> deepseek_v4;
-        /// Exact participant-local DSpark tentative bank contract; null for ordinary target execution.
-        std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> deepseek_v4_verifier;
-        /** Memory for the decode bodies of a serving session on GPUs. The graph builds them with a builder of its own. */
-        std::shared_ptr<const deepseek4::DeepSeekV4ServingRows> deepseek_v4_serving_rows;
+        /** @return Typed pointer to the concrete model extension, or nullptr when absent/different. */
+        template <typename ExtensionT>
+        [[nodiscard]] const ExtensionT *modelExtensionAs() const noexcept
+        {
+            return dynamic_cast<const ExtensionT *>(model_extension.get());
+        }
 
-        /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
-        std::shared_ptr<const NemoChonkConfig> nemochonk;
+        /**
+         * @brief Copy-on-write update of the model-owned extension attached to this config.
+         * @throws std::invalid_argument When a different model family's extension is already bound.
+         */
+        template <typename ExtensionT, typename Fn>
+        void updateModelExtension(Fn &&fn)
+        {
+            std::shared_ptr<ExtensionT> next;
+            if (const auto *existing = dynamic_cast<const ExtensionT *>(model_extension.get()))
+                next = std::make_shared<ExtensionT>(*existing);
+            else if (!model_extension)
+                next = std::make_shared<ExtensionT>();
+            else
+                throw std::invalid_argument("Conflicting model graph extensions on GraphConfig");
+            fn(*next);
+            model_extension = std::move(next);
+        }
+
         /// Serving requests keep their attention state in pages and seats; the arena has no bank for it.
         bool paged_serving_state = false;
         /** @return What a serving request keeps, for models that do not keep K and V in a selectable codec. */
@@ -157,86 +166,15 @@ namespace llaminar2
         /** @return What a serving request keeps beside K and V, for models with sparse attention. */
         std::optional<SparseServingState> sparseServingState() const;
 
-        /// Frozen family-level ordinary prefill arithmetic contract of the
-        /// DeepSeek-V4 terminal head-mix projection ("hc_head_mixes"). The
-        /// graph builder that owns the operator resolves this once per family
-        /// (CUDA prefill uses the M-invariant fixed-order body; every other
-        /// family keeps shape-selected ordinary arithmetic). Prefix-cache
-        /// identity hashes it so RAM/SSD payloads (terminal hidden and
-        /// terminal logits) can never be restored across a changed head-mix
-        /// arithmetic contract. Never keyed on whichever chunk ran last: the
-        /// family contract is independent of the M of any individual bucket.
-        PrefillProjectionArithmetic deepseek4_head_mix_arithmetic =
-            PrefillProjectionArithmetic::Ordinary;
-
         /** @return Whether the residual stream is a widened multi-branch trunk. */
-        [[nodiscard]] bool usesResidualTrunk() const noexcept { return flash_next || deepseek_v4; }
+        [[nodiscard]] bool usesResidualTrunk() const noexcept
+        {
+            return model_extension && model_extension->usesResidualTrunk();
+        }
 
         /// Owner of every layer's attention state (ModelCapabilities::attention_state). ModelBanks
         /// builds a frontier-only canonical cache of `model_state` layers.
         AttentionStateOwner attention_state_owner = AttentionStateOwner::KVCache;
-
-        /// Exact admitted attention program; graph construction must not re-read DebugEnv.
-        qwen4exp::QwenSparseAttentionArithmetic attention_arithmetic =
-            qwen4exp::QwenSparseAttentionArithmetic::FixedFP32; ///< Same admitted arithmetic
-                                                                ///< consumed by execution.
-        qwen4exp::QwenSparseAttentionPhaseSchedule attention_phase_schedule = qwen4exp::QwenSparseAttentionPhaseSchedule::Uniform;
-        /**
-         * @brief Copy this actual device's already-admitted QSA pair, without resolving defaults.
-         * @param participants Immutable projection derived from the successful device_inputs.
-         * @throws std::invalid_argument For a foreign model, missing or conflicting participant.
-         * @details Both assignments occur only after lookup validates the complete source policy.
-         */
-        void bindAdmittedQwenSparseAttentionProgram(
-            const std::shared_ptr<
-                const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>> &participants)
-        {
-            if (!flash_next)
-                throw std::invalid_argument(
-                    "QSA admission binding requires registered Flash Next metadata");
-            if (pp_layer_offset < 0 || n_layers <= 0 ||
-                static_cast<size_t>(pp_layer_offset) > layer_types.size() ||
-                static_cast<size_t>(n_layers) >
-                    layer_types.size() - static_cast<size_t>(pp_layer_offset))
-                throw std::invalid_argument("QSA factory has an invalid declared layer interval");
-            const auto first = layer_types.begin() + pp_layer_offset;
-            if (std::none_of(first,
-                             first + n_layers,
-                             [](const auto &kind) { return kind == "full_attention"; }))
-                return; // No QSA consumer exists in this stage; no policy lookup or native work
-                        // occurs.
-            const auto program = qwen4exp::admittedQwenSparseAttentionPolicy(
-                participants, default_device, pp_layer_offset, pp_layer_offset + n_layers - 1);
-            if (program.arithmetic != qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
-                (resolveKVCacheStoragePrecision(kv_cache_precision, default_device.is_cpu()) !=
-                     ActivationPrecision::FP16 ||
-                 head_dim != 256 || partial_rotary_factor != 0.25f))
-                throw std::invalid_argument(
-                    "QSA graph geometry disagrees with its admitted FP16 program");
-            if (program.schedule == qwen4exp::QwenSparseAttentionPhaseSchedule::Prefill8Decode33 &&
-                max_request_count != 1)
-                throw std::invalid_argument(
-                    "QSA graph requests disagree with its admitted split program");
-            attention_arithmetic = program.arithmetic;
-            attention_phase_schedule = program.schedule;
-        }
-
-        /// Frozen HC-up activation arithmetic; ordinary models never consume it.
-        QuantizedActivationOperandPrecision qfn_hc_up_activation = kDefaultQwen4ExpHCUpActivation;
-        bool qfn_resident_ffn_candidate=false; ///< Frozen opt-in exact participant-local resident FFN transaction.
-        bool qfn_hidden_q8_reuse_candidate=false; ///< Explicit original fully-active M1 router/routed/shared Q8 publication.
-        bool qfn_hc_down_publish_candidate=false; ///< Original down-reducer HC publication, no new numerical program.
-        bool qfn_hc_down_lookahead_candidate=false; ///< Diagnostic original HC publication producer load schedule, defaultoff.
-        bool qfn_hc_norm_q8_candidate=false; ///< Frozen ordinary M1 original branch-norm/SingleQ8 publication candidate.
-        bool qfn_hc_short_k_read_candidate=false; ///< Frozen opt-in exact producer-grid HC up/read on ordinary GPU M1.
-        bool qfn_gate_up_completion_candidate=false; ///< Explicit original ROCm ordinary-main M1 producer/fold completion.
-        bool qfn_down_completion_candidate=false; ///< Explicit original ROCm ordinary-main M1 down/weighted-route/slot completion.
-        /// Frozen QFN GDN-output activation arithmetic; independent of HC and alpha/beta.
-        QuantizedActivationOperandPrecision qfn_gdn_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
-        /// Frozen main-only QFN FA-output correction; predictor, HC and GDN remain independent.
-        QuantizedActivationOperandPrecision qfn_fa_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
-        /// Frozen original-main GDN QKV correction; independent of Z, alpha/beta and output projection.
-        QuantizedActivationOperandPrecision qfn_gdn_qkv_activation = QuantizedActivationOperandPrecision::SingleQ8;
 
         /** @return Residual/PP transport width, independently of block compute width. */
         [[nodiscard]] int residualWidth() const;
@@ -317,7 +255,6 @@ namespace llaminar2
         float rms_norm_eps = 1e-6f;
         float rope_theta = 10000.0f;
         ActivationPrecision activation_precision = ActivationPrecision::FP32;
-        deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
         // =================================================================
         // Q16 KV Cache VNNI Safety (Phase 5.4)
@@ -352,7 +289,6 @@ namespace llaminar2
         std::shared_ptr<const ResolvedImmutableRowTablePlacement> ngram_table_placement;
         /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
-        std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Actual Rank-owned fixed-head producer composition; no live state.
         /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy. */
         LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
@@ -429,9 +365,12 @@ namespace llaminar2
             return lm_head_column_parallel && mirrored;
         }
 
-        /** @return Mandatory origin from exact model identity; callers cannot select another QFN convention. */
+        /** @return Mandatory shifted-MTP cache origin from the model extension. */
         [[nodiscard]] MTPShiftedCacheOrigin mtpShiftedCacheOrigin() const noexcept
-        { return flash_next ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly; }
+        {
+            return model_extension ? model_extension->mtpShiftedCacheOrigin()
+                                   : MTPShiftedCacheOrigin::SuccessorPairsOnly;
+        }
 
         /**
          * @brief Return whether TP participants bind a complete MTP predictor block.
@@ -1173,9 +1112,8 @@ namespace llaminar2
      */
     struct LayerWeights
     {
-        Qwen4ExpLayerWeights<TensorBase *> flash_next; ///< Typed branch, indexer and PLE views.
-        DeepSeekV4LayerWeights<TensorBase *> deepseek_v4; ///< DeepSeek-V4 extension views.
-        NemoChonkLayerWeights nemochonk;               ///< Typed GDP, MQA+DSA, Wide-Res, and Latent Shortcut MoE views.
+        /// Model-owned per-layer extension weights (null for generic/core-only layers).
+        std::shared_ptr<const IModelLayerWeights> model_weights;
         // Attention weights (Full Attention layers)
         TensorBase *wq = nullptr;        ///< Query projection
         TensorBase *wk = nullptr;        ///< Key projection
@@ -1241,8 +1179,8 @@ namespace llaminar2
      */
     struct LayerWeightBindings
     {
-        Qwen4ExpLayerWeights<const WeightBinding *> flash_next; ///< Frozen extension identities.
-        DeepSeekV4LayerWeights<const WeightBinding *> deepseek_v4; ///< Frozen DeepSeek-V4 identities.
+        /// Model-owned per-layer frozen weight bindings (null for generic/core-only layers).
+        std::shared_ptr<const IModelLayerWeightBindings> model_weights;
         // Attention weights (Full Attention layers)
         const WeightBinding *wq = nullptr;
         const WeightBinding *wk = nullptr;
@@ -1296,8 +1234,8 @@ namespace llaminar2
      */
     struct MTPDepthWeights
     {
-        HyperConnectionWeights<TensorBase *> hyper_connection_head;
-        TensorBase *nemochonk_hc_head_read = nullptr; ///< [3] NemoChonk trunk head wide-res readout weights. ///< Predictor's terminal branch mixer.
+        /// Model-owned depth/head extension weights (null for generic predictors).
+        std::shared_ptr<const IModelWeightBundle> model_weights;
         int depth_index = 0;
         int source_layer_index = -1;
         bool nextn_block_layout = false;
@@ -1446,7 +1384,8 @@ namespace llaminar2
 
     struct MTPDepthWeightBindings
     {
-        HyperConnectionWeights<const WeightBinding *> hyper_connection_head;
+        /// Model-owned depth/head frozen weight bindings (null for generic predictors).
+        std::shared_ptr<const IModelWeightBundleBindings> model_weights;
         int depth_index = 0;
         int source_layer_index = -1;
         bool nextn_block_layout = false;
@@ -1475,8 +1414,7 @@ namespace llaminar2
     inline LayerWeights toLegacyLayerWeights(const LayerWeightBindings &bindings)
     {
         LayerWeights weights;
-        weights.flash_next = mapQwen4ExpLayerWeights(bindings.flash_next, legacyTensor);
-        weights.deepseek_v4 = mapDeepSeekV4LayerWeights(bindings.deepseek_v4, legacyTensor);
+        weights.model_weights = bindings.model_weights ? bindings.model_weights->toLegacy() : nullptr;
         weights.wq = legacyTensor(bindings.wq);
         weights.wk = legacyTensor(bindings.wk);
         weights.wv = legacyTensor(bindings.wv);
@@ -1521,7 +1459,7 @@ namespace llaminar2
     inline MTPDepthWeights toLegacyMTPDepthWeights(const MTPDepthWeightBindings &bindings)
     {
         MTPDepthWeights weights;
-        weights.hyper_connection_head = mapHyperConnectionWeights(bindings.hyper_connection_head, legacyTensor);
+        weights.model_weights = bindings.model_weights ? bindings.model_weights->toLegacy() : nullptr;
         weights.depth_index = bindings.depth_index;
         weights.source_layer_index = bindings.source_layer_index;
         weights.nextn_block_layout = bindings.nextn_block_layout;
@@ -1550,8 +1488,8 @@ namespace llaminar2
      */
     struct ModelWeightBindings
     {
-        HyperConnectionWeights<const WeightBinding *> hyper_connection_head;
-        DeepSeekV4HyperConnectionWeights<const WeightBinding *> deepseek_v4_head; ///< output_hc_{fn,base,scale}.
+        /// Model-owned model-level frozen weight bindings (null for generic models).
+        std::shared_ptr<const IModelWeightBundleBindings> model_weights;
         const WeightBinding *embedding_table = nullptr;
         const WeightBinding *final_norm = nullptr;
         const WeightBinding *lm_head = nullptr;
@@ -1571,9 +1509,8 @@ namespace llaminar2
      */
     struct ModelWeights
     {
-        HyperConnectionWeights<TensorBase *> hyper_connection_head;
-        DeepSeekV4HyperConnectionWeights<TensorBase *> deepseek_v4_head; ///< output_hc_{fn,base,scale}.
-        TensorBase *nemochonk_hc_head_read = nullptr; ///< [3] NemoChonk trunk head wide-res readout weights.
+        /// Model-owned model-level legacy tensor weights (null for generic models).
+        std::shared_ptr<const IModelWeightBundle> model_weights;
         TensorBase *embedding_table = nullptr; ///< [vocab_size, d_model]
         TensorBase *final_norm = nullptr;      ///< [d_model]
         TensorBase *lm_head = nullptr;         ///< [vocab_size, d_model]
@@ -1586,9 +1523,7 @@ namespace llaminar2
     inline ModelWeights toLegacyModelWeights(const ModelWeightBindings &bindings)
     {
         ModelWeights weights;
-        weights.hyper_connection_head = mapHyperConnectionWeights(bindings.hyper_connection_head, legacyTensor);
-        weights.deepseek_v4_head = {legacyTensor(bindings.deepseek_v4_head.fn), legacyTensor(bindings.deepseek_v4_head.base),
-                                    legacyTensor(bindings.deepseek_v4_head.scale)};
+        weights.model_weights = bindings.model_weights ? bindings.model_weights->toLegacy() : nullptr;
         weights.embedding_table = legacyTensor(bindings.embedding_table);
         weights.final_norm = legacyTensor(bindings.final_norm);
         weights.lm_head = legacyTensor(bindings.lm_head);
@@ -1653,8 +1588,8 @@ namespace llaminar2
         depth.pre_fc_norm_hidden = get("nextn.hnorm.weight");
         depth.pre_fc_norm_embedding = get("nextn.enorm.weight");
         depth.final_norm = get("nextn.shared_head_norm.weight");
-        depth.hyper_connection_head = loadHyperConnectionWeights(get, "nextn.hc_head_");
-        depth.fa_block.flash_next = loadQwen4ExpLayerWeights(get);
+        depth.model_weights = ModelWeightBindingLoaderRegistry::loadNextNDepthWeights(get);
+        depth.fa_block.model_weights = ModelWeightBindingLoaderRegistry::loadLayerWeights(get);
 
         depth.fa_block.wq = get("attn_q.weight");
         depth.fa_block.wk = get("attn_k.weight");
@@ -1744,12 +1679,7 @@ namespace llaminar2
         bindings.embedding_table = optionalGlobalBinding(weight_set, "token_embd.weight");
         bindings.final_norm = optionalGlobalBinding(weight_set, "output_norm.weight");
         bindings.lm_head = optionalGlobalBinding(weight_set, "output.weight");
-        bindings.hyper_connection_head = loadHyperConnectionWeights(
-            [&weight_set](const std::string &name) { return optionalGlobalBinding(weight_set, name); },
-            "output_hc_");
-        bindings.deepseek_v4_head = {optionalGlobalBinding(weight_set, "output_hc_fn.weight"),
-                                     optionalGlobalBinding(weight_set, "output_hc_base.weight"),
-                                     optionalGlobalBinding(weight_set, "output_hc_scale.weight")};
+        bindings.model_weights = ModelWeightBindingLoaderRegistry::loadModelWeights(weight_set);
         bindings.mtp = makeMTPWeightBindings(weight_set);
         bindings.get_layer_weights = [&weight_set, preferred_device](int layer_idx)
         {
@@ -1798,8 +1728,7 @@ namespace llaminar2
             layer.shared_expert_up = get("ffn_up_shexp.weight");
             layer.shared_expert_down = get("ffn_down_shexp.weight");
             layer.shared_expert_gate_inp = get("ffn_gate_inp_shexp.weight");
-            layer.flash_next = loadQwen4ExpLayerWeights(get);
-            layer.deepseek_v4 = loadDeepSeekV4LayerWeights(get);
+            layer.model_weights = ModelWeightBindingLoaderRegistry::loadLayerWeights(get);
             return layer;
         };
         return bindings;
@@ -1932,14 +1861,5 @@ namespace llaminar2
         /// Per-layer activation buffers
         ActivationBuffers layer_buffers;
     };
-
-    // =========================================================================
-    // Backward-compatible type aliases
-    // =========================================================================
-    using QwenStandardGraphConfig = GraphConfig;
-    using Qwen2LayerWeights = LayerWeights;
-    using Qwen2ModelWeights = ModelWeights;
-    using Qwen2ActivationBuffers = ActivationBuffers;
-    using Qwen2ModelBuffers = ModelBuffers;
 
 } // namespace llaminar2

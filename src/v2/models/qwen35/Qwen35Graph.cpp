@@ -35,6 +35,7 @@
 #include "../../utils/Logger.h"
 
 #include "../qwen4exp/Qwen4ExpConfig.h"
+#include "../qwen4exp/Qwen4ExpGraphExtension.h"
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -972,11 +973,12 @@ namespace llaminar2
         TensorBase *weight, const WeightBinding *binding, int source_layer, int seq_len,
         int batch_size, DeviceId device, const int32_t *lengths) const
     {
-        if (!config_.flash_next || config_.qfn_gdn_qkv_activation == QuantizedActivationOperandPrecision::SingleQ8)
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
+        if (!qfn_ext.config || qfn_ext.gdn_qkv_activation == QuantizedActivationOperandPrecision::SingleQ8)
             return std::nullopt;
         const auto precision = Qwen4ExpProjectionWorkspace::gdnQKVPrecision(
-            config_.qfn_gdn_qkv_activation, true, binding ? binding->identity.role : WeightRole::Other,
-            binding ? binding->identity.canonical_name : std::string_view{}, config_.flash_next.get());
+            qfn_ext.gdn_qkv_activation, true, binding ? binding->identity.role : WeightRole::Other,
+            binding ? binding->identity.canonical_name : std::string_view{}, qfn_ext.config.get());
         if (precision != QuantizedActivationOperandPrecision::TwoTermQ8 || !binding || !binding->immutable ||
             !weight || binding->tensor != weight ||
             binding->identity.layer != source_layer ||
@@ -986,7 +988,7 @@ namespace llaminar2
         (void)requireQ8ResidualSourceFormat(tensorTypeName(weight->native_type()),seq_len,
             static_cast<int>(weight->rows()),static_cast<int>(weight->cols()));
         Qwen4ExpProjectionWorkspace::validateGDNQKVInvocation(precision, true, binding->identity.role,
-            binding->identity.canonical_name, config_.flash_next.get(), batch_size, binding->slice);
+            binding->identity.canonical_name, qfn_ext.config.get(), batch_size, binding->slice);
         if (weight->shape().size() != 2 || weight->shape()[0] != binding->slice.source_rows ||
             weight->shape()[1] != binding->slice.source_cols)
             throw std::invalid_argument("QFN GDN-QKV TwoTermQ8 must retain the whole original mixed-QKV matrix");
@@ -1004,7 +1006,7 @@ namespace llaminar2
             saved.expert_ids.empty() && !saved.inner_is_presliced;
         if (!whole_record)
             Qwen4ExpProjectionWorkspace::validateGDNQKVInvocation(precision, true, stored->identity.role,
-                stored->identity.canonical_name, config_.flash_next.get(), batch_size, saved);
+                stored->identity.canonical_name, qfn_ext.config.get(), batch_size, saved);
         if (device.is_gpu() && modelForwardInput().sequence_lengths_device != lengths)
             throw std::invalid_argument("QFN GDN-QKV formal count differs from the original forward query owner");
         const auto rows = singleRequestProjectionQueryRows(seq_len, device);
@@ -1019,11 +1021,12 @@ namespace llaminar2
         DeviceId device, const int32_t *lengths) const
     {
         const auto baseline = projectionVerifierRows(device, seq_len, batch_size, lengths);
-        if (!config_.flash_next ||
-            config_.qfn_gdn_output_activation == QuantizedActivationOperandPrecision::SingleQ8)
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
+        if (!qfn_ext.config ||
+            qfn_ext.gdn_output_activation == QuantizedActivationOperandPrecision::SingleQ8)
             return baseline;
         const auto precision = Qwen4ExpProjectionWorkspace::gdnOutputPrecision(
-            config_.qfn_gdn_output_activation, true,
+            qfn_ext.gdn_output_activation, true,
             binding ? binding->identity.role : WeightRole::Other,
             binding ? binding->identity.canonical_name : std::string_view{});
         if (precision != QuantizedActivationOperandPrecision::TwoTermQ8 || !binding ||
@@ -1055,9 +1058,10 @@ namespace llaminar2
         std::optional<GEMMStage::GatedNormPublication> gated_norm)
     {
         if(forward_input_construction_)applyForwardGraphConstructionIntent(graph,*forward_input_construction_);
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         const auto rows = gdnOutputProjectionRows(weight, binding, seq_len, batch_size, device, lengths);
         const auto precision = Qwen4ExpProjectionWorkspace::gdnOutputPrecision(
-            config_.qfn_gdn_output_activation, config_.flash_next != nullptr,
+            qfn_ext.gdn_output_activation, qfn_ext.config != nullptr,
             binding ? binding->identity.role : WeightRole::Other,
             binding ? binding->identity.canonical_name : std::string_view{});
         if(gated_norm) {
@@ -1090,12 +1094,13 @@ namespace llaminar2
         int batch_size, DeviceId device, const int32_t *lengths) const
     {
         const auto baseline = projectionVerifierRows(device, seq_len, batch_size, lengths);
-        if (!config_.flash_next ||
-            config_.qfn_fa_output_activation == QuantizedActivationOperandPrecision::SingleQ8)
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
+        if (!qfn_ext.config ||
+            qfn_ext.fa_output_activation == QuantizedActivationOperandPrecision::SingleQ8)
             return baseline;
-        const int main_layers = static_cast<int>(config_.flash_next->mainLayers());
+        const int main_layers = static_cast<int>(qfn_ext.config->mainLayers());
         const auto precision = Qwen4ExpProjectionWorkspace::faOutputPrecision(
-            config_.qfn_fa_output_activation, true,
+            qfn_ext.fa_output_activation, true,
             binding ? binding->identity.role : WeightRole::Other,
             binding ? binding->identity.canonical_name : std::string_view{}, main_layers);
         if (precision != QuantizedActivationOperandPrecision::TwoTermQ8 || !binding ||
@@ -1142,13 +1147,14 @@ namespace llaminar2
     {
         if (forward_input_construction_)
             applyForwardGraphConstructionIntent(graph, *forward_input_construction_);
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         const auto rows = faOutputProjectionRows(weight, binding, source_layer, seq_len,
             batch_size, device, lengths);
         const auto precision = Qwen4ExpProjectionWorkspace::faOutputPrecision(
-            config_.qfn_fa_output_activation, config_.flash_next != nullptr,
+            qfn_ext.fa_output_activation, qfn_ext.config != nullptr,
             binding ? binding->identity.role : WeightRole::Other,
             binding ? binding->identity.canonical_name : std::string_view{},
-            config_.flash_next ? static_cast<int>(config_.flash_next->mainLayers()) : 0);
+            qfn_ext.config ? static_cast<int>(qfn_ext.config->mainLayers()) : 0);
         return addWoProjection(graph, prefix, buffers, weight, binding,
             seq_len * batch_size, device, dependency, "wo_proj", rows,
             Qwen4ExpProjectionArithmetic::Ordinary, precision);
@@ -1475,11 +1481,12 @@ namespace llaminar2
         if (!force_decode_equivalent_gdn_verifier_prefill && total_tokens > 1)
             proj_params.prefill_live_rows = prefillCollectiveRows(device, total_tokens);
 
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         proj_params.qkv_operand_precision = Qwen4ExpProjectionWorkspace::gdnQKVPrecision(
-            config_.qfn_gdn_qkv_activation, config_.flash_next != nullptr,
+            qfn_ext.gdn_qkv_activation, qfn_ext.config != nullptr,
             layer_bindings.attn_qkv ? layer_bindings.attn_qkv->identity.role : WeightRole::Other,
             layer_bindings.attn_qkv ? layer_bindings.attn_qkv->identity.canonical_name : std::string_view{},
-            config_.flash_next.get());
+            qfn_ext.config.get());
         proj_params.qkv_row_range = qkv_projection_rows;
 
         proj_params.input_buffer_id = BufferId::NORMALIZED;
@@ -1697,12 +1704,12 @@ namespace llaminar2
         graph.addDependency(prefix + "gdn_recurrence", short_conv_ready);
 
         std::string gdn_state_ready_node = prefix + "gdn_recurrence";
-        // For Qwen4Exp (`config_.flash_next != nullptr`), place `gdn_live_state_allgather`
+        // For Qwen4Exp (`qwen4exp::config(config_) != nullptr`), place `gdn_live_state_allgather`
         // immediately after `local_projection_ready` (before `gdn_wo_allreduce`) so the
         // participant-local `gdn_proj -> short_conv -> gdn_recurrence -> [gated_norm] -> gdn_out_proj`
         // chain stays closed for persistent prefill GDN megakernel lowering on both ROCm and CUDA.
         const bool defer_gdn_live_state_allgather =
-            gdn_live_state_handoff_candidate && (config_.flash_next != nullptr);
+            gdn_live_state_handoff_candidate && (qfn_ext.config != nullptr);
         if (gdn_live_state_handoff_candidate && !defer_gdn_live_state_allgather)
         {
             GDNLiveStateAllGatherStage::Params state_gather_params;
@@ -1796,7 +1803,7 @@ namespace llaminar2
         gnorm_params.feature_dim = value_dim;
         gnorm_params.norm_dim = d_v;   // Per-head normalization over d_v (128)
                                        // PyTorch reshapes to [B*T, n_heads, d_v] before norm
-        gnorm_params.gate_activation = config_.flash_next
+        gnorm_params.gate_activation = qfn_ext.config
             ? GatedNormActivation::Sigmoid : GatedNormActivation::SiLU;
         gnorm_params.input_buffer_id = BufferId::ATTN_OUTPUT;
         gnorm_params.gate_buffer_id = BufferId::GDN_Z;
@@ -1814,7 +1821,7 @@ namespace llaminar2
         const auto projection_rows=gdnOutputProjectionRows(gdn_layer->ssm_out,layer_bindings.ssm_out,
             seq_len,batch_size,device,sequence_lengths_device);
         const auto precision=Qwen4ExpProjectionWorkspace::gdnOutputPrecision(
-            config_.qfn_gdn_output_activation,config_.flash_next!=nullptr,
+            qfn_ext.gdn_output_activation,qfn_ext.config!=nullptr,
             layer_bindings.ssm_out?layer_bindings.ssm_out->identity.role:WeightRole::Other,
             layer_bindings.ssm_out?layer_bindings.ssm_out->identity.canonical_name:std::string_view{});
         const bool fused_normalization=device.is_rocm()&&!projection_rows&&batch_size==1&&
@@ -2200,12 +2207,13 @@ namespace llaminar2
             // The immutable prepared binding, not local width or degree,
             // authenticates original K/V output arithmetic independently of Q.
             std::optional<OriginalOutputSlice> original_k,original_v;
+            const auto &qfn_cfg = qwen4exp::config(config_);
             if(config_.tp_config && config_.tp_config->kvHeadCoveragePolicy()==KVHeadCoveragePolicy::QueryInterval)
             {
-                if(!config_.tp_source_declaration || !config_.flash_next || predictor ||
+                if(!config_.tp_source_declaration || !qfn_cfg || predictor ||
                     retainsMTPGraphCapacity(config_.mtp) || !device.is_gpu() ||
-                    layer_idx<0 || layer_idx>=int(config_.flash_next->mainLayers()) ||
-                    config_.flash_next->mixers().at(std::size_t(layer_idx))!=Qwen4ExpMixer::SparseAttention ||
+                    layer_idx<0 || layer_idx>=int(qfn_cfg->mainLayers()) ||
+                    qfn_cfg->mixers().at(std::size_t(layer_idx))!=Qwen4ExpMixer::SparseAttention ||
                     !prepared_weight_store_)
                     throw std::invalid_argument("query-local KV projection lacks its ordinary native main source declaration");
                 const auto &assignment=config_.tp_config->forRank(config_.local_rank);
@@ -2221,9 +2229,9 @@ namespace llaminar2
                         throw std::invalid_argument("query-local KV arithmetic source differs from canonical original assignment");
             }
             else if(config_.tp_config && retainsMTPGraphCapacity(config_.mtp) &&
-                config_.flash_next && !predictor && device.is_gpu() &&
-                layer_idx>=0 && layer_idx<int(config_.flash_next->mainLayers()) &&
-                config_.flash_next->mixers().at(std::size_t(layer_idx))==Qwen4ExpMixer::SparseAttention &&
+                qfn_cfg && !predictor && device.is_gpu() &&
+                layer_idx>=0 && layer_idx<int(qfn_cfg->mainLayers()) &&
+                qfn_cfg->mixers().at(std::size_t(layer_idx))==Qwen4ExpMixer::SparseAttention &&
                 prepared_weight_store_)
             {
                 const auto &assignment=config_.tp_config->forRank(config_.local_rank);

@@ -5,6 +5,7 @@
 
 #include "ParticipantGraphCore.h"
 #include "../TerminalInputWeights.h"
+#include "../qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../../config/PipelineConfig.h"
 #include "../../execution/config/RuntimeConfig.h"
 #include "../../execution/mtp/MTPTerminalGatherGeometry.h"
@@ -229,14 +230,15 @@ namespace llaminar2
     {
         auto state = [](const void *ptr)
         { return ptr ? "present" : "missing"; };
+        const auto &hc_head = qwen4exp::headWeightBindings(decode_replicated_dense_weight_bindings_);
         return std::string("layers=") +
                (decode_replicated_dense_weight_bindings_.get_layer_weights ? "present" : "missing") +
                " embedding=" + state(decode_replicated_dense_weight_bindings_.embedding_table) +
                " final_norm=" + state(decode_replicated_dense_weight_bindings_.final_norm) +
                " lm_head=" + state(decode_replicated_dense_weight_bindings_.lm_head) +
-               " hc_norm=" + state(decode_replicated_dense_weight_bindings_.hyper_connection_head.norm) +
-               " hc_down=" + state(decode_replicated_dense_weight_bindings_.hyper_connection_head.down) +
-               " hc_up=" + state(decode_replicated_dense_weight_bindings_.hyper_connection_head.up);
+               " hc_norm=" + state(hc_head.norm) +
+               " hc_down=" + state(hc_head.down) +
+               " hc_up=" + state(hc_head.up);
     }
 
     bool ParticipantGraphCore::useDecodeReplicatedDenseWeights() const
@@ -277,7 +279,7 @@ namespace llaminar2
         if (!hasRequiredTerminalInputWeights(config_, selected))
             throw std::runtime_error(
                 "[ParticipantGraphCore] Selected terminal mixer requires complete model-owned norm/down/up bindings");
-        return selected.hyper_connection_head;
+        return qwen4exp::headWeightBindings(selected);
     }
 
     bool ParticipantGraphCore::mirroredMTPHeadConfigured() const

@@ -2378,8 +2378,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/qwen35moe/Qwen35MoEGraphConfigBuilder.cpp
     # Qwen3.8 Flash Next: authenticated geometry and native residual/PLE primitives.
     models/qwen4exp/Qwen4ExpConfig.cpp
+    models/qwen4exp/Qwen4ExpGraphExtension.cpp
     # NemoChonk (Mistral 5 Nano/Flash) architecture metadata, sidecar manifest, graph, stages, and CPU megakernels.
     models/nemochonk/NemoChonkConfig.cpp
+    models/nemochonk/NemoChonkGraphExtension.cpp
     models/nemochonk/NemoChonkSidecarManifest.cpp
     models/nemochonk/NemoChonkBufferLayout.cpp
     models/nemochonk/NemoChonkGraphConfigBuilder.cpp
@@ -2477,6 +2479,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
     models/deepseek4/DeepSeekV4Hyperconnection.cpp
     models/deepseek4/DeepSeekV4Graph.cpp
+    models/deepseek4/DeepSeekV4GraphExtension.cpp
     models/deepseek4/DeepSeekV4AuxiliaryState.cpp
     models/nemochonk/NemoChonkAuxiliaryState.cpp
     models/nemochonk/NemoChonkStageResidency.cpp

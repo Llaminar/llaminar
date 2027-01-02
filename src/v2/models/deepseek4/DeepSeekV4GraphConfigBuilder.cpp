@@ -4,6 +4,7 @@
  */
 #include "DeepSeekV4GraphConfigBuilder.h"
 #include "DeepSeekV4Config.h"
+#include "DeepSeekV4GraphExtension.h"
 #include "DeepSeekV4TopologySupport.h"
 #include "../GraphTypes.h"
 #include "../ModelCapabilities.h"
@@ -79,8 +80,11 @@ void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model,
     config.moe.decode_histogram_token_boundary_layer = config.pp_layer_offset + config.n_layers - 1;
     const auto *headMix=model.findTensor("output_hc_fn.weight");
     if (!headMix) throw std::invalid_argument("DeepSeek-V4 GGUF lacks its original terminal HC matrix");
-    config.deepseek4_head_mix_arithmetic=deepseek4::headMixSourceArithmetic(ggufToTensorType(headMix->type));
-    config.deepseek_v4 = std::move(exact);
+    const auto head_mix_arithmetic = deepseek4::headMixSourceArithmetic(ggufToTensorType(headMix->type));
+    deepseek4::updateGraphExtension(config, [&](deepseek4::DeepSeekV4GraphExtension &ext) {
+        ext.head_mix_arithmetic = head_mix_arithmetic;
+        ext.config = std::move(exact);
+    });
 }
 
 ModelWeights DeepSeekV4GraphConfigBuilder::buildWeights(WeightAccessor get_weight)
@@ -94,8 +98,9 @@ ModelWeights DeepSeekV4GraphConfigBuilder::buildWeights(WeightAccessor get_weigh
         // Middle PP stages own neither embedding nor terminal head weights;
         // full-model callers verify required global weights via hasRequiredTerminalInputWeights().
     }
-    weights.deepseek_v4_head = {get_weight("output_hc_fn.weight").get(), get_weight("output_hc_base.weight").get(),
-                                get_weight("output_hc_scale.weight").get()};
+    deepseek4::setHeadWeights(weights, {get_weight("output_hc_fn.weight").get(),
+                                        get_weight("output_hc_base.weight").get(),
+                                        get_weight("output_hc_scale.weight").get()});
     weights.get_layer_weights = [get_weight](int layer_index)
     {
         LayerWeights layer;
@@ -110,7 +115,7 @@ ModelWeights DeepSeekV4GraphConfigBuilder::buildWeights(WeightAccessor get_weigh
         layer.shared_expert_gate = get("ffn_gate_shexp.weight");
         layer.shared_expert_up = get("ffn_up_shexp.weight");
         layer.shared_expert_down = get("ffn_down_shexp.weight");
-        layer.deepseek_v4 = loadDeepSeekV4LayerWeights(get);
+        deepseek4::setLayerWeights(layer, loadDeepSeekV4LayerWeights(get));
         return layer;
     };
     return weights;

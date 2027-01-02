@@ -237,7 +237,7 @@ TEST_F(MTPZeroHiddenBootstrap, RejectsBadGeometryAndForeignOriginalOwnerBeforeMu
 TEST_F(MTPZeroHiddenBootstrap, RejectsForeignSourcePolicyBeforeMutation)
 {
     auto config = bootstrapConfig();
-    config.flash_next.reset();
+    config.model_extension.reset();
     auto builder = std::make_shared<QwenStandardGraph>(config, nullptr);
     DeviceGraphOrchestrator runner(builder, nullptr);
     ASSERT_TRUE(Access::install(runner, 2, 10240));

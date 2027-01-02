@@ -9,6 +9,7 @@
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4DrafterManifest.h"
 #include "DeepSeekV4Graph.h"
+#include "DeepSeekV4GraphExtension.h"
 #include "kernels/IKVCache.h"
 #include "loaders/ModelContext.h"
 #include "memory/BufferArena.h"
@@ -103,9 +104,10 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     const auto *capture = std::get_if<DeepSeekV4Graph::CaptureManifest>(&original.cpu_capture_);
     const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache.auxiliaryState());
     const auto &pending = storage.pending();
+    const auto &active_ext = deepseek4::graphExtensionOrDefault(active);
     require(device.is_cpu() && original.core_.arena() && original.core_.preparedWeightStore() && original.core_.modelContext() &&
         original.core_.weightBindings().get_layer_weights && capture && *capture && state && &state->cache() == &cache &&
-        active.n_layers == active.deepseek_v4->layers() && !active.deepseek_v4_verifier && !active.grouped_mtp_verifier &&
+        active.n_layers == active_ext.config->layers() && !active_ext.verifier && !active.grouped_mtp_verifier &&
         !active.compute_all_position_logits && device == pending->geometry().device &&
         active.max_seq_len == pending->bankLayout().contextLimit(),
         "requires its prepared paired target, exact cache and admitted activation rows");
@@ -117,7 +119,9 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     auto grouped = active;
     grouped.grouped_mtp_verifier = true;
     grouped.compute_all_position_logits = true;
-    grouped.deepseek_v4_verifier = pending;
+    deepseek4::updateGraphExtension(grouped, [&](deepseek4::DeepSeekV4GraphExtension &ext) {
+        ext.verifier = pending;
+    });
     verifier_ = std::make_unique<DeepSeekV4Graph>(grouped, original.core_.mpiContext());
     verifier_->setModelContext(original.core_.modelContext());
     verifier_->setWeightBindings(original.core_.weightBindings());

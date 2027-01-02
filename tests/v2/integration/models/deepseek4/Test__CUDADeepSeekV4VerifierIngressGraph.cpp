@@ -20,6 +20,7 @@
 #include "loaders/WeightManager.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
+#include "models/deepseek4/DeepSeekV4Weights.h"
 #include "models/deepseek4/DeepSeekV4VerifierAttentionGraph.h"
 #include "memory/CPUTensorStorageDeclaration.h"
 #include "planning/PhysicalMemoryAuthority.h"

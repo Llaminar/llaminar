@@ -5273,7 +5273,7 @@ namespace llaminar2
                             "Qwen35 MoE rooted overlay shared reduction has an incomplete participant contract");
                     }
                     bool can_fuse_cuda_mapped_shared = false;
-                    if (core_.config().flash_next)
+                    if (qwen4exp::config(core_.config()))
                     {
                         const auto fwd_in = core_.modelForwardInput();
                         const bool cuda_mapped_shared_phase_ok =

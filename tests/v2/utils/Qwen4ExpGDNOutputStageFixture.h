@@ -13,6 +13,7 @@
 #include "PreparedWeightTestHarness.h"
 #include "GpuPreparedGemmHarness.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/qwen35/Qwen35Graph.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/GatedRMSNormStage.h"
@@ -114,8 +115,10 @@ public:
             prepared.binding.prepared = prepared.ref;
             Qwen4ExpGraphConfigBuilder::populateFromDirectory(qwen4MetadataFixture(false), config);
             config.default_device = device;
-            config.qfn_hc_up_activation = QuantizedActivationOperandPrecision::SingleQ8;
-            config.qfn_gdn_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
+            qwen4exp::updateGraphExtension(config, [](auto &ext) {
+                ext.hc_up_activation = QuantizedActivationOperandPrecision::SingleQ8;
+                ext.gdn_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
+            });
         }
         catch (...)
         {

@@ -12,6 +12,7 @@
 #include "QwenGraphBase.h"
 #include "../qwen4exp/Qwen4ExpBufferId.h"
 #include "../qwen4exp/Qwen4ExpConfig.h"
+#include "../qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
@@ -351,6 +352,7 @@ namespace llaminar2
         if (layer != terminal_layer_idx || terminal_layer_idx < 0)
             return std::nullopt;
 
+        const auto &qfn_ext = qwen4exp::graphExtensionOrDefault(config_);
         const bool terminal_layer_m1_rocm_qualified =
             device.is_rocm() &&
             input.sequence_lengths_device != nullptr &&
@@ -358,13 +360,13 @@ namespace llaminar2
             config_.moe.routed_expert_plan &&
             config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
             !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-            config_.flash_next &&
-            config_.flash_next->hasRetainedM1HCFFNSources(terminal_layer_idx) &&
+            qfn_ext.config &&
+            qfn_ext.config->hasRetainedM1HCFFNSources(terminal_layer_idx) &&
             qfnRetainedM1HCFFNEnabled(true) &&
-            !config_.qfn_hc_norm_q8_candidate &&
-            !config_.qfn_hc_short_k_read_candidate &&
-            !config_.qfn_hc_down_publish_candidate &&
-            !config_.qfn_hidden_q8_reuse_candidate;
+            !qfn_ext.hc_norm_q8_candidate &&
+            !qfn_ext.hc_short_k_read_candidate &&
+            !qfn_ext.hc_down_publish_candidate &&
+            !qfn_ext.hidden_q8_reuse_candidate;
         const bool terminal_layer_m1_cuda_qualified =
             device.is_cuda() &&
             input.sequence_lengths_device != nullptr &&
@@ -372,13 +374,13 @@ namespace llaminar2
             config_.moe.routed_expert_plan &&
             hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
             !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-            config_.flash_next &&
-            !config_.qfn_hc_norm_q8_candidate &&
-            !config_.qfn_hc_short_k_read_candidate &&
-            !config_.qfn_hc_down_publish_candidate &&
-            !config_.qfn_hidden_q8_reuse_candidate;
+            qfn_ext.config &&
+            !qfn_ext.hc_norm_q8_candidate &&
+            !qfn_ext.hc_short_k_read_candidate &&
+            !qfn_ext.hc_down_publish_candidate &&
+            !qfn_ext.hidden_q8_reuse_candidate;
         const bool can_trim_terminal_layer_prefill =
-            static_cast<bool>(config_.flash_next) &&
+            static_cast<bool>(qfn_ext.config) &&
             input.execution_phase == ForwardExecutionPhase::Prefill &&
             (input.execution_role == ForwardExecutionRole::MainInference ||
              input.execution_role == ForwardExecutionRole::MTPCondition) &&
@@ -1130,7 +1132,7 @@ namespace llaminar2
                     // A KV-only predictor graph has no attention reader of the layer; sparse
                     // attention reads the rows of the completed one.
                     .completes_layer = mtp_kv_cache_only_graph_active_ ||
-                        (config_.flash_next && member->role() == PagedKVPageRole::Main),
+                        (qwen4exp::config(config_) && member->role() == PagedKVPageRole::Main),
                 }), device);
                 // The consumer executes once after every member wrote the named layer.
                 graph.addDependency(node, dependency);
@@ -1379,7 +1381,7 @@ namespace llaminar2
                                                  : config_.pp_layer_offset + config_.n_layers;
         return FullAttentionLayerIdentity::main(
             LayerGraphSourceIdentity::main(source, end, config_.pp_layer_offset, index),
-            config_.flash_next ? GraphAttentionConsumer::Selected : GraphAttentionConsumer::Dense);
+            qwen4exp::config(config_) ? GraphAttentionConsumer::Selected : GraphAttentionConsumer::Dense);
     }
 
     std::string QwenGraphBase::addKVCacheAndAttention(

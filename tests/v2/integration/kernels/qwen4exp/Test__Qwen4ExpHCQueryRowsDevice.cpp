@@ -9,6 +9,7 @@
  */
 #include "../../../utils/CPUActivationArenaFixture.h"
 #include "../../../utils/Qwen4ExpHCQueryFixture.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "backends/ExplicitGPUStream.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IWorkerGPUContext.h"
@@ -258,15 +259,17 @@ void proveHC(DeviceId device)
                 for(const bool corrected:{false,true})
                 {
                     auto config=source.config;
-                    config.qfn_hc_up_activation=corrected?QuantizedActivationOperandPrecision::TwoTermQ8:
-                        QuantizedActivationOperandPrecision::SingleQ8;
+                    qwen4exp::updateGraphExtension(config,[&](auto &ext) {
+                        ext.hc_up_activation=corrected?QuantizedActivationOperandPrecision::TwoTermQ8:
+                            QuantizedActivationOperandPrecision::SingleQ8;
+                    });
                     auto builder=source.builder(config);ComputeGraph graph;
                     const auto prefix=builder->append(graph,input,activation,site);
                     const auto &up=hcQueryStage(graph,prefix+"read_up");const auto &params=up.getParams();
                     EXPECT_EQ(params.B,source.upBinding(site).tensor);
                     ASSERT_TRUE(params.prepared_ref);
                     EXPECT_EQ(params.prepared_ref->binding_id,source.upBinding(site).prepared->binding_id);
-                    EXPECT_EQ(params.quantized_operand_precision,config.qfn_hc_up_activation);
+                    EXPECT_EQ(params.quantized_operand_precision,qwen4exp::graphExtensionOrDefault(config).hc_up_activation);
                     EXPECT_FALSE(params.force_decode_equivalent_verifier_prefill);
                     EXPECT_EQ(params.m,rows);EXPECT_EQ(params.n,10240);EXPECT_EQ(params.k,320);
                     const auto &down=hcQueryStage(graph,prefix+"read_down").getParams();

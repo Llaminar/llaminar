@@ -23,6 +23,7 @@
  * independently admitted singleton and expert-only alternatives.
  */
 #include "planning/SpeculativePlacement.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
 #include "config/TPPPValidator.h"

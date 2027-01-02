@@ -26,6 +26,7 @@
 #include "../../../utils/Qwen4ExpPlacementFixture.h"
 #include "../../../utils/PreparedWeightTestHarness.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
 #include "models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
@@ -74,13 +75,15 @@ struct FrozenResidualFixture
         f.shared_expert_gate=matrix("ffn_gate_shexp",640,2560);
         f.shared_expert_up=matrix("ffn_up_shexp",640,2560);
         f.shared_expert_down=matrix("ffn_down_shexp",2560,640);
-        for(const auto role:{std::pair{"hc_attn",&f.flash_next.attention},std::pair{"hc_ffn",&f.flash_next.ffn}})
+        Qwen4ExpLayerWeights<const WeightBinding *> qfn_weights;
+        for(const auto role:{std::pair{"hc_attn",&qfn_weights.attention},std::pair{"hc_ffn",&qfn_weights.ffn}})
         {
             role.second->norm=matrix(std::string(role.first)+"_norm",4,2560,false);
             role.second->down=matrix(std::string(role.first)+"_down",320,10240);
             role.second->up=matrix(std::string(role.first)+"_up",10240,320);
             role.second->inject=matrix(std::string(role.first)+"_inject",4,10240);
         }
+        qwen4exp::setLayerWeightBindings(f,std::move(qfn_weights));
     }
     /**
      * @brief Retain one real native source tensor and a frozen test-only descriptor.
@@ -270,7 +273,8 @@ TEST(PredictorShiftedPrefillBinding, HCCountFixCannotCaptureEnclosingMainAuthori
     main.real_seq_len=9;main.sequence_lengths=&main_live;
     for(const auto policy:{QuantizedActivationOperandPrecision::SingleQ8,QuantizedActivationOperandPrecision::TwoTermQ8})
     {
-        auto config=f.config;config.qfn_hc_up_activation=policy;
+        auto config=f.config;
+        qwen4exp::updateGraphExtension(config,[&](auto &ext) { ext.hc_up_activation=policy; });
         ResidualBodyProbe probe(config);probe.setPreparedWeightStore(&f.store);
         ComputeGraph graph;
         ASSERT_NO_THROW(probe.appendPredictorHC(graph,main,activation.buffers,predictor));
@@ -513,7 +517,7 @@ TEST(PredictorShiftedPrefillBinding, LargeShiftedPrefillUsesFastPrefillGEMMWhile
                                   QuantizedActivationOperandPrecision::TwoTermQ8})
         {
             auto config = f.config;
-            config.qfn_hc_up_activation = policy;
+            qwen4exp::updateGraphExtension(config, [&](auto &ext) { ext.hc_up_activation = policy; });
             ResidualBodyProbe probe(config);
             probe.setPreparedWeightStore(&f.store);
 

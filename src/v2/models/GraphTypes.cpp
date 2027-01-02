@@ -1,98 +1,157 @@
 /**
  * @file GraphTypes.cpp
- * @brief Model-neutral GraphConfig geometry and topology query methods.
+ * @brief Model-neutral GraphConfig geometry/topology queries and weight-binding loader registry.
  */
 #include "GraphTypes.h"
+#include "ModelRegistrations.h"
 #include "../config/PipelineConfig.h"
-#include "deepseek4/DeepSeekV4Config.h"
-#include "deepseek4/DeepSeekV4BufferLayout.h"
-#include "nemochonk/NemoChonkConfig.h"
-#include "qwen4exp/Qwen4ExpConfig.h"
-#include "../planning/ModelMemoryProfile.h"
-#include "nemochonk/NemoChonkMemoryGeometry.h"
-#include "qwen4exp/Qwen4ExpConfig.h"
 
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace llaminar2
 {
-int GraphConfig::residualWidth() const
-{
-    if (deepseek_v4)
+    namespace
     {
-        if (flash_next || nemochonk || d_model != deepseek_v4->hidden())
-            throw std::invalid_argument("DeepSeek-V4 graph compute width disagrees with its immutable metadata");
-        return deepseek_v4->residualWidth();
-    }
-    if (nemochonk)
+        struct LoaderRegistryState
+        {
+            std::mutex mutex;
+            std::vector<std::pair<std::string, std::shared_ptr<const IModelWeightBindingLoader>>> loaders;
+        };
+
+        LoaderRegistryState &loaderRegistry()
+        {
+            static LoaderRegistryState state;
+            return state;
+        }
+    } // namespace
+
+    void ModelWeightBindingLoaderRegistry::registerLoader(
+        std::string architecture,
+        std::shared_ptr<const IModelWeightBindingLoader> loader)
     {
-        if (flash_next || d_model != static_cast<int>(nemochonk->activations().compute))
-            throw std::invalid_argument("NemoChonk graph compute width disagrees with its immutable metadata");
-        // NemoChonk keeps its 3-stream wide residual in BufferId::NEMOCHONK_STREAMS;
-        // BufferId::HIDDEN_STATE and PREFIX_TERMINAL_HIDDEN hold the collapsed [M, d_model]
-        // hc_head_read(streams) hidden state consumed by blk.40 MTP hnorm.
-        return d_model;
+        if (architecture.empty() || !loader)
+            throw std::invalid_argument("ModelWeightBindingLoaderRegistry requires non-empty architecture and loader");
+        auto &reg = loaderRegistry();
+        std::lock_guard<std::mutex> lock(reg.mutex);
+        for (auto &[arch, existing] : reg.loaders)
+        {
+            if (arch == architecture)
+            {
+                existing = std::move(loader);
+                return;
+            }
+        }
+        reg.loaders.emplace_back(std::move(architecture), std::move(loader));
     }
-    if (!flash_next)
-        return d_model;
-    if (d_model != static_cast<int>(flash_next->activations().compute))
-        throw std::invalid_argument("Flash Next graph compute width disagrees with its immutable metadata");
-    return static_cast<int>(flash_next->activations().trunk);
-}
 
-int GraphConfig::terminalHeadWidth() const
-{
-    if (nemochonk)
+    std::shared_ptr<const IModelWeightBundleBindings> ModelWeightBindingLoaderRegistry::loadModelWeights(
+        const FrozenModelWeightSet &weight_set)
     {
-        (void)residualWidth();
-        return static_cast<int>(nemochonk->activations().terminal_head);
+        registerBuiltinModels();
+        std::vector<std::shared_ptr<const IModelWeightBindingLoader>> snapshot;
+        {
+            auto &reg = loaderRegistry();
+            std::lock_guard<std::mutex> lock(reg.mutex);
+            snapshot.reserve(reg.loaders.size());
+            for (const auto &[_, loader] : reg.loaders)
+                snapshot.push_back(loader);
+        }
+        for (const auto &loader : snapshot)
+        {
+            if (auto loaded = loader->tryLoadModelWeights(weight_set))
+                return loaded;
+        }
+        return nullptr;
     }
-    if (!flash_next)
-        return d_model;
-    (void)residualWidth(); // One authentication for all role-specific geometry.
-    return static_cast<int>(flash_next->activations().terminal_head);
-}
 
-bool GraphConfig::requiresEagerWorkspaceFamilyManifest() const noexcept
-{
-    const bool phase_split_dense_graphs =
-        dense_tp_enabled &&
-        (dense_tp_decode_replicated ||
-         dense_tp_decode_mirrored_embedding);
-    const bool tiered_overlay_graphs =
-        moe.routed_expert_plan &&
-        moe.routed_expert_plan->usesExpertOverlayAuthority();
-    return retainsMTPGraphCapacity(mtp) || phase_split_dense_graphs ||
-           tiered_overlay_graphs ||
-           (ordinary_terminal_projection.hasExplicitRows() &&
-            lm_head_column_parallel &&
-            mtp.terminal_head_policy == MTPTerminalHeadPolicy::VocabularySharded &&
-            hasNativeLocalVocabularyGather());
-}
+    std::shared_ptr<const IModelWeightBundleBindings> ModelWeightBindingLoaderRegistry::loadNextNDepthWeights(
+        const WeightBindingLookup &get)
+    {
+        registerBuiltinModels();
+        std::vector<std::shared_ptr<const IModelWeightBindingLoader>> snapshot;
+        {
+            auto &reg = loaderRegistry();
+            std::lock_guard<std::mutex> lock(reg.mutex);
+            snapshot.reserve(reg.loaders.size());
+            for (const auto &[_, loader] : reg.loaders)
+                snapshot.push_back(loader);
+        }
+        for (const auto &loader : snapshot)
+        {
+            if (auto loaded = loader->tryLoadNextNDepthWeights(get))
+                return loaded;
+        }
+        return nullptr;
+    }
 
-bool GraphConfig::hasUnifiedPP() const
-{
-    return pipeline_config != nullptr && pipeline_config->hasPP();
-}
+    std::shared_ptr<const IModelLayerWeightBindings> ModelWeightBindingLoaderRegistry::loadLayerWeights(
+        const WeightBindingLookup &get)
+    {
+        registerBuiltinModels();
+        std::vector<std::shared_ptr<const IModelWeightBindingLoader>> snapshot;
+        {
+            auto &reg = loaderRegistry();
+            std::lock_guard<std::mutex> lock(reg.mutex);
+            snapshot.reserve(reg.loaders.size());
+            for (const auto &[_, loader] : reg.loaders)
+                snapshot.push_back(loader);
+        }
+        for (const auto &loader : snapshot)
+        {
+            if (auto loaded = loader->tryLoadLayerWeights(get))
+                return loaded;
+        }
+        return nullptr;
+    }
 
-DeviceId GraphConfig::getDeviceForLayer(int layer_idx) const
-{
-    if (pipeline_config)
-        return pipeline_config->getDeviceForLayer(layer_idx);
-    return default_device;
-}
+    int GraphConfig::residualWidth() const
+    {
+        return model_extension ? model_extension->residualWidth(d_model) : d_model;
+    }
 
+    int GraphConfig::terminalHeadWidth() const
+    {
+        return model_extension ? model_extension->terminalHeadWidth(d_model) : d_model;
+    }
 
-std::optional<SparseServingState> GraphConfig::sparseServingState() const
-{
-    if (!flash_next) return std::nullopt;
-    return Qwen4ExpMemoryGeometry::fromConfig(*flash_next).servingState(static_cast<int>(flash_next->mainLayers()));
-}
+    bool GraphConfig::requiresEagerWorkspaceFamilyManifest() const noexcept
+    {
+        const bool phase_split_dense_graphs =
+            dense_tp_enabled &&
+            (dense_tp_decode_replicated ||
+             dense_tp_decode_mirrored_embedding);
+        const bool tiered_overlay_graphs =
+            moe.routed_expert_plan &&
+            moe.routed_expert_plan->usesExpertOverlayAuthority();
+        return retainsMTPGraphCapacity(mtp) || phase_split_dense_graphs ||
+               tiered_overlay_graphs ||
+               (ordinary_terminal_projection.hasExplicitRows() &&
+                lm_head_column_parallel &&
+                mtp.terminal_head_policy == MTPTerminalHeadPolicy::VocabularySharded &&
+                hasNativeLocalVocabularyGather());
+    }
 
-std::optional<ModelServingState> GraphConfig::servingState() const
-{
-    if (deepseek_v4) return DeepSeekV4MemoryGeometry::fromConfig(*deepseek_v4).servingState();
-    if (nemochonk) return NemoChonkMemoryGeometry::fromConfig(*nemochonk).servingState();
-    return std::nullopt;
-}
+    bool GraphConfig::hasUnifiedPP() const
+    {
+        return pipeline_config != nullptr && pipeline_config->hasPP();
+    }
+
+    DeviceId GraphConfig::getDeviceForLayer(int layer_idx) const
+    {
+        if (pipeline_config)
+            return pipeline_config->getDeviceForLayer(layer_idx);
+        return default_device;
+    }
+
+    std::optional<SparseServingState> GraphConfig::sparseServingState() const
+    {
+        return model_extension ? model_extension->sparseServingState() : std::nullopt;
+    }
+
+    std::optional<ModelServingState> GraphConfig::servingState() const
+    {
+        return model_extension ? model_extension->servingState() : std::nullopt;
+    }
 } // namespace llaminar2

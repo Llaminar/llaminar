@@ -21,6 +21,7 @@
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4HeadMixArithmetic.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
 #include "models/deepseek4/DeepSeekV4VerifierBankGraph.h"
@@ -488,10 +489,12 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, RefusesAnOrdinaryOrUnboundTargetF
     ForwardOutput output;
     EXPECT_THROW((void)ordinary.buildForwardGraph(input, output), std::invalid_argument);
 
-    const auto &m = *config.deepseek_v4;
-    config.deepseek_v4_verifier = std::make_shared<const DeepSeekV4VerifierWorkspace>(
-        deepSeekV4ArchiveGeometry(m, config.max_seq_len),
-        DeepSeekV4VerifierWorkspaceGeometry{config.default_device, 4, m.heads(), m.headDim(), m.indexerTopK()});
+    const auto &m = *deepseek4::config(config);
+    deepseek4::updateGraphExtension(config, [&](auto &ext) {
+        ext.verifier = std::make_shared<const DeepSeekV4VerifierWorkspace>(
+            deepSeekV4ArchiveGeometry(m, config.max_seq_len),
+            DeepSeekV4VerifierWorkspaceGeometry{config.default_device, 4, m.heads(), m.headDim(), m.indexerTopK()});
+    });
     EXPECT_THROW((void)DeepSeekV4Graph(config), std::invalid_argument);
     config.grouped_mtp_verifier = true;
     config.compute_all_position_logits = true;
@@ -533,7 +536,7 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, HeadMixArithmeticFreezesPerFamily
     {
         auto config = populate(DeviceId::cuda(0));
         DeepSeekV4Graph cuda_graph(config);
-        EXPECT_EQ(cuda_graph.config().deepseek4_head_mix_arithmetic,
+        EXPECT_EQ(deepseek4::graphExtensionOrDefault(cuda_graph.config()).head_mix_arithmetic,
                   PrefillProjectionArithmetic::MInvariantFixedOrder);
         std::vector<PrefixFingerprintField> runtime{
             {"activation_precision", "fp32"},
@@ -553,7 +556,7 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, HeadMixArithmeticFreezesPerFamily
         runtime.push_back({"deepseek4_prefill_query_arithmetic",
             "counted-hopper-bf16-fixed-k64-fp64-device-only-v1"});
         appendDeepSeekV4HeadMixArithmeticFingerprintField(runtime,
-            cuda_graph.config().deepseek4_head_mix_arithmetic);
+            deepseek4::graphExtensionOrDefault(cuda_graph.config()).head_mix_arithmetic);
         const auto &field = *std::find_if(runtime.begin(), runtime.end(),
             [](const auto &f) { return f.name == "deepseek4_head_mix_arithmetic"; });
         EXPECT_EQ(field.value, "m-invariant-fixed-order-stride256-v1");
@@ -566,9 +569,9 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, HeadMixArithmeticFreezesPerFamily
     {
         auto config = populate(DeviceId::cpu());
         DeepSeekV4Graph cpu_graph(config);
-        EXPECT_EQ(cpu_graph.config().deepseek4_head_mix_arithmetic,
+        EXPECT_EQ(deepseek4::graphExtensionOrDefault(cpu_graph.config()).head_mix_arithmetic,
                   PrefillProjectionArithmetic::Ordinary);
-        EXPECT_EQ(cpu_graph.config().deepseek_v4_routed_prefill_arithmetic,
+        EXPECT_EQ(deepseek4::graphExtensionOrDefault(cpu_graph.config()).routed_prefill_arithmetic,
                   CountedRoutedArithmetic::ExactQ8);
         PrefixFingerprintMaterial material;
         cpu_graph.appendPrefixCacheFingerprintMaterial(material);

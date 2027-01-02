@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "GraphTypes.h"
+#include "qwen4exp/Qwen4ExpGraphExtension.h"
 
 namespace llaminar2
 {
@@ -19,9 +20,11 @@ namespace llaminar2
  */
 inline bool hasRequiredTerminalInputWeights(const GraphConfig &config, const ModelWeights &weights)
 {
-    if (config.flash_next)
-        return weights.hyper_connection_head.norm && weights.hyper_connection_head.down &&
-               weights.hyper_connection_head.up;
+    if (qwen4exp::config(config))
+    {
+        const auto &head = qwen4exp::headWeights(weights);
+        return head.norm && head.down && head.up;
+    }
     return weights.final_norm != nullptr;
 }
 /**
@@ -32,10 +35,13 @@ inline bool hasRequiredTerminalInputWeights(const GraphConfig &config, const Mod
  */
 inline bool hasRequiredTerminalInputWeights(const GraphConfig &config, const ModelWeightBindings &weights)
 {
-    if (config.flash_next)
-        return legacyTensor(weights.hyper_connection_head.norm) &&
-               legacyTensor(weights.hyper_connection_head.down) &&
-               legacyTensor(weights.hyper_connection_head.up);
+    if (qwen4exp::config(config))
+    {
+        const auto &head = qwen4exp::headWeightBindings(weights);
+        return legacyTensor(head.norm) &&
+               legacyTensor(head.down) &&
+               legacyTensor(head.up);
+    }
     return legacyTensor(weights.final_norm) != nullptr;
 }
 } // namespace llaminar2

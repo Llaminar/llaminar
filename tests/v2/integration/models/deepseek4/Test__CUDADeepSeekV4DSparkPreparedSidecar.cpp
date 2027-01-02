@@ -8,6 +8,7 @@
  */
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4VerifierWorkspace.h"
 #include "backends/BackendManager.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkDepthPolicy.h"
@@ -833,7 +834,7 @@ void verifyOriginalCUDAOwners(Proof proof)
                                     ASSERT_TRUE(arena.allocateDeviceStorage(port.id, device)) << name << ' ' << deepseek4::bufferIdName(port.id);
                     }
                 }
-                const auto &geometry = *grouped.deepseek_v4;
+                const auto &geometry = *deepseek4::config(grouped);
                 using Role = WorkspaceGraphParticipantRole;
                 auto *cache = runner->inferenceState().kv_cache.get();
                 ASSERT_TRUE(cache && cache->deviceSequenceCachedTokenCountPtr());

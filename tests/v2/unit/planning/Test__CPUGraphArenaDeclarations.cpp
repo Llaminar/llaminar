@@ -18,6 +18,7 @@
 #include "models/qwen35moe/Qwen35MoEGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "../../mocks/MockLocalTPContext.h"
 #include "../models/qwen4exp/Qwen4ExpMetadataFixture.h"
@@ -121,8 +122,9 @@ ActivationGraphMemoryGeometry runtimeGeometry(const GraphConfig &config,int degr
     geometry.retained_mtp_candidate_rows=retainsMTPGraphCapacity(config.mtp)?resolveMTPRetainedTargetQueryRows(config.mtp):0;
     geometry.mtp_terminal_logits_layout=config.mtpTerminalLogitsLayout();
     geometry.generation_request_capacity=std::max(1,config.mtp.max_request_batch);
-    geometry.attention_arithmetic=config.attention_arithmetic;
-    geometry.attention_phase_schedule=config.attention_phase_schedule;
+    const auto &qfn_ext=qwen4exp::graphExtensionOrDefault(config);
+    geometry.attention_arithmetic=qfn_ext.attention_arithmetic;
+    geometry.attention_phase_schedule=qfn_ext.attention_phase_schedule;
     geometry.mtp_shifted_kv_head_layout=resolveMTPShiftedKVHeadLayout(config.mtp,config.dense_tp_enabled,config.tp_config->worldSize());
     if(config.ngram_table_placement)
         geometry.ngram_lookup=config.ngram_table_placement->lookupForConsumer(

@@ -20,6 +20,7 @@
 #include "execution/compute_stages/stages/qwen4exp/PooledImmutableNativePhaseStage.h"
 #include "models/GraphTypes.h"
 #include "models/qwen4exp/Qwen4ExpBufferId.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "utils/PerfStatsCollector.h"
 #include "execution/local_execution/graph/IGraphCaptureAuxiliaryBranch.h"
 #include "execution/moe/MoEExpertOverlayExecutionPlan.h"
@@ -517,12 +518,13 @@ std::shared_ptr<PooledImmutableRetainedParticipants> PooledImmutableRetainedPart
     const auto dense=std::find_if(execution.domains.begin(),execution.domains.end(),[&](const auto& domain){return domain.name==execution.continuation_domain;});
     if (dense == execution.domains.end())
         throw std::invalid_argument("Recurring owner composition lost its actual continuation domain");
+    const auto &ple_cohort = graphExtensionOrDefault(policy).replicated_ple_cohort;
     if (readers) {
         if (readers->coordinator().device != boundary->device() ||
             readers->consumers().size() != dense->participants.size() ||
-            !policy.ngram_replicated_ple_cohort || !policy.ngram_table_placement ||
-            policy.ngram_replicated_ple_cohort->placement() != *policy.ngram_table_placement ||
-            &policy.ngram_replicated_ple_cohort->context() != policy.tp_ctx)
+            !ple_cohort || !policy.ngram_table_placement ||
+            ple_cohort->placement() != *policy.ngram_table_placement ||
+            &ple_cohort->context() != policy.tp_ctx)
             throw std::invalid_argument("Shared owners require their actual complete Rank replicated-query cohort");
         for (const auto& participant : dense->participants) {
             if (!participant.owned_by_current_rank || !participant.locally_addressable ||
@@ -588,7 +590,7 @@ std::shared_ptr<PooledImmutableRetainedParticipants> PooledImmutableRetainedPart
         if(owner.worker()->ownsCurrentThread())throw std::logic_error("Recurring owner preparation must run off every original participant worker");
         if(owner.device()!=boundary->device()){
             const auto coordinate=static_cast<std::uint32_t>(&owner-witness->owners().data());
-            const bool inlineNative = readers && policy.ngram_replicated_ple_cohort &&
+            const bool inlineNative = readers && ple_cohort &&
                 owner.device().type == boundary->device().type &&
                 std::any_of(readers->consumers().begin(), readers->consumers().end(),
                     [&](const auto& reader) { return reader.device == owner.device(); });
@@ -616,14 +618,14 @@ std::shared_ptr<PooledImmutableRetainedParticipants> PooledImmutableRetainedPart
     result->state_->ownsBoundaryClaim=true;
     result->state_->executionPolicy=policy.moe.expert_overlay_execution_plan;
     if (readers) {
-        if (!policy.ngram_replicated_ple_cohort || !policy.ngram_table_placement ||
-            policy.ngram_replicated_ple_cohort->placement() != *policy.ngram_table_placement ||
+        if (!ple_cohort || !policy.ngram_table_placement ||
+            ple_cohort->placement() != *policy.ngram_table_placement ||
             readers->coordinator().device != boundary->device() ||
             readers->consumers().size() != storage->geometry().parameters().consumers)
             throw std::invalid_argument("Shared retained owners require the original Rank replicated query declaration");
-        policy.ngram_replicated_ple_cohort->requireConsumer(policy.default_device, policy.tp_device_idx);
-        result->state_->originalModel = policy.ngram_replicated_ple_cohort->modelOwner();
-        result->state_->originalCohort = policy.ngram_replicated_ple_cohort;
+        ple_cohort->requireConsumer(policy.default_device, policy.tp_device_idx);
+        result->state_->originalModel = ple_cohort->modelOwner();
+        result->state_->originalCohort = ple_cohort;
     }
     result->state_->programs=std::move(programs);
     result->state_->localHotGeometry=localHot;
@@ -636,7 +638,7 @@ std::shared_ptr<PooledImmutableRetainedParticipants> PooledImmutableRetainedPart
         result->state_->locals.push_back(State::LocalParticipant{.original=std::move(original),.rootIdentity=local->captureIdentity()});
     }
     result->state_->transport=PooledImmutableDirectedTransport::create(boundary,std::move(originalInventory), std::move(readers),
-        policy.ngram_replicated_ple_cohort,localHot);
+        ple_cohort,localHot);
     if(!localHot && result->state_->transport->remotes().empty() && result->state_->transport->readers().empty())
         throw std::invalid_argument("Retained participant binding has neither remote storage owners nor compute readers");
     result->prepareOriginalOwners();
@@ -728,7 +730,7 @@ void PooledImmutableRetainedParticipants::requireForPolicy(const GraphConfig& po
     const bool source = policy.default_device == state_->source.device();
     const auto& readers = state_->transport->readerGeometry();
     if (readers) {
-        const auto& cohort = policy.ngram_replicated_ple_cohort;
+        const auto& cohort = graphExtensionOrDefault(policy).replicated_ple_cohort;
         if (!cohort || cohort.get() != state_->originalCohort.get() ||
             cohort.owner_before(state_->originalCohort) || state_->originalCohort.owner_before(cohort) ||
             !state_->originalModel || cohort->modelOwner() != state_->originalModel ||

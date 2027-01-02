@@ -27,6 +27,7 @@
 #include "../../../mocks/MockMPIContext.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
 #include "models/qwen4exp/Qwen4ExpGraph.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "../../../utils/Qwen4ExpPlacementFixture.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "tensors/TensorFactory.h"
@@ -301,7 +302,7 @@ void proveAdmission(DeviceId device,bool proveArchive=false)
         // upload of unspecified host bytes is allowed to establish validity.
         ASSERT_NO_THROW(owner->requireReady(ExplicitGPUStream(streams.consumer).get()));
         const auto tokens=streams.read<std::int32_t>(tensor(owners[0]));
-        for(const auto value:tokens)EXPECT_EQ(value,config.flash_next->ngrams().hash_reset_token);
+        for(const auto value:tokens)EXPECT_EQ(value,qwen4exp::config(config)->ngrams().hash_reset_token);
         const auto history=streams.read<float>(tensor(owners[1]));
         for(const auto value:history)EXPECT_EQ(value,0.0f);
         const auto partial=streams.read<float>(tensor(owners[3]));

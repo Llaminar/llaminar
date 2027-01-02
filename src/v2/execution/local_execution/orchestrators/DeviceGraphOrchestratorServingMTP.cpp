@@ -44,6 +44,7 @@
 #include "execution/mtp/MTPSpecStatePublisher.h"
 #include "execution/serving/CPUServingMTPState.h"
 #include "execution/serving/PooledServingSlotOwner.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -225,7 +226,7 @@ namespace llaminar2
     bool DeviceGraphOrchestrator::proposeServingDrafts(std::span<const ServingDraftRequest> requests)
     {
         // The predictor of Qwen4exp is a graph of one request.
-        const std::size_t group = graph_builder_->config().flash_next ? 1u : servingShiftedRowGroup();
+        const std::size_t group = qwen4exp::config(graph_builder_->config()) ? 1u : servingShiftedRowGroup();
         for (std::size_t first = 0; first < requests.size(); first += group)
             if (!proposeServingDraftGroup(requests.subspan(first, std::min(group, requests.size() - first))))
                 return false;

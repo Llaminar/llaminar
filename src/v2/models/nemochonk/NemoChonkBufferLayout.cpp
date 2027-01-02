@@ -5,6 +5,7 @@
 #include "NemoChonkBufferLayout.h"
 #include "NemoChonkBufferId.h"
 #include "NemoChonkConfig.h"
+#include "NemoChonkGraphExtension.h"
 #include "../../kernels/nemochonk/NemoChonkMegakernelABI.h"
 
 #include <algorithm>
@@ -116,9 +117,10 @@ namespace llaminar2
 
     void applyNemoChonkBufferGeometry(GraphResolverConfig &resolver, const GraphConfig &model, int max_rows)
     {
-        if (!model.nemochonk)
-            throw std::invalid_argument("applyNemoChonkBufferGeometry requires model.nemochonk");
-        const auto &cfg = *model.nemochonk;
+        const auto &nc_cfg = nemochonk::config(model);
+        if (!nc_cfg)
+            throw std::invalid_argument("applyNemoChonkBufferGeometry requires nemochonk::config(model)");
+        const auto &cfg = *nc_cfg;
         NemoChonkBufferDimensions dims{.shards = std::max(1, model.tp_ctx ? model.tp_ctx->degree() : 1),
             .context_tokens = model.max_seq_len, .rows = max_rows,
             .snapshot_slots = nemoChonkGDPSnapshotSlots(model.mtp), .paged_state = model.paged_serving_state};

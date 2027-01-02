@@ -25,6 +25,7 @@
 #include "models/qwen35/Qwen35Schema.h"
 #include "models/qwen35/Qwen35GraphConfigBuilder.h"
 #include "models/qwen35/Qwen35Graph.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "execution/factory/EagerWeightValidator.h"
 #include "execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
@@ -2023,8 +2024,10 @@ TEST(Test__IGraphBuilder_ResetState, DefaultImplementation_IsNoOp)
 /** @test A QFN-only diagnostic selection cannot change ordinary Qwen GDN projection arithmetic. */
 TEST_F(Qwen35GraphBuildTest, QFNOutputPolicyCannotAlterOrdinaryGDNGraph)
 {
-    config_.qfn_gdn_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
-    ASSERT_EQ(config_.flash_next, nullptr);
+    qwen4exp::updateGraphExtension(config_, [](auto &ext) {
+        ext.gdn_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
+    });
+    ASSERT_EQ(qwen4exp::config(config_), nullptr);
     Qwen35Graph builder(config_, nullptr);
     auto graph = builder.buildAttentionGraph(layer_, buffers_, 0, 2, 1,
         stub_cache_.get(), nullptr, DeviceId::cpu());

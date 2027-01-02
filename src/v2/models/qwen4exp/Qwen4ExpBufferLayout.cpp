@@ -13,6 +13,7 @@
 #include "Qwen4ExpBufferId.h"
 #include "../../tensors/AlignedVector.h"
 #include "Qwen4ExpConfig.h"
+#include "Qwen4ExpGraphExtension.h"
 #include "../../loaders/ResolvedImmutableRowTablePlacement.h"
 #include "../GraphTypes.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
@@ -151,8 +152,9 @@ void validate(const Qwen4ExpMemoryGeometry &geometry, const Qwen4ExpBufferDimens
 /** @brief Resolve a graph's already-admitted envelope, without deriving request slots from rows. */
 Qwen4ExpBufferDimensions dimensionsFor(const GraphConfig &model, int flattened_rows)
 {
-    if (!model.flash_next) throw std::invalid_argument("Flash Next graph lacks immutable metadata");
-    const int ple = static_cast<int>(model.flash_next->ngrams().decoder_layer);
+    const auto &ext = qwen4exp::graphExtensionOrDefault(model);
+    if (!ext.config) throw std::invalid_argument("Flash Next graph lacks immutable metadata");
+    const int ple = static_cast<int>(ext.config->ngrams().decoder_layer);
     const bool owns_ple = model.pp_layer_offset <= ple && ple < model.pp_layer_offset + model.n_layers;
     std::optional<ImmutableRowLookupExecution> storage;
     int pipeline_heads = 0;
@@ -176,18 +178,18 @@ Qwen4ExpBufferDimensions dimensionsFor(const GraphConfig &model, int flattened_r
                 pipeline_heads = pipeline->assembledHeadCount(owner.consumer_index);
                 pipeline_gathered_heads = pipeline->gatheredHeadCount(owner.consumer_index);
             }
-            pipeline_words = pipeline->scratchBytes(id, pipeline->maximumRows(), model.flash_next->ngrams().row_bytes) /
+            pipeline_words = pipeline->scratchBytes(id, pipeline->maximumRows(), ext.config->ngrams().row_bytes) /
                 sizeof(std::int32_t);
         }
     }
-    return {.main_layers = static_cast<int>(model.flash_next->mainLayers()),
+    return {.main_layers = static_cast<int>(ext.config->mainLayers()),
         .first_layer = model.pp_layer_offset, .layer_count = model.n_layers, .compute_width = model.d_model,
         .context_tokens = model.max_seq_len, .request_capacity = model.max_request_count,
         .paged_serving_state = model.paged_serving_state,
         .flattened_rows = flattened_rows, .local_query_heads = model.local_n_heads,
         .retained_mtp_candidate_rows = retainsMTPGraphCapacity(model.mtp)
             ? resolveMTPRetainedTargetQueryRows(model.mtp) : 0,
-        .device = model.default_device, .attention_phase_schedule=model.attention_phase_schedule, .ngram_lookup = storage,
+        .device = model.default_device, .attention_phase_schedule=ext.attention_phase_schedule, .ngram_lookup = storage,
         .ngram_fixed_head_participants = storage==ImmutableRowLookupExecution::FixedHeadShardGPU
             ? static_cast<int>(model.ngram_table_placement->consumers().size()) : 0,
         .ngram_fixed_pipeline_local_heads = pipeline_heads,
@@ -227,8 +229,9 @@ std::size_t add(std::size_t left, std::size_t right)
 
 void applyQwen4ExpBufferLayout(GraphSchema &schema, const GraphConfig &model)
 {
-    const auto exact = model.flash_next
-        ? Qwen4ExpMemoryGeometry::fromConfig(*model.flash_next)
+    const auto &qfn_cfg = qwen4exp::config(model);
+    const auto exact = qfn_cfg
+        ? Qwen4ExpMemoryGeometry::fromConfig(*qfn_cfg)
         : throw std::invalid_argument("Flash Next schema lacks immutable metadata");
     applyQwen4ExpBufferLayout(schema, exact, dimensionsFor(model, model.max_activation_rows));
 }
@@ -297,10 +300,11 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
 
 void applyQwen4ExpBufferGeometry(GraphResolverConfig &resolver, const GraphConfig &model)
 {
-    if (!model.flash_next) throw std::invalid_argument("Flash Next resolver lacks immutable metadata");
+    const auto &qfn_cfg = qwen4exp::config(model);
+    if (!qfn_cfg) throw std::invalid_argument("Flash Next resolver lacks immutable metadata");
     auto dimensions = dimensionsFor(model, resolver.seq_len);
     dimensions.local_query_heads = resolver.local_n_heads;
-    applyQwen4ExpBufferGeometry(resolver, Qwen4ExpMemoryGeometry::fromConfig(*model.flash_next), dimensions);
+    applyQwen4ExpBufferGeometry(resolver, Qwen4ExpMemoryGeometry::fromConfig(*qfn_cfg), dimensions);
 }
 
 void applyQwen4ExpBufferGeometry(GraphResolverConfig &resolver, const Qwen4ExpMemoryGeometry &geometry,

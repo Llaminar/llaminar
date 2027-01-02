@@ -71,6 +71,7 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
 #include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
 #include <algorithm>
@@ -722,14 +723,14 @@ TEST(DeepSeekV4Admission, PlanningPrefixArchiveGeometryEqualsTheLiveOwner)
     GraphConfig config;
     config.default_device = DeviceId::cuda(0);
     DeepSeekV4GraphConfigBuilder::populateFromDirectory(directory, config);
-    ASSERT_TRUE(config.deepseek_v4);
+    ASSERT_TRUE(deepseek4::config(config));
     const auto key = [](const deepseek4::DeepSeekV4LayerArchive &l) {
         return std::make_tuple(l.ratio, l.compressorWidth, l.indexerWidth);
     };
     for (const int context : {1, 63, 64, 127, 128, 129, 255, 513, 4096})
     {
         SCOPED_TRACE(::testing::Message() << "context=" << context);
-        const auto live = deepSeekV4ArchiveGeometry(*config.deepseek_v4, context);
+        const auto live = deepSeekV4ArchiveGeometry(*deepseek4::config(config), context);
         const auto planned = deepSeekV4ArchiveGeometry(*profile.deepseek_v4, context);
         EXPECT_EQ(planned.window, live.window);
         EXPECT_EQ(planned.kvEntryBytes, live.kvEntryBytes);

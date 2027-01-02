@@ -16,6 +16,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4PreparedDrafter.h"
 #include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4GraphExtension.h"
 #include "models/deepseek4/DeepSeekV4ServingRows.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -32,7 +33,7 @@ void DeviceGraphOrchestrator::materializeClearedRoot(BufferId id, void *stream)
 
 void DeviceGraphOrchestrator::materializeDeepSeekV4ServingRoots(void *stream)
 {
-    const auto &rows = graph_builder_->config().deepseek_v4_serving_rows;
+    const auto &rows = deepseek4::graphExtensionOrDefault(graph_builder_->config()).serving_rows;
     if (!rows) throw std::logic_error("A serving session of DeepSeek-V4 has no memory for its rows");
     for (const auto &entry : rows->entries()) materializeClearedRoot(entry.id, stream);
     for (const auto id : graph_roots_) materializeClearedRoot(id, stream);

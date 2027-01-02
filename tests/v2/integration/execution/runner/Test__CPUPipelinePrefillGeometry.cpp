@@ -13,6 +13,7 @@
 #include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
 #include "utils/SyntheticDenseGraph.h"
 #include "models/qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #include "mocks/MockComputeStage.h"
 #include "tensors/Tensors.h"
 #include "unit/models/qwen4exp/Qwen4ExpMetadataFixture.h"
@@ -38,7 +39,7 @@ namespace llaminar2::test
         GraphSchema getSchema() const override
         {
             auto schema = QwenStandardGraph::getSchema();
-            if (config_.flash_next)
+            if (qwen4exp::config(config_))
             {
                 for (auto &spec : schema.model_buffers)
                     if (spec.name == "hidden" || spec.name == "residual") spec.shape.back() = "qfn_trunk";
@@ -51,7 +52,7 @@ namespace llaminar2::test
         GraphResolverConfig getResolverConfig(int seq_len) const override
         {
             auto resolver = QwenStandardGraph::getResolverConfig(seq_len);
-            if (config_.flash_next)
+            if (qwen4exp::config(config_))
                 resolver.custom_formulas["qfn_trunk"] = config_.residualWidth();
             return resolver;
         }

@@ -6,6 +6,7 @@
 #include "NemoChonkAuxiliaryState.h"
 #include "NemoChonkBufferLayout.h"
 #include "NemoChonkConfig.h"
+#include "NemoChonkGraphExtension.h"
 #include "NemoChonkSchema.h"
 #include "NemoChonkSidecarManifest.h"
 #include "NemoChonkStageResidency.h"
@@ -164,8 +165,9 @@ namespace llaminar2
 
     void NemoChonkGraph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
     {
-        if (!core_.config().nemochonk)
-            throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires core_.config().nemochonk");
+        const auto &nc_cfg = nemochonk::config(core_.config());
+        if (!nc_cfg)
+            throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires nemochonk::config");
         if (!core_.arena())
             throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires bound BufferArena");
         if (cache.auxiliaryState())
@@ -212,7 +214,7 @@ namespace llaminar2
             std::memset(gdp_rec->raw_mutable_data(), 0, gdp_rec->size_bytes());
         }
 
-        const auto &cfg = *core_.config().nemochonk;
+        const auto &cfg = *nc_cfg;
         std::vector<NemoChonkAuxiliaryState::MQALayerSlot> mqa_layers;
         int mqa_ordinal = 0;
         const int first_layer = core_.config().pp_layer_offset;
@@ -284,12 +286,13 @@ namespace llaminar2
         int total_tokens,
         DeviceId device)
     {
-        if (!core_.config().nemochonk)
-            throw std::invalid_argument("NemoChonkGraph requires authenticated core_.config().nemochonk");
+        const auto &nc_cfg = nemochonk::config(core_.config());
+        if (!nc_cfg)
+            throw std::invalid_argument("NemoChonkGraph requires authenticated nemochonk::config");
         if (!core_.arena())
             throw std::invalid_argument("NemoChonkGraph requires bound BufferArena");
 
-        const auto &cfg = *core_.config().nemochonk;
+        const auto &cfg = *nc_cfg;
         const int H = static_cast<int>(cfg.activations().compute);
         const int D_latent = static_cast<int>(cfg.moe().latent_dim);
         const int tp_size = std::max(1, core_.config().tp_ctx ? core_.config().tp_ctx->degree() : 1);
@@ -462,7 +465,7 @@ namespace llaminar2
             const int layer = first_layer + local_l;
             const uint32_t ul = static_cast<uint32_t>(layer);
             const LayerWeights lw = core_.layerWeightsForGraph(local_l);
-            const auto &nc = lw.nemochonk;
+            const auto &nc = nemochonk::layerWeights(lw);
             const std::string lp = "blk." + std::to_string(layer) + ".";
             const bool is_gdp = cfg.isGDPLayer(ul);
             const bool is_moe = cfg.isMoELayer(ul);
@@ -802,7 +805,7 @@ namespace llaminar2
         hp.pre_norm_hidden_out = optBuf(BufferId::HIDDEN_STATE);
         hp.pre_norm_hidden_buffer_id = BufferId::HIDDEN_STATE;
         hp.scratch = scratch_buf;
-        hp.hc_head_read = findTensor("hc_head_read.weight", core_.weights().nemochonk_hc_head_read);
+        hp.hc_head_read = findTensor("hc_head_read.weight", nemochonk::hcHeadRead(core_.weights()));
         hp.norm_w = core_.modelFinalNorm();
         hp.d_model = H;
         hp.d_latent = D_latent;
@@ -828,8 +831,9 @@ namespace llaminar2
         const MTPForwardInput &input,
         MTPForwardOutput &output)
     {
-        if (!core_.config().nemochonk)
-            throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires authenticated core_.config().nemochonk");
+        const auto &nc_cfg = nemochonk::config(core_.config());
+        if (!nc_cfg)
+            throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires authenticated nemochonk::config");
         if (!core_.arena())
             throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires bound BufferArena");
         if (depth != 0 || input.batch_size <= 0 || input.seq_len <= 0 || (!input.kv_cache_only && input.seq_len != 1))
@@ -842,7 +846,7 @@ namespace llaminar2
         ComputeGraph graph;
         applyForwardGraphConstructionIntent(graph, construction_input);
 
-        const auto &cfg = *core_.config().nemochonk;
+        const auto &cfg = *nc_cfg;
         const int total_tokens = input.batch_size * input.seq_len;
         const int H = static_cast<int>(cfg.activations().compute);
         const int D_latent = static_cast<int>(cfg.moe().latent_dim);

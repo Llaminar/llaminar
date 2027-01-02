@@ -24,6 +24,7 @@
 #pragma once
 
 #include "../GraphTypes.h"
+#include "../qwen4exp/Qwen4ExpWeights.h"
 #include "../../backends/DeviceId.h"
 #include "../../config/TPDomain.h"
 #include "../../config/TensorParallelConfig.h"

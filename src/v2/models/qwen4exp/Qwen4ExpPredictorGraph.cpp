@@ -8,6 +8,7 @@
  * shared branch mixing, dense FA, routed FFN and terminal ownership contracts.
  */
 #include "Qwen4ExpGraph.h"
+#include "Qwen4ExpGraphExtension.h"
 #include "Qwen4ExpSidecarManifest.h"
 #include "../../execution/compute_stages/stages/CPULMHeadShadowScreen.h"
 #include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
@@ -56,11 +57,12 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
 {
     const auto construction_input = mtpForwardConstructionInput(input);
     ForwardInputConstructionScope construction_scope(*this, construction_input);
-    if (!config_.flash_next || !model_ctx_ || !model_ctx_->loader() || !arena_ ||
+    const auto &qfn_cfg = qwen4exp::config(config_);
+    if (!qfn_cfg || !model_ctx_ || !model_ctx_->loader() || !arena_ ||
         !prepared_weight_store_ || !retainsMTPGraphCapacity(config_.mtp))
         throw std::invalid_argument("QFN shared predictor requires exact metadata, retained policy, canonical model/prepared authority and admitted arena");
     const auto *manifest = model_ctx_->loader()->predictorManifest();
-    const bool has_inline_predictor = !manifest && config_.flash_next->predictorLayers() == 1;
+    const bool has_inline_predictor = !manifest && qfn_cfg->predictorLayers() == 1;
     const bool paged = input.paged_body != nullptr;
     const int total_tokens = input.batch_size * input.seq_len;
     if ((!manifest && !has_inline_predictor) || depth != 0 || !input.device.is_valid() ||
@@ -80,11 +82,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const auto &frozen = mtpBindingsForPolicy(depth, weights);
     const auto source = manifest
         ? LayerGraphSourceIdentity::qwen4ExpSharedPredictor(
-              static_cast<int>(config_.flash_next->mainLayers()), manifest->predictorMetadata(),
+              static_cast<int>(qfn_cfg->mainLayers()), manifest->predictorMetadata(),
               frozen.source_layer_index, depth, 0)
         : LayerGraphSourceIdentity::qwen4ExpInlinePredictor(
-              static_cast<int>(config_.flash_next->mainLayers()),
-              Qwen4ExpPredictorMetadata{config_.flash_next->mainLayers(), Qwen4ExpPredictorAttention::Sparse,
+              static_cast<int>(qfn_cfg->mainLayers()),
+              Qwen4ExpPredictorMetadata{qfn_cfg->mainLayers(), Qwen4ExpPredictorAttention::Sparse,
                   Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::Inline},
               frozen.source_layer_index, depth, 0);
     const auto identity = manifest
@@ -104,7 +106,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const auto globals = Qwen4ExpPredictorGlobalBindings::fromFrozen(config_, weight_bindings_,
         decode_replicated_dense_weight_bindings_, *prepared_weight_store_, device, invocation);
     Qwen4ExpPredictorContext context{identity, rows, config_.d_model,
-        static_cast<int>(config_.flash_next->hyperConnections().gate_rank), config_.rms_norm_eps,
+        static_cast<int>(qfn_cfg->hyperConnections().gate_rank), config_.rms_norm_eps,
         device, mpi_ctx_.get(), "mtp0_"};
     auto buffers = Qwen4ExpPredictorBuilder::activationBuffers(*arena_, output, device, input.kv_cache_only);
     for (const auto &[actual, role] : {
@@ -237,7 +239,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
                 config_.moe.routed_expert_plan &&
                 config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-                config_.flash_next->hasRetainedM1HCFFNPredictorSources(source.sourceLayer()));
+                qfn_cfg->hasRetainedM1HCFFNPredictorSources(source.sourceLayer()));
             if (use_retained_m1)
                 lowerRetainedM1HCFFNMainInference(graph, attention_ready);
             else

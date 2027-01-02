@@ -12,6 +12,7 @@
 #include "execution/moe/DeviceMoEArrivalForwardDeclaration.h"
 #include "MoERoutedFFNService.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
+#include "models/qwen4exp/Qwen4ExpGraphExtension.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #endif

@@ -14,9 +14,11 @@
 #include "GraphConfigBuilderRegistry.h"
 #include "qwen4exp/Qwen4ExpGraph.h"
 #include "qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "qwen4exp/Qwen4ExpGraphExtension.h"
 #include "qwen4exp/Qwen4ExpSchema.h"
 #include "deepseek4/DeepSeekV4Graph.h"
 #include "deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "deepseek4/DeepSeekV4GraphExtension.h"
 #include "deepseek4/DeepSeekV4Schema.h"
 #include "nemochonk/NemoChonkGraph.h"
 #include "nemochonk/NemoChonkGraphConfigBuilder.h"
@@ -46,6 +48,8 @@ namespace llaminar2
         GraphConfigBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
                                                     []()
                                                     { return std::make_unique<DeepSeekV4GraphConfigBuilder>(); });
+        ModelWeightBindingLoaderRegistry::registerLoader(
+            std::string(kDeepSeekV4Architecture), deepseek4::makeWeightBindingLoader());
 
         // =================================================================
         // Qwen4Exp / Flash Next (persistent GDN + QSA + PLE + routed MoE megakernels)
@@ -58,6 +62,8 @@ namespace llaminar2
             [](){return std::make_unique<Qwen4ExpSchemaFactory>();});
         GraphConfigBuilderRegistry::registerFactory("qwen4exp",
             [](){return std::make_unique<Qwen4ExpGraphConfigBuilder>();});
+        ModelWeightBindingLoaderRegistry::registerLoader(
+            "qwen4exp", qwen4exp::makeWeightBindingLoader());
 
         // NemoChonk (Mistral 5 Nano/Flash: GDP + NoPE Sparse MQA+DSA + Wide-Res + Latent Shortcut MoE)
         GraphBuilderRegistry::registerFactory("nemochonk",
