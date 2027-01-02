@@ -81,7 +81,7 @@ TEST(Qwen4ExpLookupRecordEvidence, HostedModesRetainKnownNamesPhaseAndExactOwner
                                HostImmutableRowMode::AdaptiveRAMSSD})
         {
             const std::array owners{device};
-            for (const auto name : {"requests", "ids", "native_bytes", "failures", "window_hits", "window_misses", "window_evictions"})
+            for (const auto name : {"requests", "ids", "native_bytes", "failures", "ready_rows", "waited_rows"})
                 EXPECT_EQ(classifyQwen4ExpLookupCounter(workRecord(device, mode, name), owners, mode), Qwen4ExpLookupCounterRole::LookupWork);
             if (device.is_gpu())
             {

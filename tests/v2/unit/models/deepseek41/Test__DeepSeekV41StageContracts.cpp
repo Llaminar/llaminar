@@ -53,7 +53,7 @@ std::shared_ptr<HostImmutableRowProvider> table(const DeepSeekV41EngramGeometry 
     std::ofstream(path, std::ios::binary) << std::string(geometry.rows * geometry.rowBytes, '\0');
     const ImmutableRowTableSource source{.path = path.string(), .tensor_name = "per_layer_token_embd.weight", .file_offset = 0, .rows = geometry.rows,
                                          .row_elements = static_cast<std::uint32_t>(geometry.rowElements), .format = GGUFTensorType::F32};
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM, hostPageBytes(), 2);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     const auto memory = admitted(PhysicalMemoryOwner::ImmutableTableStorage, ImmutableRowTable::physicalBytes(source, policy));
     auto provider = HostImmutableRowProvider::fromWholeTable(
         std::make_unique<ImmutableRowTable>(source, policy, DeviceId::cpu(), memory, ImmutableRowTableHostPlacement::taskPolicy()));

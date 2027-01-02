@@ -22,9 +22,7 @@
 #include <chrono>
 #include <future>
 #include <thread>
-#include <cstdio>
 #include <limits>
-#include <sys/resource.h>
 #include <array>
 #include <algorithm>
 #include <cstdlib>
@@ -123,8 +121,8 @@ struct NativeFile {
         path=name;source={.path=path,.tensor_name="fixture.ple",.file_offset=37,
             .rows=128,.row_elements=160,.format=GGUFTensorType::IQ4_NL};
         // Preserve the original 4 KiB fixture exactly, while keeping the
-        // cross-window failure and final-row controls meaningful on larger pages.
-        source.rows=static_cast<std::uint64_t>(2*secondWindowRow());
+        // cross-page and final-row controls meaningful on larger pages.
+        source.rows=static_cast<std::uint64_t>(2*secondPageRow());
         bytes.resize(source.file_offset+source.tensorBytes());
         for(std::size_t i=0;i<bytes.size();++i)bytes[i]=std::byte((i*13+i/31)%251);
         if(::write(fd,bytes.data(),bytes.size())!=static_cast<ssize_t>(bytes.size())) {
@@ -132,8 +130,8 @@ struct NativeFile {
             throw std::runtime_error("Cannot write subordinate source fixture");
         }
     }
-    /** @return A complete row in the second native window, retaining original row64 on 4 KiB hosts. */
-    std::int64_t secondWindowRow() const {
+    /** @return A complete row in the second page, retaining original row64 on 4 KiB hosts. */
+    std::int64_t secondPageRow() const {
         const auto bytesToBoundary=hostPageBytes()-source.file_offset;
         return std::max<std::int64_t>(64,static_cast<std::int64_t>(
             (bytesToBoundary+source.rowBytes()-1)/source.rowBytes()));
@@ -153,7 +151,7 @@ ImmutableRowTableLayoutGeometry layoutFor(const NativeFile &file,DeviceId gpu,st
         ImmutableRowTableExtent::fromNative(file.source.format,file.source.rows,file.source.rowBytes()),
         ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,
         {{{hostId,ImmutableRowStorage::RAM},0,ramSlots,{}},{{requester,ImmutableRowStorage::VRAM},0,gpuSlots,{}}},
-        {requester},{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),2)}},
+        {requester},{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},
         {},gpuSlots?std::optional(requester):std::nullopt,8);
 }
 /** @brief Matching owner for this actual aligned CPU protocol allocation. */
@@ -259,7 +257,7 @@ TEST(ImmutableLookupSubordinate, DeclaredRequesterRemainsIndependentOfStorageCap
                     ImmutableRowTableExtent::fromNative(file.source.format,file.source.rows,file.source.rowBytes()),
                     ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,
                     {{{hostId,ImmutableRowStorage::RAM},0,2,{}},{{storage,ImmutableRowStorage::VRAM},0,slots,{}}},
-                    std::move(consumers),{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),2)}},
+                    std::move(consumers),{},{{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},
                     {},slots?std::optional(consumer):std::nullopt,8);
             };
             const auto original=layout({consumer});
@@ -569,7 +567,7 @@ struct ServiceLane {
                     ImmutableRowTableTiers::of(fullRAM?std::vector{ImmutableRowStorage::VRAM,ImmutableRowStorage::RAM}:
                         std::vector{ImmutableRowStorage::VRAM,ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped}),
                     ImmutableRowTableResidency::Adaptive,std::move(owners),consumers,{},
-                    {{hostId,ImmutableRowTableStoragePolicy::forStorage(fullRAM?ImmutableRowStorage::RAM:ImmutableRowStorage::MemoryMapped,hostPageBytes(),2)}},{},
+                    {{hostId,ImmutableRowTableStoragePolicy::forStorage(fullRAM?ImmutableRowStorage::RAM:ImmutableRowStorage::MemoryMapped)}},{},
                     groupCount==2 && gpuSlots?std::optional(consumers.front()):std::nullopt,8,
                     groupCount==2?ImmutableRowTableAdaptiveGPUDomain::SharedCoordinator:ImmutableRowTableAdaptiveGPUDomain::ConsumerLocal);
             }();
@@ -822,17 +820,17 @@ ServiceLane lane(repeat%2?0:2);const auto ticket=lane.service->arm(9);
 }
 }
 
-/** @test The actual SSD worker can copy a payload prefix and fail without releasing any promotion ACK or successful bytes. */
-TEST(ImmutableLookupSubordinate, WorkerFailedPartialPayloadRetainsOriginalIntentAndBacking) {
+/** @test The actual worker fails on a source that was cut, without releasing any promotion ACK or successful bytes. */
+TEST(ImmutableLookupSubordinate, WorkerFailedReadRetainsOriginalIntentAndBacking) {
     struct DeathStyle {
         std::string previous=GTEST_FLAG_GET(death_test_style);
-        /** @brief Isolate the address-space bound from other test workers in a fresh process. */
+        /** @brief Run in a fresh process without the workers of other tests. */
         DeathStyle(){GTEST_FLAG_SET(death_test_style,"threadsafe");}
         /** @brief Restore process-wide GTest policy. */
         ~DeathStyle(){GTEST_FLAG_SET(death_test_style,previous);}
     } deathStyle;
-    for(const bool abortAfterPrefix:{false,true}) {
-    ASSERT_EXIT(([abortAfterPrefix] {
+    for(const bool abortAfterFailure:{false,true}) {
+    ASSERT_EXIT(([abortAfterFailure] {
         ServiceLane lane(0,0);
         const std::array<std::int64_t,1> first{0};const std::array<Intent,1> read{};
         const auto warm=lane.service->arm(1);lane.publish(1,1,first,read);
@@ -841,34 +839,24 @@ TEST(ImmutableLookupSubordinate, WorkerFailedPartialPayloadRetainsOriginalIntent
         auto &view=lane.binding->deviceView();
         std::memset(view.base.nativeRows,0xa5,2*lane.layout.rowBytes());
         std::memset(view.acknowledgements,0xa5,2*sizeof(ImmutableRowInvalidationAcknowledgement));
-        const std::array<std::int64_t,2> ids{0,lane.file.secondWindowRow()};
+        const std::array<std::int64_t,2> ids{0,lane.file.secondPageRow()};
         const std::array<Intent,2> intents{{{Operation::ReadAndInvalidate,0x100000001ULL},
                                           {Operation::ReadAndInvalidate,0xfedcba9876543210ULL}}};
         const auto ticket=lane.service->arm(2);
-        rlimit saved{};
-        if(::getrlimit(RLIMIT_AS,&saved)!=0)::_exit(3);
-        auto *statm=std::fopen("/proc/self/statm","r");unsigned long long pages=0;
-        if(!statm)::_exit(4);
-        const auto parsed=std::fscanf(statm,"%llu",&pages);std::fclose(statm);
-        const auto pageBytes=::sysconf(_SC_PAGESIZE);
-        if(parsed!=1 || pageBytes<=0 || pages>std::numeric_limits<rlim_t>::max()/static_cast<unsigned long long>(pageBytes))::_exit(5);
-        rlimit bounded=saved;bounded.rlim_cur=pages*static_cast<rlim_t>(pageBytes);
-        if(::setrlimit(RLIMIT_AS,&bounded)!=0)::_exit(6);
+        if(::ftruncate(lane.file.fd,1)!=0)::_exit(3);
         lane.publish(2,2,ids,intents);
         ServiceLane::wait(lane.ack().retiredInvocation,ticket.invocation);
-        if(::setrlimit(RLIMIT_AS,&saved)!=0)std::terminate();
         EXPECT_EQ(lane.completion().publication,2u);
         EXPECT_EQ(lane.completion().status,static_cast<std::uint64_t>(ImmutableLookupStatus::StorageFailure));
         EXPECT_EQ(lane.completion().nativeBytes,0u);
-        EXPECT_EQ(std::memcmp(view.base.nativeRows,lane.file.bytes.data()+lane.file.source.file_offset,lane.layout.rowBytes()),0);
-        for(std::size_t i=lane.layout.rowBytes();i<2*lane.layout.rowBytes();++i)EXPECT_EQ(view.base.nativeRows[i],std::byte{0xa5});
+        for(std::size_t i=0;i<2*lane.layout.rowBytes();++i)EXPECT_EQ(view.base.nativeRows[i],std::byte{0xa5});
         for(std::size_t i=0;i<2;++i) {
             EXPECT_EQ(view.acknowledgements[i].destination_grant,0xa5a5a5a5a5a5a5a5ULL);
             EXPECT_EQ(view.intents[i].destination_grant,intents[i].destination_grant);
         }
-        if(abortAfterPrefix)lane.abort(ticket); // Original failed payload prefix exists; no successful ACK is invented.
+        if(abortAfterFailure)lane.abort(ticket); // No successful ACK is invented.
         lane.close(2,2);EXPECT_FALSE(lane.service->await(ticket));
-        EXPECT_EQ(lane.service->stats().terminalBytes,abortAfterPrefix?56u:40u);
+        EXPECT_EQ(lane.service->stats().terminalBytes,abortAfterFailure?56u:40u);
         EXPECT_FALSE(ImmutableLookupSubordinateTestAccess::ownsAcquiredGrant(*lane.service));
         lane.service.reset();lane.provider.reset();EXPECT_EQ(lane.backend.frees,0u);
         lane.binding.reset();EXPECT_EQ(lane.backend.frees,1u);
@@ -1314,10 +1302,10 @@ TEST(ImmutableLookupSubordinate, FullRAMSharedSourceUsesOneOwnerAcrossActualChan
                 }
             }
             EXPECT_EQ(provider->sourceStats().storage,ImmutableRowStorage::RAM);
-            EXPECT_EQ(provider->sourceStats().window_hits,0u);EXPECT_EQ(provider->sourceStats().window_misses,0u);EXPECT_EQ(provider->sourceStats().window_evictions,0u);
+            EXPECT_EQ(provider->sourceStats().ready_rows,0u);EXPECT_EQ(provider->sourceStats().waited_rows,0u);
             EXPECT_EQ(lane.service->stats().ramRows,0u); // No redundant bounded RAM row-cache hits.
             EXPECT_GT(lane.service->stats().sourceRows,0u); // Completed ORIGINAL full-RAM source reads, distinguished by actual mode.
-            const auto collected=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(collected.size(),40u);
+            const auto collected=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(collected.size(),38u);
             for(const auto& record:collected){
                 EXPECT_EQ(record.tags.at("storage"),"gpu_subordinate_full_ram");EXPECT_EQ(record.tags.at("transport"),"pooled_subordinate");
                 EXPECT_EQ(record.count,20u);

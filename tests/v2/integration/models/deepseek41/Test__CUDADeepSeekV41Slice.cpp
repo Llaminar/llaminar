@@ -37,9 +37,11 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <fcntl.h>
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -700,12 +702,21 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
     (void)logitsOf(*runner, work.vocab);
     const auto decoded = work.longPrompt(static_cast<std::size_t>(decodes));
     const bool records = debugEnv().runtime_debug.deepseek41_grid_records;
+    // With DEEPSEEK41_COLD_TABLE, the file of the n-gram table, its rows come from the disk in every measured prompt and decode.
+    const char *const table = std::getenv("DEEPSEEK41_COLD_TABLE");
+    const auto dropTable = [table] {
+        if (!table) return;
+        const int fd = ::open(table, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) throw std::runtime_error("cannot drop the n-gram table from the page cache");
+        ::close(fd);
+    };
     const auto measure = [&](const std::string &name, const std::vector<std::int32_t> &tokens, int repeats) {
         std::vector<double> times;
         for (int repeat = 0; repeat < repeats; ++repeat)
         {
             if (!runner->purgePrefixCache()) throw std::runtime_error(runner->lastError());
             runner->clearCache();
+            dropTable();
             const auto start = now();
             if (!runner->prefill(tokens)) throw std::runtime_error(runner->lastError());
             const auto row = logitsOf(*runner, work.vocab);
@@ -715,6 +726,7 @@ TEST(CUDADeepSeekV41Slice, DISABLED_Timing)
         std::ranges::sort(times);
         if (records) reportGridRecords(*runner, nullptr);
         std::vector<double> steps;
+        dropTable();
         for (int n = 0; n < decodes; ++n)
         {
             const auto start = now();

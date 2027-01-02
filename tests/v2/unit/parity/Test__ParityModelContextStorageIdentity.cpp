@@ -75,8 +75,8 @@ private:
 };
 } // namespace
 
-/** @test RAM/mmap and every bounded-window scalar own distinct immutable cache identities. */
-TEST(ParityModelContextStorageIdentity, StorageAndWindowGeometryCannotReuseThePreviousTable)
+/** @test RAM and mmap own distinct immutable cache identities. */
+TEST(ParityModelContextStorageIdentity, StorageCannotReuseThePreviousTable)
 {
     StorageIdentityProbe probe;
     const ImmutableRowTablePolicy ram{.storage = ImmutableRowStoragePreference::RAM};
@@ -87,13 +87,6 @@ TEST(ParityModelContextStorageIdentity, StorageAndWindowGeometryCannotReuseThePr
     probe.policy(mapped);
     const auto mapped_key = probe.key();
     EXPECT_NE(ram_key, mapped_key);
-    mapped.window_bytes *= 2;
-    probe.policy(mapped);
-    const auto wider_key = probe.key();
-    EXPECT_NE(mapped_key, wider_key);
-    ++mapped.window_count;
-    probe.policy(mapped);
-    EXPECT_NE(wider_key, probe.key());
     probe.policy(ram);
     EXPECT_EQ(ram_key, probe.key());
 }

@@ -62,7 +62,7 @@ TEST(NativeStoragePreparingPlacement,
         auto mandatory = NativeMandatoryStorageDeclarations::fromCreators(snapshot, creators);
         const std::array consumers{gpuConsumer ? gpu : host};
         auto input = ImmutableRowTablePlacementInput::forConsumers(extent, host, consumers);
-        const ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::Automatic, 65536u, 1u};
+        const ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::Automatic};
         const ImmutableRowTableModeContributions contributions{.vram = PhysicalMemoryPlan{}};
         PhysicalMemoryPlanBuilder old;
         old.add(consumers[0], PhysicalMemoryOwner::PrimaryModelWeights, GiB - extent.nativeBytes());

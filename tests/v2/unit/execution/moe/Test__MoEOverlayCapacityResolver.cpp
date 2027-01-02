@@ -4631,7 +4631,7 @@ namespace llaminar2
         const auto input=ImmutableRowTablePlacementInput::forConsumers(extent,host,consumers);
         const ImmutableRowTableModeContributions eligible{.vram=PhysicalMemoryPlan{}};
         const std::array explicit_request{ImmutableRowTableAdmissionRequest{
-            {ImmutableRowStoragePreference::VRAM,65536,1},input,eligible}};
+            {ImmutableRowStoragePreference::VRAM},input,eligible}};
         // Final placement reports canonical capacity exhaustion. Its caller
         // finalizes outside the row/quota catch; this immutable draft cannot
         // mutate or reopen its already selected expert ownership.
@@ -4643,7 +4643,7 @@ namespace llaminar2
         EXPECT_EQ(after_rejection.front().tier(0)->participant_live_copies,frozen_copies);
         EXPECT_EQ(after_rejection.front().physical_memory_admission->plan().summary(),before);
         const std::array automatic{ImmutableRowTableAdmissionRequest{
-            {ImmutableRowStoragePreference::Automatic,65536,1},input,eligible}};
+            {ImmutableRowStoragePreference::Automatic},input,eligible}};
         const auto admitted=draft.admit(automatic);
         ASSERT_EQ(admitted.size(),1u);
         EXPECT_EQ(admitted.front().tier(0)->live_experts_per_layer,frozen_quotas);
@@ -4678,7 +4678,7 @@ namespace llaminar2
         const std::array consumers{gpu->resource()};
         const auto source=ImmutableRowTableExtent::fromNative(static_cast<GGUFTensorType>(0),1024,4096);
         const std::array requests{ImmutableRowTableAdmissionRequest{
-            {ImmutableRowStoragePreference::RAM,65536,1},
+            {ImmutableRowStoragePreference::RAM},
             ImmutableRowTablePlacementInput::forConsumers(source,host,consumers),{}}};
         const auto result=draft.admit(requests);
         ASSERT_EQ(result.size(),2u);

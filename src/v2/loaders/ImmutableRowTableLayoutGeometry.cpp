@@ -198,14 +198,14 @@ ImmutableRowTableLayoutGeometry ImmutableRowTableLayoutGeometry::checked(
     std::sort(services.begin(),services.end(),[](const auto &a,const auto &b){return key(a.allocator)<key(b.allocator);});
     for(std::size_t i=0;i<services.size();++i) {
         endpoint(services[i].allocator);
-        const auto backing=services[i].windows.storage();
+        const auto backing=services[i].policy.storage();
         const bool fullRAM=backing==ImmutableRowStorage::RAM && residency==ImmutableRowTableResidency::Adaptive;
         if(!tiers.contains(backing) || !services[i].allocator.device.is_cpu() ||
             (backing!=ImmutableRowStorage::MemoryMapped && !fullRAM) ||
             (i && services[i-1].allocator==services[i].allocator))
             throw std::invalid_argument("Runtime SSD service is disabled, duplicated or has incompatible resource/policy");
     }
-    if(tiers.contains(ImmutableRowStorage::MemoryMapped)!=std::any_of(services.begin(),services.end(),[](const auto& service){return service.windows.storage()==ImmutableRowStorage::MemoryMapped;}))
+    if(tiers.contains(ImmutableRowStorage::MemoryMapped)!=std::any_of(services.begin(),services.end(),[](const auto& service){return service.policy.storage()==ImmutableRowStorage::MemoryMapped;}))
         throw std::invalid_argument("Enabled SSD tier needs an explicit original-source service");
     const auto ownerIndex=[&](ImmutableRowTableOwnerKey id) {
         const auto it=std::find_if(owners.begin(),owners.end(),[&](const auto &o){return o.key==id;});
@@ -275,7 +275,7 @@ ImmutableRowTableLayoutGeometry ImmutableRowTableLayoutGeometry::checked(
     std::uint64_t records=0;
     if(residency==ImmutableRowTableResidency::Adaptive) {
         if(services.empty())throw std::invalid_argument("Adaptive cache requires one explicit original host backing");
-        const bool fullRAM=std::any_of(services.begin(),services.end(),[](const auto& service){return service.windows.storage()==ImmutableRowStorage::RAM;});
+        const bool fullRAM=std::any_of(services.begin(),services.end(),[](const auto& service){return service.policy.storage()==ImmutableRowStorage::RAM;});
         if(fullRAM && (services.size()!=1 || tiers.contains(ImmutableRowStorage::MemoryMapped) ||
             std::any_of(owners.begin(),owners.end(),[](const auto& owner){return owner.key.tier==ImmutableRowStorage::RAM && owner.cache_rows;})))
             throw std::invalid_argument("Full-RAM adaptive source must be unique and cannot duplicate bounded RAM cache payload");

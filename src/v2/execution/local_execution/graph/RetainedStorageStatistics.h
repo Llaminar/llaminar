@@ -20,10 +20,8 @@ struct RetainedStorageCounters
 {
     std::uint64_t requests=0,ids=0,idBytes=0,nativeBytes=0,metadataBytes=0,failures=0;
     std::uint64_t acknowledgementBytes=0,terminalBytes=0;
-    // Successful gathers only, matching ids/nativeBytes. A failed partial
-    // gather can still alter the table's lifetime mapping counters; these
-    // observations never claim that failure performed zero cache/OS work.
-    std::uint64_t windowHits=0,windowMisses=0,windowEvictions=0;
+    // Successful gathers only, matching ids/nativeBytes. Rows that the page cache held, and rows that had to be waited for.
+    std::uint64_t readyRows=0,waitedRows=0;
     std::uint64_t adaptiveBatches=0,ramRows=0,sourceRows=0,duplicateRows=0,cacheAdmissions=0,cacheEvictions=0;
     std::uint64_t cacheAdmissionRejections=0,allPinnedResponses=0;
 };
@@ -45,7 +43,7 @@ inline void accumulateHostImmutableRowWork(RetainedStorageCounters &totals,HostI
         if(b>std::numeric_limits<std::uint64_t>::max()-a)throw std::overflow_error("Host native row observation overflow");
         a+=b;
     };
-    ImmutableRowGatherObservation windows;
+    ImmutableRowGatherObservation reads;
     if(const auto *whole=std::get_if<WholeImmutableRowGatherObservation>(&work))
     {
         const auto expected=whole->storage==ImmutableRowStorage::RAM?HostImmutableRowMode::WholeRAM:
@@ -53,7 +51,7 @@ inline void accumulateHostImmutableRowWork(RetainedStorageCounters &totals,HostI
             throw std::invalid_argument("Host whole observation has a non-host concrete tier");
         if(mode!=expected || whole->rows!=rows || whole->bytes!=bytes)
             throw std::invalid_argument("Host whole native row observation mode/extent changed");
-        windows=whole->windows;
+        reads=whole->reads;
     }
     else
     {
@@ -64,14 +62,14 @@ inline void accumulateHostImmutableRowWork(RetainedStorageCounters &totals,HostI
             cache.duplicate_rows!=rows-cache.ram_rows-cache.source_rows || cache.all_pinned_responses>rows ||
             cache.admissions>rows || cache.admission_rejections>rows || cache.evictions>cache.admissions)
             throw std::invalid_argument("Adaptive row work does not partition the completed caller response");
-        windows=cache.windows;add(next.adaptiveBatches,1);
+        reads=cache.reads;add(next.adaptiveBatches,1);
         add(next.ramRows,cache.ram_rows);add(next.sourceRows,cache.source_rows);add(next.duplicateRows,cache.duplicate_rows);
         add(next.cacheAdmissions,cache.admissions);add(next.cacheEvictions,cache.evictions);
         add(next.cacheAdmissionRejections,cache.admission_rejections);add(next.allPinnedResponses,cache.all_pinned_responses);
     }
-    if((mode==HostImmutableRowMode::WholeRAM || mode==HostImmutableRowMode::AdaptiveFullRAM) && (windows.windowHits || windows.windowMisses || windows.windowEvictions))
-        throw std::invalid_argument("Whole RAM observation cannot claim mapping work");
-    add(next.windowHits,windows.windowHits);add(next.windowMisses,windows.windowMisses);add(next.windowEvictions,windows.windowEvictions);
+    if((mode==HostImmutableRowMode::WholeRAM || mode==HostImmutableRowMode::AdaptiveFullRAM) && (reads.readyRows || reads.waitedRows))
+        throw std::invalid_argument("Whole RAM observation cannot claim rows read from a file");
+    add(next.readyRows,reads.readyRows);add(next.waitedRows,reads.waitedRows);
     totals=next;
 }
 /** @brief Actual source-channel protocol; native cache decisions remain
@@ -109,8 +107,8 @@ struct RetainedStorageTerminalObservation
             &RetainedStorageCounters::idBytes,&RetainedStorageCounters::nativeBytes,
             &RetainedStorageCounters::metadataBytes,&RetainedStorageCounters::failures,
             &RetainedStorageCounters::acknowledgementBytes,&RetainedStorageCounters::terminalBytes,
-            &RetainedStorageCounters::windowHits,&RetainedStorageCounters::windowMisses,
-            &RetainedStorageCounters::windowEvictions,&RetainedStorageCounters::adaptiveBatches,
+            &RetainedStorageCounters::readyRows,&RetainedStorageCounters::waitedRows,
+            &RetainedStorageCounters::adaptiveBatches,
             &RetainedStorageCounters::ramRows,&RetainedStorageCounters::sourceRows,&RetainedStorageCounters::duplicateRows,
             &RetainedStorageCounters::cacheAdmissions,&RetainedStorageCounters::cacheEvictions,
             &RetainedStorageCounters::cacheAdmissionRejections,&RetainedStorageCounters::allPinnedResponses};

@@ -825,9 +825,8 @@ ImmutableLookupServiceStats ImmutableLookupService::stats() const
         add(result.failures,next.failures);
         add(result.acknowledgementBytes,next.acknowledgementBytes);
         add(result.terminalBytes,next.terminalBytes);
-        add(result.windowHits,next.windowHits);
-        add(result.windowMisses,next.windowMisses);
-        add(result.windowEvictions,next.windowEvictions);
+        add(result.readyRows,next.readyRows);
+        add(result.waitedRows,next.waitedRows);
         add(result.adaptiveBatches,next.adaptiveBatches);
         add(result.ramRows,next.ramRows);
         add(result.sourceRows,next.sourceRows);

@@ -2026,7 +2026,7 @@ class BenchmarkPolicyTests(unittest.TestCase):
         device_names=('adaptive_lookup_calls','adaptive_completed_live_ids','adaptive_cache_hit_rows','adaptive_cache_miss_rows',
             'adaptive_source_rows','adaptive_source_native_bytes','adaptive_promotions','adaptive_evictions','adaptive_failed_frames')
         host_names=('intervals','requests','ids','id_bytes','native_bytes','metadata_bytes','acknowledgement_bytes','terminal_bytes','failures',
-            'window_hits','window_misses','window_evictions','adaptive_batches','ram_rows','source_rows','duplicate_rows','cache_admissions',
+            'ready_rows','waited_rows','adaptive_batches','ram_rows','source_rows','duplicate_rows','cache_admissions',
             'cache_evictions','cache_admission_rejections','all_pinned_responses')
         for device in sources:
             for name in device_names:record('immutable_lookup',name,device,{'request':'0','storage':'vram','transport':'pooled_subordinate',
@@ -2323,7 +2323,7 @@ class BenchmarkPolicyTests(unittest.TestCase):
         original=self._passive_lookup_fixture()
         cases=[]
         for name,field,value in [('adaptive_lookup_calls','phase','warmup'),('failures','value',1),
-                ('adaptive_failed_frames','value',1),('window_misses','value',1),('cache_admissions','value',1),
+                ('adaptive_failed_frames','value',1),('waited_rows','value',1),('cache_admissions','value',1),
                 ('requests','count',4),('adaptive_source_rows','value',1),('ids','value',1),('reset_terminal_waits','value',2)]:
             d=copy.deepcopy(original);next(r for r in d['perf_stats']['records'] if r['name']==name)[field]=value;cases.append(d)
         d=copy.deepcopy(original);d['perf_stats']['records']=[r for r in d['perf_stats']['records'] if r['name']!='adaptive_source_native_bytes'];cases.append(d)

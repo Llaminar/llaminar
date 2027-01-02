@@ -70,7 +70,7 @@ public:
 /** @brief Admit the exact same RAM owner that construction must materialize. */
 std::shared_ptr<PhysicalMemoryAuthority> authority(const ImmutableRowTableSource &source,DeviceId device)
 {
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     PhysicalMemoryPlanBuilder plan;
     plan.add({.world_rank=0,.device=device,.total_bytes=1ull<<30,.admission_available_bytes=1ull<<30},
              PhysicalMemoryOwner::ImmutableTableStorage,ImmutableRowTable::physicalBytes(source,policy));
@@ -163,7 +163,7 @@ TEST(ImmutableRowTableNUMA, OwnedRAMIsCertifiedOrRejectedBeforeNativeRead)
     ASSERT_NE(control,MAP_FAILED);
     const bool capable=numa.prepareExternalReceiveRangeOnNode(control,4096,target);
     ::munmap(control,4096);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     if(!capable)
     {
         EXPECT_THROW(ImmutableRowTable(source,policy,device,memory,ImmutableRowTableHostPlacement::onNode(target)),std::runtime_error);
@@ -211,7 +211,7 @@ TEST(ImmutableRowTableNUMA, LentPartLiesOnItsNodeAndIsNotClaimedByTheReader)
         native.write(reinterpret_cast<const char*>(&row),sizeof(row));
     }
     const DeviceId device=DeviceId::cpu();const auto source=file.source();auto memory=authority(source,device);
-    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     constexpr std::size_t lent=SparseRows::Bytes/4;
     const auto placed=ImmutableRowTableHostPlacement::onNode(0).withLentParts({{.world_rank=1,.node=1,.bytes=lent}});
     const auto before=immutableAnonymousRanges();
@@ -241,7 +241,7 @@ TEST(ImmutableRowTableNUMA, LentPartLiesOnItsNodeAndIsNotClaimedByTheReader)
             EXPECT_EQ(value,static_cast<std::uint32_t>(ids[i]));
         }
     }
-    EXPECT_THROW((ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,1u<<20,1),device,memory,placed)),std::invalid_argument);
+    EXPECT_THROW((ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped),device,memory,placed)),std::invalid_argument);
     using Placement=ImmutableRowTableHostPlacement;
     EXPECT_THROW((void)Placement::taskPolicy().withLentParts({{1,1,lent}}),std::invalid_argument);
     for(const auto &bad:std::vector<std::vector<Placement::LentPart>>{{{1,0,lent}},{{1,1,0}},{{-1,1,lent}},{{1,1,lent},{2,1,lent}}})
@@ -254,7 +254,7 @@ TEST(ImmutableRowTableNUMA, InvalidOwnedNodeRejectsBeforeReadingPayload)
 {
     SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
     auto memory=authority(source,device);
-    EXPECT_THROW(ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,llaminar2::hostPageBytes(),1),device,memory,ImmutableRowTableHostPlacement::onNode(INT_MAX)),std::runtime_error);
+    EXPECT_THROW(ImmutableRowTable(source,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM),device,memory,ImmutableRowTableHostPlacement::onNode(INT_MAX)),std::runtime_error);
     EXPECT_TRUE(file.cold());
     EXPECT_EQ(memory->claimedBytes(device,PhysicalMemoryOwner::ImmutableTableStorage,
               PhysicalMemoryMaterializationKind::NewAllocation),0u);
@@ -300,7 +300,7 @@ TEST(ImmutableRowTableNUMA, OnlyTaskPolicyRequestsHugePages)
     if(node<0)GTEST_SKIP()<<"kernel exposes no NUMA node";
     SparseRows file;const auto source=file.source();const DeviceId device=DeviceId::cpu();
     auto memory=authority(source,device);
-    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM,page,1);
+    const auto policy=ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
     for(const bool exact:{true,false})
     {
         SCOPED_TRACE(exact?"exact node":"task policy");
@@ -351,7 +351,7 @@ TEST(ImmutableRowTableNUMA, ParallelLargeRAMTablePreservesEveryByteAcrossWorkers
         .format = GGUFTensorType::F32};
     const DeviceId device = DeviceId::cpu();
     auto memory = authority(source, device);
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM, 4096, 1);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::RAM);
 
     auto &numa = NUMAAllocator::instance();
     const int cpu = ::sched_getcpu();

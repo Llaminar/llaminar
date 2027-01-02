@@ -1996,11 +1996,11 @@ TEST(Test__BenchmarkRunnerCPU, ImmutableLookupEvidenceSurvivesMeasuredSerializat
             EXPECT_EQ(row.at("tags").at("transport"),"pooled_subordinate");
             if(name=="source_rows")EXPECT_EQ(row.at("value").get<double>(),2.0*result.measurement_iterations);
             if(name=="native_bytes")EXPECT_EQ(row.at("value").get<double>(),180.0*result.measurement_iterations);
-            if(name=="ram_rows" || name.starts_with("window_") || name.starts_with("cache_"))
+            if(name=="ram_rows" || name=="ready_rows" || name=="waited_rows" || name.starts_with("cache_"))
                 EXPECT_EQ(row.at("value").get<double>(),0.0);
         }
     }
-    EXPECT_EQ(sourceRecords,20u);
+    EXPECT_EQ(sourceRecords,19u);
     EXPECT_EQ(gpuRecords,1u);
     EXPECT_EQ(submissionRecords,1u);
     EXPECT_FALSE(PerfStatsCollector::cpuStageTimingEnabled());

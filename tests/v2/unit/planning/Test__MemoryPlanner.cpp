@@ -4710,7 +4710,7 @@ TEST(Test__MemoryPlanner, NgramStorageHasOneExactHostOwnerAcrossGpuParticipants)
     const auto input = MemoryPlanner::immutableRowTablePlacementInput(profile,groups,*first.associated_host_memory,first.ngram_host_placement);
     EXPECT_EQ(input.hostPlacement(),ImmutableRowTableHostPlacement::onNode(1));
     auto invented=first;invented.associated_host_memory->device=DeviceId{DeviceType::CPU,1};
-    invented.ngram_execution_policy=ImmutableRowTablePolicy{ImmutableRowStoragePreference::RAM,65536,3};
+    invented.ngram_execution_policy=ImmutableRowTablePolicy{ImmutableRowStoragePreference::RAM};
     try{(void)MemoryPlanner::plan(profile,{invented});FAIL()<<"Invented physical CPU1 bank accepted with an actual source";}
     catch(const std::invalid_argument& error){EXPECT_NE(std::string(error.what()).find("canonical CPU0"),std::string::npos);}
     std::shared_ptr<const PhysicalMemoryPlanAdmissionCertificate> final;
@@ -4718,7 +4718,7 @@ TEST(Test__MemoryPlanner, NgramStorageHasOneExactHostOwnerAcrossGpuParticipants)
     {
         // The actual request freezes hosted execution before the lowest-priority
         // table placement. It must not add the worker as a late mode surcharge.
-        const ImmutableRowTablePolicy policy{requested,65536,3};
+        const ImmutableRowTablePolicy policy{requested};
         first.ngram_execution_policy=second.ngram_execution_policy=policy;
         first.ngram_table_placement.reset();second.ngram_table_placement.reset();
         const std::vector<std::vector<DevicePlanConfig>> originalGroups{{first,second}};
@@ -4777,7 +4777,7 @@ TEST(Test__MemoryPlanner, NgramOrderingModeCostsRejectContextWeightAndKVOwners){
     const auto input=ImmutableRowTablePlacementInput::forConsumers(ImmutableRowTableExtent::fromNative(GGUFTensorType::F32,1024,16),host,consumers);
     const std::array devices{gpu.device};const auto projection=test::NativeOrderingEventGroupReplayAccess::projection(devices);
     const auto ordering=projection.bom(NativeOrderingEventProgram::lookupSubmissionRetirement(),host,gpu);
-    const ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::RAM,65536,2};
+    const ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::RAM};
     ImmutableRowTableModeContributions modes{std::nullopt,ordering,ordering};
     PhysicalMemoryPlanBuilder fixed;fixed.add(host,PhysicalMemoryOwner::PrimaryModelWeights,1u);fixed.add(gpu,PhysicalMemoryOwner::PrimaryModelWeights,1u);const auto base=fixed.build();
     const auto admitted=ImmutableRowTablePlacementPlanner::select(policy,input,base,modes);
@@ -4800,7 +4800,7 @@ TEST(Test__MemoryPlanner, NgramFinalHostComesFromActualConsumerInputs)
     test::Qwen4ExpPlanningGGUFFixture file;
     PlanningModelSource source(file.path());
     const auto &profile = source.metadata().memoryProfile();
-    const ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::RAM, 65536, 3};
+    const ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::RAM};
     DevicePlanConfig first;
     first.ngram_execution_policy = policy;
     first.world_rank = 2;
@@ -4892,7 +4892,7 @@ TEST(Test__MemoryPlanner, NgramVRAMEligibilityUsesEachOriginalUploadGeometry)
     EXPECT_EQ(placement_input.consumers().size(),2u);
     const auto bindings=MemoryPlanner::immutableRowTableUploadBindings(profile,groups);
     ASSERT_EQ(bindings.size(),2u);
-    const ImmutableRowTablePolicy resident{ImmutableRowStoragePreference::VRAM,65536,3};
+    const ImmutableRowTablePolicy resident{ImmutableRowStoragePreference::VRAM};
     EXPECT_TRUE(MemoryPlanner::immutableRowTableModeContributions(profile,resident,groups,bindings).vram);
     EXPECT_FALSE(MemoryPlanner::immutableRowTableModeContributions(profile,resident,groups,{}).vram);
     ASSERT_GT(row,1u);
@@ -5068,7 +5068,7 @@ TEST(Test__MemoryPlanner, IntegratedGPULogicalLinesShareOnePoolObservation)
         cfg.max_seq_len = 4096;
         cfg.weight_residency = DeviceWeightResidency::continuationWithSelectedRoutedExperts(
             profile.expert_count, std::vector<int>(static_cast<size_t>(profile.n_layers), 0));
-        cfg.ngram_execution_policy = ImmutableRowTablePolicy{ImmutableRowStoragePreference::RAM, 65536, 1024};
+        cfg.ngram_execution_policy = ImmutableRowTablePolicy{ImmutableRowStoragePreference::RAM};
         cfg.retained_host_services = test::planningHostServiceDeclarations(0, std::array{
             RetainedHostServiceInstance{0, device, RetainedHostServiceRole::ImmutableLookupIO}});
         cfg.ngram_host_placement = ImmutableRowTableHostPlacement::fromObservedNUMANode(0);
@@ -5174,7 +5174,7 @@ TEST(Test__MemoryPlanner, ReplicatedDecodeIncludesActualGDNHandoffWorkspace)
                 cfg.batch_size = batch;
                 cfg.weight_residency = DeviceWeightResidency::continuationWithSelectedRoutedExperts(
                     profile.expert_count, std::vector<int>(static_cast<size_t>(profile.n_layers), 0));
-                cfg.ngram_execution_policy = ImmutableRowTablePolicy{ImmutableRowStoragePreference::RAM, 65536, 1024};
+                cfg.ngram_execution_policy = ImmutableRowTablePolicy{ImmutableRowStoragePreference::RAM};
                 cfg.retained_host_services=test::planningHostServiceDeclarations(0,std::array{
                     RetainedHostServiceInstance{0,first,RetainedHostServiceRole::ImmutableLookupIO}});
                 cfg.ngram_host_placement = ImmutableRowTableHostPlacement::fromObservedNUMANode(0);

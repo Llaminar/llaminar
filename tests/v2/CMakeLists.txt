@@ -11480,6 +11480,12 @@ add_v2_test(V2_Unit_DeepSeekV41BufferLayout
     COMMAND $<TARGET_FILE:v2_test_deepseek41_buffer_layout>
     LABELS "V2;Unit;DeepSeekV41;DeviceFree;Planning"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+add_executable(v2_test_immutable_row_file_reader unit/loaders/Test__ImmutableRowFileReader.cpp)
+target_link_libraries(v2_test_immutable_row_file_reader llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_ImmutableRowFileReader
+    COMMAND $<TARGET_FILE:v2_test_immutable_row_file_reader>
+    LABELS "V2;Unit;DeviceFree;Loaders;Ngram"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 add_executable(v2_test_deepseek41_engram_lookup unit/models/deepseek41/Test__DeepSeekV41EngramLookup.cpp)
 target_link_libraries(v2_test_deepseek41_engram_lookup llaminar2_core GTest::gtest GTest::gtest_main)
 add_v2_test(V2_Unit_DeepSeekV41EngramLookup
@@ -37894,7 +37900,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_Qwen35MTPAttention
 # Register before canonical preflight inventory closure after coherent rebuild.
 add_v2_test(V2_Integration_Qwen4ExpLookupWindowStatistics
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableLookupProtocol.Window*:ImmutableLookupProtocol.TerminalStatisticsUseFreshIntervalExtents:ImmutableLookupProtocol.TerminalPerfStatsPreserveModeAndFreshnessAcrossReset:ImmutableLookupStage.CPUPerfStatsPublishExactNativeWorkAndStorageMode
+        --gtest_filter=ImmutableLookupProtocol.GatherObservations*:ImmutableLookupProtocol.ConcurrentSharedTable*:ImmutableLookupProtocol.TerminalIntervals*:ImmutableLookupProtocol.ChangedSource*:ImmutableLookupProtocol.TerminalStatisticsUseFreshIntervalExtents:ImmutableLookupProtocol.TerminalPerfStatsPreserveModeAndFreshnessAcrossReset:ImmutableLookupStage.CPUPerfStatsPublishExactNativeWorkAndStorageMode
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Stats;Concurrency;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
@@ -37903,23 +37909,14 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
 # V2_Integration_Qwen4ExpLookupStatistics continue to cover the same fixtures.
 # Native mapped-channel lookup aliases must also be rerun after coherent rebuild;
 # the actual GPU terminal path is not certified by this device-free alias.
-# Existing v2_test_qwen4exp_primitives already owns Test__ImmutableRowTable.cpp.
-# No target/source addition; register before the canonical inventory closure.
-add_v2_test(V2_Integration_ImmutableRowTableVirtualExtent
+# The file mode of every model that looks up n-gram rows, and the reader behind it.
+add_v2_test(V2_Integration_ImmutableRowTableFileRows
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableRowTable.EndOfFileWindowReportsPageRoundedVirtualExtentWithoutReadablePadding
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Storage;Memory;Ownership;Regression"
+        --gtest_filter=ImmutableRowTable.EveryNativeFormatPreservesBytesInBothModes:ImmutableRowTable.ChangedTruncatedAndReplacedFilesFailBeforeReading:ImmutableRowTable.ConcurrentClientsReadAtTheSameTime:ImmutableRowTable.FileRowsAcrossPagesKeepTheirClaim
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Loaders;PhysicalMemoryAuthority;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_ImmutableRowTableVirtualExtent)
-# Exact indexed LRU replacement, native-format parity and immutable-source authentication.
-add_v2_test(V2_Integration_ImmutableRowTableIndexedWindowReplay
-    COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableRowTable.IndexedWindowMetadataOverflowRejectsBeforeAllocation:ImmutableRowTable.IndexedWindowDirectoryReplaysExactLruAndPhysicalOwnership:ImmutableRowTable.EveryNativeFormatPreservesBytesInBothModes:ImmutableRowTable.ChangedTruncatedAndReplacedFilesFailBeforeReading
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;Storage;Memory;Ownership;Regression;Replay"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_ImmutableRowTableIndexedWindowReplay)
+    V2_Integration_ImmutableRowTableFileRows)
 # Existing target/source already participates in Unit; no new target or source.
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_ProductionParityStageCSVSchema
@@ -45328,7 +45325,7 @@ if(NOT V2_PERF_TESTS_ONLY)
                         --backend ${_host_lookup_cli} --storage ${_host_lookup_storage}
                         --table-rows 1024 --capacity-tokens 8 --tokens 1
                         --ram-slots 8 --scenario churn --warmup 2 --samples 3
-                        --cold-attempt 0 --window-bytes 4096 --window-count 2
+                        --cold-attempt 0
                     LABELS "V2;Integration;ProductionTestPreflight;${_host_lookup_backend};Ngram;NativeReplay;Ownership;Regression"
                     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
                     RESOURCE_LOCK ${_host_lookup_lock}
@@ -45866,7 +45863,7 @@ endforeach()
 # Exact source I/O abort uses the existing actual worker and its original mapped ownership.
 add_v2_test(V2_Integration_ImmutableLookupWorkerSourceAbortReplay
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
-        --gtest_filter=ImmutableLookupSubordinate.WorkerSourceAbort*:ImmutableLookupSubordinate.WorkerLateSourceAbort*:ImmutableLookupSubordinate.WorkerFailedPartialPayload*
+        --gtest_filter=ImmutableLookupSubordinate.WorkerSourceAbort*:ImmutableLookupSubordinate.WorkerLateSourceAbort*:ImmutableLookupSubordinate.WorkerFailedRead*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Ngram;Source;Ownership;TraceReplay;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1" "LLAMINAR_SKIP_ROCM_STARTUP=1")

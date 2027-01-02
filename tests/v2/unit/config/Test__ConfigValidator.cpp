@@ -836,19 +836,11 @@ TEST(Test__ConfigValidator, NgramStoragePolicyRejectsInvalidTypedValues)
 {
     const auto validator = ConfigValidator::createStandard();
     OrchestrationConfig config;
-    for (const auto policy : {
-        ImmutableRowTablePolicy{ImmutableRowStoragePreference::MemoryMapped, 1, 2},
-        ImmutableRowTablePolicy{ImmutableRowStoragePreference::MemoryMapped, 65536, 0},
-        ImmutableRowTablePolicy{static_cast<ImmutableRowStoragePreference>(255), 65536, 1},
-        ImmutableRowTablePolicy{ImmutableRowStoragePreference::MemoryMapped, 65536, std::numeric_limits<std::size_t>::max()},
-    })
-    {
-        config.ngram_table_policy = policy;
-        const auto errors = validator.validate(config);
-        EXPECT_TRUE(std::any_of(errors.begin(), errors.end(), [](const auto &error) {
-            return error.rule_id == "ngram-storage-policy";
-        }));
-    }
+    config.ngram_table_policy = ImmutableRowTablePolicy{static_cast<ImmutableRowStoragePreference>(255)};
+    const auto errors = validator.validate(config);
+    EXPECT_TRUE(std::any_of(errors.begin(), errors.end(), [](const auto &error) {
+        return error.rule_id == "ngram-storage-policy";
+    }));
     config.ngram_table_policy = {};
     EXPECT_TRUE(validator.validate(config).empty());
 }

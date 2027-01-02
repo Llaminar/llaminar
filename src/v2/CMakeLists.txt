@@ -2345,6 +2345,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/LocalRequests.cpp
     loaders/DrafterDirectory.cpp
     loaders/ModelLoader.cpp
+    loaders/ImmutableRowFileReader.cpp
     loaders/ImmutableRowTable.cpp
     loaders/CpuAdaptiveImmutableRowCache.cpp
     loaders/HostImmutableRowProvider.cpp

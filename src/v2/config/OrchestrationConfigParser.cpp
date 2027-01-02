@@ -718,10 +718,6 @@ namespace llaminar2
         {
             if (key == "distribution") config.ngram_table_policy.distribution = parseNgramDistribution(value);
             else if (key == "storage") config.ngram_table_policy.storage = parseNgramStorage(value);
-            else if (key == "mmap_window_bytes")
-                config.ngram_table_policy.window_bytes = parseNonNegativeSizeTValue(value, "ngram.mmap_window_bytes");
-            else if (key == "mmap_window_count")
-                config.ngram_table_policy.window_count = parseNonNegativeSizeTValue(value, "ngram.mmap_window_count");
             else if (key == "ram_cache_max_rows")
                 config.ngram_table_policy.host_adaptive.maximum_cache_rows = parseNonNegativeSizeTValue(value, "ngram.ram_cache_max_rows");
             else if (key == "ram_cache_bytes")
@@ -3020,31 +3016,12 @@ namespace llaminar2
             .long_name = "--ngram-storage",
             .category = "Ngram Storage",
             .value_label = "<auto|vram|ram|mmap|host-adaptive-ram-ssd|gpu-adaptive-vram-ram-ssd>",
-            .description = "Ngram storage: auto (unchanged VRAM/RAM/mmap order), explicit whole-tier vram/ram/mmap, host-adaptive-ram-ssd (CPU-owned cache), or gpu-adaptive-vram-ram-ssd (full-main GPU/R1 or homogeneous ConsumerLocal TP2/4/8 with shared local subordinate RAM/SSD; no PP; explicit full-RAM source via --ngram-source-backing ram); host adaptive retains SSD; GPU adaptive retains its declared original source/request scratch and explicit optional ceilings; no runtime fallback",
+            .description = "Ngram storage: auto (unchanged VRAM/RAM/mmap order), explicit whole-tier vram/ram/mmap (mmap: rows stay in the model file and are read through the page cache), host-adaptive-ram-ssd (CPU-owned cache), or gpu-adaptive-vram-ram-ssd (full-main GPU/R1 or homogeneous ConsumerLocal TP2/4/8 with shared local subordinate RAM/SSD; no PP; explicit full-RAM source via --ngram-source-backing ram); host adaptive retains SSD; GPU adaptive retains its declared original source/request scratch and explicit optional ceilings; no runtime fallback",
             .valid_values = {"auto", "vram", "ram", "mmap", "host-adaptive-ram-ssd", "gpu-adaptive-vram-ram-ssd"},
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &value)
                 { c.ngram_table_policy.storage = parseNgramStorage(value); }),
         });
-        spec.add({
-            .long_name = "--ngram-mmap-window-bytes",
-            .category = "Ngram Storage",
-            .value_label = "<bytes>",
-            .description = "Page-aligned bytes per retained ngram SSD mapping (default: 65536)",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &c, const std::string &value)
-                { c.ngram_table_policy.window_bytes = parseNonNegativeSizeTValue(value, "--ngram-mmap-window-bytes"); }),
-        });
-        spec.add({
-            .long_name = "--ngram-mmap-window-count",
-            .category = "Ngram Storage",
-            .value_label = "<count>",
-            .description = "Maximum retained ngram SSD mappings (default: 1024); bounds resident cache with window bytes",
-            .setter = setters::custom<OrchestrationConfig>(
-                [](OrchestrationConfig &c, const std::string &value)
-                { c.ngram_table_policy.window_count = parseNonNegativeSizeTValue(value, "--ngram-mmap-window-count"); }),
-        });
-
         spec.add({
             .long_name = "--ngram-cache-max-rows",
             .category = "Ngram Storage", .value_label = "<count>",

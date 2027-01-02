@@ -767,7 +767,7 @@ void proveLookup(DeviceId device,bool adaptive=false,LookupFrontierProof frontie
             const std::size_t slots=mode==ImmutableRowStorage::RAM?0u:2u;
 
             const auto layout=ImmutableLookupLayout::create(maxIds,rowBytes);
-            const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,llaminar2::hostPageBytes(),2);
+            const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
             PhysicalMemoryPlanBuilder plan;
             const auto &resource = hostResource;
             std::optional<CpuAdaptiveImmutableRowCacheGeometry> cache;
@@ -778,7 +778,7 @@ void proveLookup(DeviceId device,bool adaptive=false,LookupFrontierProof frontie
                 const auto geometry=ImmutableRowTableLayoutGeometry::checked(
                     ImmutableRowTableExtent::fromNative(src.format,src.rows,src.rowBytes()),ImmutableRowTableTiers::of(tiers),
                     ImmutableRowTableResidency::Adaptive,{{{host,ImmutableRowStorage::RAM},0,slots,{}}},{{0,device}},{},
-                    {{host,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,llaminar2::hostPageBytes(),2)}},{},std::nullopt,maxIds);
+                    {{host,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},{},std::nullopt,maxIds);
                 cache=CpuAdaptiveImmutableRowCacheGeometry::fromLayout(geometry,host,maxIds);
                 const auto bom=cache->bom(resource);for(const auto &line:bom.resources())plan.add(line);
             }
@@ -801,7 +801,7 @@ void proveLookup(DeviceId device,bool adaptive=false,LookupFrontierProof frontie
         for(const auto mode:{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped})
         {
             const auto layout=ImmutableLookupLayout::create(maxIds,rowBytes);
-            const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode,llaminar2::hostPageBytes(),2);
+            const auto policy=ImmutableRowTableStoragePolicy::forStorage(mode);
             const auto cache=caseBudget(mode).second;
             const std::size_t slots=mode==ImmutableRowStorage::RAM?0u:2u;
             auto table=adaptive?HostImmutableRowProvider::fromAdaptiveCache(CpuAdaptiveImmutableRowCache::create(file.source(),*cache,memory)):

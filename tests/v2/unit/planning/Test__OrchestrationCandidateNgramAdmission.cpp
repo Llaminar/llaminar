@@ -161,7 +161,7 @@ TEST(OrchestrationCandidateNgramAdmission, HostedServiceBOMPrecedesOptionalPlace
     for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
         for (const auto storage : {ImmutableRowStoragePreference::RAM, ImmutableRowStoragePreference::MemoryMapped}) {
             auto candidate = ngramCandidate(source, backend);
-            candidate.config.ngram_table_policy = {storage, 65536, 3};
+            candidate.config.ngram_table_policy = {storage};
             auto policy = ngramPolicy(candidate);
             const auto expected = policy.retained_host_services.at(0).program(RetainedHostServiceRole::ImmutableLookupIO);
             const auto admitted = AdmittedOrchestrationCandidate::admit(candidate, source, policy);
@@ -193,7 +193,7 @@ TEST(OrchestrationCandidateNgramAdmission, FixedVRAMRequiresNoHostedServiceClass
     PlanningModelSource source(file.path());
     for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm}) {
         auto candidate = ngramCandidate(source, backend);
-        candidate.config.ngram_table_policy = {ImmutableRowStoragePreference::VRAM, 65536, 3};
+        candidate.config.ngram_table_policy = {ImmutableRowStoragePreference::VRAM};
         auto policy = ngramPolicy(candidate);
         policy.retained_host_services.clear();
         const auto admitted = AdmittedOrchestrationCandidate::admit(candidate, source, policy);
@@ -212,7 +212,7 @@ TEST(OrchestrationCandidateNgramAdmission, OrdinaryFinalCertificateIncludesReque
         for(const auto requested:{ImmutableRowStoragePreference::RAM,ImmutableRowStoragePreference::MemoryMapped,
             ImmutableRowStoragePreference::Automatic,ImmutableRowStoragePreference::VRAM}) {
             SCOPED_TRACE(::testing::Message()<<int(backend)<<":"<<int(requested));
-            auto proposal=ngramCandidate(source,backend);proposal.config.ngram_table_policy={requested,65536,3};
+            auto proposal=ngramCandidate(source,backend);proposal.config.ngram_table_policy={requested};
             if(backend==DeviceType::CPU&&requested==ImmutableRowStoragePreference::VRAM) {
                 EXPECT_THROW((void)AdmittedOrchestrationCandidate::admit(proposal,source,ngramPolicy(proposal)),std::invalid_argument);continue;
             }
@@ -222,7 +222,7 @@ TEST(OrchestrationCandidateNgramAdmission, OrdinaryFinalCertificateIncludesReque
             expectCompleteTable(result,expected);
         }
         if(backend==DeviceType::CPU)continue;
-        auto hosted=ngramCandidate(source,backend);hosted.config.ngram_table_policy={ImmutableRowStoragePreference::Automatic,65536,3};
+        auto hosted=ngramCandidate(source,backend);hosted.config.ngram_table_policy={ImmutableRowStoragePreference::Automatic};
         const auto resident=AdmittedOrchestrationCandidate::admit(hosted,source,ngramPolicy(hosted));
         const auto placement=resident.rankPlans().front().runtime.ngram_table_placement;ASSERT_TRUE(placement);
         ASSERT_EQ(placement->storage(),ImmutableRowStorage::VRAM);
@@ -304,7 +304,7 @@ TEST(OrchestrationCandidateNgramAdmission, FinalTableRejectionNeverReopensRowsOr
     for(const auto backend:{DeviceType::CUDA,DeviceType::ROCm}) {
         SCOPED_TRACE(::testing::Message()<<int(strategy)<<":"<<int(backend));
         auto proposal=ngramCandidate(source,backend,strategy,strategy==OrchestrationStrategy::ExpertOverlay?2:1);
-        proposal.config.ngram_table_policy={ImmutableRowStoragePreference::RAM,65536,3};
+        proposal.config.ngram_table_policy={ImmutableRowStoragePreference::RAM};
         const auto high=AdmittedOrchestrationCandidate::admit(proposal,source,ngramPolicy(proposal));
         ASSERT_EQ(high.rankPlans().front().runtime.resident_graph_rows,64);
         const auto placement=high.rankPlans().front().runtime.ngram_table_placement;ASSERT_TRUE(placement);
@@ -339,7 +339,7 @@ TEST(OrchestrationCandidateNgramAdmission, HostedExecutionIsInFixedBaseBeforeExp
     {
         SCOPED_TRACE(::testing::Message()<<int(backend)<<":"<<int(preference));
         auto proposal=ngramCandidate(source,backend,OrchestrationStrategy::ExpertOverlay,2);
-        proposal.config.ngram_table_policy={preference,65536,3};
+        proposal.config.ngram_table_policy={preference};
         const auto high=AdmittedOrchestrationCandidate::admit(proposal,source,ngramPolicy(proposal));
         ASSERT_TRUE(high.overlayCapacity());
         auto groups=std::vector<std::vector<DevicePlanConfig>>{high.devicePlans()};
@@ -378,7 +378,7 @@ TEST(OrchestrationCandidateNgramAdmission, HostAdaptiveRamSsdOptionalSlotsNeverR
     {
         if(backend==DeviceType::CPU && strategy==OrchestrationStrategy::ExpertOverlay)continue;
         auto proposal=ngramCandidate(source,backend,strategy,strategy==OrchestrationStrategy::ExpertOverlay?2:1);
-        proposal.config.ngram_table_policy={ImmutableRowStoragePreference::HostAdaptiveRAMSSD,65536,3};
+        proposal.config.ngram_table_policy={ImmutableRowStoragePreference::HostAdaptiveRAMSSD};
         const auto zero=AdmittedOrchestrationCandidate::admit(proposal,source,ngramPolicy(proposal));
         proposal.config.ngram_table_policy.host_adaptive={17,1u<<20,{}};
         const auto optional=AdmittedOrchestrationCandidate::admit(proposal,source,ngramPolicy(proposal));

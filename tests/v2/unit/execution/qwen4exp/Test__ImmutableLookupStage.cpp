@@ -67,7 +67,7 @@ struct Source
     /** @brief Admit only this table's exact physical demand. */
     std::shared_ptr<HostImmutableRowProvider> open(ImmutableRowStorage storage) const
     {
-        const auto policy=ImmutableRowTableStoragePolicy::forStorage(storage,hostPageBytes(),2);
+        const auto policy=ImmutableRowTableStoragePolicy::forStorage(storage);
         PhysicalMemoryPlanBuilder plan;
         plan.add({.world_rank=0,.device=DeviceId::cpu(),.total_bytes=1u<<20,.admission_available_bytes=1u<<20},
             PhysicalMemoryOwner::ImmutableTableStorage,ImmutableRowTable::physicalBytes(source(),policy));
@@ -86,7 +86,7 @@ struct Source
             ImmutableRowTableExtent::fromNative(source().format,source().rows,source().rowBytes()),
             ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,
             {{{owner,ImmutableRowStorage::RAM},0,slots,{}}},{owner},{},
-            {{owner,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,hostPageBytes(),2)}},
+            {{owner,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},
             {},std::nullopt,maximum_ids);
         const auto geometry=CpuAdaptiveImmutableRowCacheGeometry::fromLayout(layout,owner,maximum_ids);
         auto memory=std::make_shared<PhysicalMemoryAuthority>(
@@ -159,7 +159,7 @@ TEST(ImmutableLookupStage, CPUPerfStatsPublishExactNativeWorkAndStorageMode)
             .output={output,BufferId::QFN_PLE_EMBEDDING},.format=TensorType::FP32,.rowElements=width,
             .rowBytes=width*sizeof(float),.storage=ImmutableLookupStage::CPUStorage{table,{native,BufferId::QFN_NGRAM_NATIVE_ROWS}}});
         for(const int rows:{5,1,0}){*count=rows;ASSERT_TRUE(stage.execute(&context));}
-        auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),7u);
+        auto records=PerfStatsCollector::snapshot({"immutable_lookup"});ASSERT_EQ(records.size(),6u);
         const auto value=[&](const char *name)
         {
             const auto p=std::find_if(records.begin(),records.end(),[&](const auto &r){return r.name==name;});
@@ -167,9 +167,7 @@ TEST(ImmutableLookupStage, CPUPerfStatsPublishExactNativeWorkAndStorageMode)
         };
         EXPECT_EQ(value("requests"),3);EXPECT_EQ(value("ids"),96);EXPECT_EQ(value("native_bytes"),96*width*sizeof(float));
         EXPECT_EQ(value("failures"),0);
-        EXPECT_EQ(value("window_hits"),mode==ImmutableRowStorage::RAM?0:95);
-        EXPECT_EQ(value("window_misses"),mode==ImmutableRowStorage::RAM?0:1);
-        EXPECT_EQ(value("window_evictions"),0);
+        EXPECT_EQ(value("ready_rows")+value("waited_rows"),mode==ImmutableRowStorage::RAM?0:96);
         for(const auto &record:records)
         {
             EXPECT_EQ(record.tags.at("storage"),mode==ImmutableRowStorage::RAM?"ram":"mmap");
@@ -178,13 +176,11 @@ TEST(ImmutableLookupStage, CPUPerfStatsPublishExactNativeWorkAndStorageMode)
         PerfStatsCollector::reset();*count=2;ASSERT_TRUE(stage.execute(&context));
         records=PerfStatsCollector::snapshot({"immutable_lookup"});EXPECT_EQ(value("requests"),1);
         EXPECT_EQ(value("ids"),32);EXPECT_EQ(value("native_bytes"),32*width*sizeof(float));
-        EXPECT_EQ(value("window_hits"),mode==ImmutableRowStorage::RAM?0:32);
-        EXPECT_EQ(value("window_misses"),0);EXPECT_EQ(value("window_evictions"),0);
+        EXPECT_EQ(value("ready_rows")+value("waited_rows"),mode==ImmutableRowStorage::RAM?0:32);
         indices[0]=-1;EXPECT_THROW(stage.execute(&context),std::out_of_range);
         records=PerfStatsCollector::snapshot({"immutable_lookup"});EXPECT_EQ(value("requests"),2);
         EXPECT_EQ(value("failures"),1);EXPECT_EQ(value("ids"),32);EXPECT_EQ(value("native_bytes"),32*width*sizeof(float));
-        EXPECT_EQ(value("window_hits"),mode==ImmutableRowStorage::RAM?0:32);
-        EXPECT_EQ(value("window_misses"),0);EXPECT_EQ(value("window_evictions"),0);
+        EXPECT_EQ(value("ready_rows")+value("waited_rows"),mode==ImmutableRowStorage::RAM?0:32);
     }
 }
 

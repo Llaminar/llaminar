@@ -52,7 +52,7 @@ public:
         const std::array tiers{ImmutableRowStorage::VRAM,ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped};
         const auto layout=ImmutableRowTableLayoutGeometry::checked(ImmutableRowTableExtent::fromNative(source.format,source.rows,source.rowBytes()),
             ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,capacities,{sourceId},{},
-            {{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped,4096,2)}},{},
+            {{hostId,ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage::MemoryMapped)}},{},
             empty?std::nullopt:std::optional(sourceId),Unique,ImmutableRowTableAdaptiveGPUDomain::SharedCoordinator,peer);
         const auto physical=q::PooledImmutablePhysicalOwnerGeometry::fromLayout(layout,originalOwners,sourceId);
         const auto policy=q::PooledImmutableCoordinatorGeometry::fromOwners(physical,{65536,1,2},Maximum);

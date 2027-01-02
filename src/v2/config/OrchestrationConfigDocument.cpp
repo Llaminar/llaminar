@@ -176,7 +176,7 @@ namespace
 #define MEMBERS(X) X(gpu_cache_physical_byte_limit) X(gpu_policy) X(host) X(placement) X(source_backing) X(local_hot_cache)
     RECORD(AdaptiveVRAMRAMSSDRequest, maximum_gpu_cache_rows, MEMBERS)
 #undef MEMBERS
-#define MEMBERS(X) X(window_bytes) X(window_count) X(host_adaptive) X(distribution) X(gpu_adaptive)
+#define MEMBERS(X) X(host_adaptive) X(distribution) X(gpu_adaptive)
     RECORD(ImmutableRowTablePolicy, storage, MEMBERS)
 #undef MEMBERS
 #define MEMBERS(X) X(tp_width) X(pp_stages) X(retained_depth) X(hidden_dim) X(main_layers) \

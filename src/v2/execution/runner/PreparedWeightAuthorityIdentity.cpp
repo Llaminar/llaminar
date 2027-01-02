@@ -315,8 +315,7 @@ namespace llaminar2
         append_optional_bytes(config.max_cpu_memory_mb);
         append_string(config.activation_precision);
         append_string(config.kv_cache_precision);
-        out << ";ngram=" << static_cast<int>(config.ngram_table_policy.storage) << ','
-            << config.ngram_table_policy.window_bytes << ',' << config.ngram_table_policy.window_count
+        out << ";ngram=" << static_cast<int>(config.ngram_table_policy.storage)
             << ",distribution=" << static_cast<int>(config.ngram_table_policy.distribution);
         if(config.ngram_table_policy.isHostAdaptive())
         {

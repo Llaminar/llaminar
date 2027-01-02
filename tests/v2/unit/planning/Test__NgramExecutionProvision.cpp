@@ -47,7 +47,7 @@ DevicePlanConfig consumer(DeviceType backend,ImmutableRowStoragePreference prefe
     c.device_total_bytes=512ull<<30;c.device_free_bytes=500ull<<30;
     c.associated_host_memory=PhysicalMemoryResource{0,DeviceId::cpu(),512ull<<30,500ull<<30};
     c.max_seq_len=64;c.activation_seq_len=32;c.first_layer=0;c.last_layer=47;
-    c.ngram_execution_policy=ImmutableRowTablePolicy{preference,65536,3};c.native_ordering_events=test::recordedNgramOrdering(c.device);test::declareRecordedNgramHostServices(c);return c;
+    c.ngram_execution_policy=ImmutableRowTablePolicy{preference};c.native_ordering_events=test::recordedNgramOrdering(c.device);test::declareRecordedNgramHostServices(c);return c;
 }
 /** @return Exact canonical owner line, with absent owners interpreted as zero. */
 std::size_t bytes(const PhysicalMemoryPlan &plan,PhysicalMemoryAllocatorIdentity id,PhysicalMemoryOwner owner)
@@ -383,8 +383,8 @@ TEST(NgramExecutionProvision, AdaptiveWireRoundTripRetainsZeroFullAndRejectsUnpr
         auto bad=wire;bad.push_back(0);EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(bad,0,&profile,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
         bad=wire;bad[16]=static_cast<std::uint8_t>(ImmutableRowStoragePreference::RAM);
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(bad,0,&profile,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
-        // Byte56 is aging_accesses in schema5: zero rejects before any provision is restored.
-        bad=wire;for(std::size_t i=56;i<64;++i)bad[i]=0;
+        // Byte 40 is aging_accesses: zero rejects before any provision is restored.
+        bad=wire;for(std::size_t i=40;i<48;++i)bad[i]=0;
         EXPECT_THROW((void)test::ImmutableRowTableAdmissionWireReplayAccess::parse(bad,0,&profile,q.native_ordering_events,q.retained_host_services),std::invalid_argument);
         auto geometry=q.execution_provision->consumers();++geometry.front().rows;
         EXPECT_THROW((void)test::MemoryPlannerOrderingReplayAccess::restore(profile,q.requested,q.input,

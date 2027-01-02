@@ -57,8 +57,7 @@ ResolvedImmutableRowTablePlacement::ResolvedImmutableRowTablePlacement(
     if(g.owners().size()!=1 || g.sourceServices().size()!=1 || g.owners().front().key.tier!=ImmutableRowStorage::RAM ||
        g.owners().front().key.allocator!=g.sourceServices().front().allocator || !g.maximumInflightRows())
         throw std::invalid_argument("Resolved host adaptive placement needs one exact local RAM/SSD owner and maximum live ID envelope");
-    const auto &windows=g.sourceServices().front().windows;
-    ImmutableRowTablePolicy policy{ImmutableRowStoragePreference::HostAdaptiveRAMSSD,windows.windowBytes(),windows.windowCount(),requested};
+    ImmutableRowTablePolicy policy{.storage=ImmutableRowStoragePreference::HostAdaptiveRAMSSD,.host_adaptive=requested};
     policy.validate();
     const auto geometry=CpuAdaptiveImmutableRowCacheGeometry::fromLayout(g,g.sourceServices().front().allocator,
         static_cast<std::size_t>(g.maximumInflightRows()),requested.policy);
@@ -74,13 +73,12 @@ ResolvedImmutableRowTablePlacement::ResolvedImmutableRowTablePlacement(Immutable
     const bool independent = g.adaptiveGPUDomain() == ImmutableRowTableAdaptiveGPUDomain::ConsumerLocal;
     if ((independent && (requested.placement.mode != AdaptiveGPUCachePlacementMode::ConsumerLocal || g.consumers().size() < 2)) ||
         g.owners().size()!=(requested.placement.mode==AdaptiveGPUCachePlacementMode::DeclaredRankLocal?requested.placement.owners.size()+1:g.consumers().size()+1) ||
-        g.sourceServices().size()!=1 || g.sourceServices().front().windows.storage()!=requested.sourceStorage() || g.consumers().empty() ||
+        g.sourceServices().size()!=1 || g.sourceServices().front().policy.storage()!=requested.sourceStorage() || g.consumers().empty() ||
         !g.consumers().front().device.is_gpu() || !g.maximumInflightRows() || g.maximumInflightRows()%16)
         throw std::invalid_argument("GPU adaptive placement requires exact original GPU directories, subordinate RAM/SSD and bounded original IDs");
-    const auto &windows=g.sourceServices().front().windows;
     ImmutableRowTablePolicy policy;
     policy.storage=ImmutableRowStoragePreference::AdaptiveVRAMRAMSSD;
-    policy.window_bytes=windows.windowBytes();policy.window_count=windows.windowCount();policy.gpu_adaptive=requested;
+    policy.gpu_adaptive=requested;
     policy.validate();
     const auto &e=g.extent();
     const ImmutableRowTableSource source{.rows=e.rows(),.row_elements=row_elements,.format=e.format()};
@@ -262,9 +260,7 @@ void ResolvedImmutableRowTablePlacement::requireRequestedPolicy(const ImmutableR
     requested.validate();
     if(isGPUAdaptive())
     {
-        const auto &windows=gpuAdaptiveLayout().sourceServices().front().windows;
-        if(!requested.isGPUAdaptive() || requested.gpu_adaptive!=gpuAdaptiveRequest() ||
-            requested.window_bytes!=windows.windowBytes() || requested.window_count!=windows.windowCount())
+        if(!requested.isGPUAdaptive() || requested.gpu_adaptive!=gpuAdaptiveRequest())
             throw std::invalid_argument("GPU adaptive reuse changed its explicit policy or original requested ceilings");
         return;
     }
@@ -279,19 +275,16 @@ void ResolvedImmutableRowTablePlacement::requireRequestedPolicy(const ImmutableR
         throw std::invalid_argument("A replicated/hosted table cannot satisfy fixed head distribution");
     if(isHostAdaptive())
     {
-        const auto &windows=hostAdaptiveLayout().sourceServices().front().windows;
-        if(!requested.isHostAdaptive() || requested.host_adaptive!=hostAdaptiveRequest() ||
-            requested.window_bytes!=windows.windowBytes() || requested.window_count!=windows.windowCount())
+        if(!requested.isHostAdaptive() || requested.host_adaptive!=hostAdaptiveRequest())
             throw std::invalid_argument("Retained adaptive provider request changed, even if admitted slots could coincide");
         return;
     }
-    if(requested.isHostAdaptive() || requested.window_bytes!=storagePolicy().windowBytes() ||
-        requested.window_count!=storagePolicy().windowCount() ||
+    if(requested.isHostAdaptive() ||
         (requested.storage!=ImmutableRowStoragePreference::Automatic &&
          !(requested.storage==ImmutableRowStoragePreference::RAM && storage()==ImmutableRowStorage::RAM) &&
          !(requested.storage==ImmutableRowStoragePreference::VRAM && storage()==ImmutableRowStorage::VRAM) &&
          !(requested.storage==ImmutableRowStoragePreference::MemoryMapped && storage()==ImmutableRowStorage::MemoryMapped)))
-        throw std::invalid_argument("Retained whole-tier provider does not honor the exact requested mode/windows");
+        throw std::invalid_argument("Retained whole-tier provider does not honor the exact requested mode");
 }
 std::size_t ResolvedImmutableRowTablePlacement::hostAdaptiveMaximumLiveRows() const
 {return static_cast<std::size_t>(hostAdaptiveLayout().maximumInflightRows());}

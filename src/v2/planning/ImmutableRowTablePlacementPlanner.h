@@ -256,7 +256,7 @@ public:
         const PhysicalMemoryPlan &higher_priority);
     /**
      * @brief Select after all higher-priority placement and geometry decisions are frozen.
-     * @param requested Lossless user preference and bounded mmap geometry.
+     * @param requested Lossless user preference.
      * @param input Exact original source, host resource and actual PLE consumers.
      * @param higher_priority Complete fitting plan without this rank's table/mode costs.
      * @param contributions Source-owned exact incremental mode BOMs.

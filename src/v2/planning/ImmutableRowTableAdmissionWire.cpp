@@ -27,7 +27,7 @@ namespace
     // v21 adds per-GPU owner graph-object sizes after the GPU resources; a v20
     // frame lacks them and is rejected rather than reinterpreted. v23 adds the
     // conversations that an arena keeps (ActivationGraphMemoryGeometry::prefix_slots).
-    constexpr std::uint32_t Magic = 0x4e475231u, Version = 23;
+    constexpr std::uint32_t Magic = 0x4e475231u, Version = 24;
     /** @brief Which source geometry a frame carries for its execution provision. */
     enum class ProvisionArm : std::uint32_t { Absent = 0, GPULayout = 1, HostTable = 2 };
     /** @brief Exact typed QFN layout words carried by this schema, without native padding. */
@@ -189,8 +189,6 @@ std::vector<std::uint8_t> serializeImmutableRowTableAdmissionRequests(
         request.requested.validate();
         append(out,static_cast<std::uint32_t>(request.requested.storage));
         append(out,static_cast<std::uint32_t>(request.requested.distribution));
-        append(out,static_cast<std::uint64_t>(request.requested.window_bytes));
-        append(out,static_cast<std::uint64_t>(request.requested.window_count));
         const auto &a=request.requested.host_adaptive;
         append(out,a.maximum_cache_rows);append(out,static_cast<std::uint64_t>(a.cache_physical_byte_limit));
         append(out,a.policy.aging_accesses);append(out,a.policy.protected_numerator);append(out,a.policy.protected_denominator);
@@ -402,7 +400,6 @@ std::vector<ImmutableRowTableAdmissionRequest> ImmutableRowTableAdmissionParser:
         if(distribution>static_cast<std::uint32_t>(ImmutableRowTableDistribution::FixedHeadSharded))
             throw std::invalid_argument("Ngram wire distribution is unknown");
         policy.distribution=static_cast<ImmutableRowTableDistribution>(distribution);
-        policy.window_bytes=size(in);policy.window_count=size(in);
         policy.host_adaptive.maximum_cache_rows=in.read<std::uint64_t>();policy.host_adaptive.cache_physical_byte_limit=size(in);
         policy.host_adaptive.policy.aging_accesses=in.read<std::uint64_t>();
         policy.host_adaptive.policy.protected_numerator=in.read<std::uint32_t>();

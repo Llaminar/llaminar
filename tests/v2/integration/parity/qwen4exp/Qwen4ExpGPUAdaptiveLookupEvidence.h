@@ -31,9 +31,9 @@ inline constexpr std::array<std::string_view,9> kGPUAdaptiveLookupCounters{
     "adaptive_cache_miss_rows","adaptive_source_rows","adaptive_source_native_bytes",
     "adaptive_promotions","adaptive_evictions","adaptive_failed_frames"};
 /** @brief Complete protocol2 source publisher fields, including zero observations. */
-inline constexpr std::array<std::string_view,20> kGPUAdaptiveSourceCounters{
+inline constexpr std::array<std::string_view,19> kGPUAdaptiveSourceCounters{
     "intervals","requests","ids","id_bytes","native_bytes","metadata_bytes","acknowledgement_bytes",
-    "terminal_bytes","failures","window_hits","window_misses","window_evictions","adaptive_batches",
+    "terminal_bytes","failures","ready_rows","waited_rows","adaptive_batches",
     "ram_rows","source_rows","duplicate_rows","cache_admissions","cache_evictions",
     "cache_admission_rejections","all_pinned_responses"};
 /** @brief Only these three independently authenticated publishers may appear in this mode. */
@@ -118,7 +118,7 @@ inline GPUAdaptiveLookupCounterRole classifyQwen4ExpGPUAdaptiveLookupCounter(
 struct Qwen4ExpGPUAdaptiveLookupEvidence final
 {
     ::llaminar2::qwen4exp::QwenAdaptiveCounterTotals device;
-    std::array<std::uint64_t,20> source{};
+    std::array<std::uint64_t,19> source{};
 };
 /**
  * @brief Require complete actual work and exact compact native/protocol traffic.
@@ -144,7 +144,7 @@ inline Qwen4ExpGPUAdaptiveLookupEvidence requireQwen4ExpGPUAdaptiveLookupEvidenc
         throw std::invalid_argument("Full-RAM source evidence cannot claim redundant RAM cache slots");
     struct DeviceWindow { std::array<std::uint64_t,9> values{};std::array<std::uint64_t,9> counts{};std::bitset<9> seen; };
     std::map<std::string,DeviceWindow> windows;
-    std::array<std::uint64_t,20> source{},source_counts{};std::bitset<20> seen;
+    std::array<std::uint64_t,19> source{},source_counts{};std::bitset<19> seen;
     const auto add=[](std::uint64_t &out,std::uint64_t value) {
         if(value>UINT64_MAX-out)throw std::invalid_argument("GPU adaptive evidence sum overflows");out+=value;
     };
@@ -195,9 +195,9 @@ inline Qwen4ExpGPUAdaptiveLookupEvidence requireQwen4ExpGPUAdaptiveLookupEvidenc
         throw std::invalid_argument("GPU adaptive device terminal lacks complete successful original-ID work");
     for(const auto count:source_counts)
         if(count!=source_counts.front())throw std::invalid_argument("GPU adaptive source tuple intervals disagree");
-    const auto &[intervals,requests,ids,id_bytes,native,metadata,acks,terminal,failures,window_hits,window_misses,
-        window_evictions,batches,ram_rows,source_rows,duplicates,admissions,evictions,rejections,all_pinned]=source;
-    (void)window_hits;(void)window_misses;(void)window_evictions;
+    const auto &[intervals,requests,ids,id_bytes,native,metadata,acks,terminal,failures,ready_rows,waited_rows,
+        batches,ram_rows,source_rows,duplicates,admissions,evictions,rejections,all_pinned]=source;
+    (void)ready_rows;(void)waited_rows;
     const auto headers=multiply(requests,::llaminar2::qwen4exp::kLookupRequestLiveBytes+::llaminar2::qwen4exp::kLookupCompletionLiveBytes);
     const auto intents=multiply(ids,sizeof(ImmutableRowSubordinateIntent)+sizeof(ImmutableRowInvalidationAcknowledgement));
     auto expected_metadata=headers;add(expected_metadata,intents);
@@ -214,7 +214,7 @@ inline Qwen4ExpGPUAdaptiveLookupEvidence requireQwen4ExpGPUAdaptiveLookupEvidenc
         partition!=ids || duplicates || admissions>ids || rejections>ids || all_pinned>ids || evictions>admissions ||
         (!gpu_slots && (device.hit_rows || device.promotions || device.evictions)) ||
         (!ram_slots && (ram_rows || admissions || evictions)) ||
-        (backing==AdaptiveImmutableRowBacking::RAM && (window_hits || window_misses || window_evictions || rejections || all_pinned)))
+        (backing==AdaptiveImmutableRowBacking::RAM && (ready_rows || waited_rows || rejections || all_pinned)))
         throw std::invalid_argument("GPU adaptive compact source/cache evidence disagrees with exact live native work");
     return {device,source};
 }

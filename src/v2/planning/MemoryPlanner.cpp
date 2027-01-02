@@ -1190,7 +1190,7 @@ PagedKVInstancePlan MemoryPlanner::planGPUServingLowerTier(const ModelMemoryProf
             if (host_storage)
             {
                 const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
-                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                    *host_storage);
                 reserve = checkedAdd(reserve,
                     ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete),
                     "GPU serving lower-tier host ngram reserve");
@@ -3416,7 +3416,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         : (cfg.associated_host_memory ? cfg.associated_host_memory->device : DeviceId::cpu());
                 const auto host_key = std::pair{cfg.world_rank, host_dev.toString()};
                 const auto concrete = ImmutableRowTableStoragePolicy::forStorage(
-                    *host_storage, ngram_pol.window_bytes, ngram_pol.window_count);
+                    *host_storage);
                 std::size_t ngram_host_bytes =
                     ImmutableRowTable::physicalBytesForNativeExtent(ngramExtent(profile).nativeBytes(), concrete);
                 if (!cfg.ngram_execution_policy)

@@ -559,7 +559,7 @@ namespace llaminar2
         // =========================================================================
 
         PrefixCacheRuntimeConfig prefix_cache; ///< Typed prefix-cache intents. ///< Enabled bounded tiered prefix-state cache settings
-        ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference and bounded mmap windows; resolved only by final PMA admission.
+        ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference; resolved only by final PMA admission.
         MoERoutedExpertStoragePolicy moe_expert_storage_policy; ///< Explicit Issue #76 SSD-backed routed-expert storage tier policy (default resident).
         /**
          * @brief GGUF-selected dynamic MTP with an explicit serial opt-out.

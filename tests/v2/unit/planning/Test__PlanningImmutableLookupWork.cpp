@@ -50,7 +50,7 @@ std::shared_ptr<const ResolvedImmutableRowTablePlacement> whole(const ModelMemor
     const std::array consumers{resource(consumer)};
     const auto input=ImmutableRowTablePlacementInput::forConsumers(extent,resource(DeviceId::cpu()),consumers);
     PhysicalMemoryPlanBuilder base;base.add(consumers[0],PhysicalMemoryOwner::PrimaryModelWeights,1);
-    return ImmutableRowTablePlacementPlanner::select({mode,65536,1},input,base.build(),{.vram=PhysicalMemoryPlan{}}).placement;
+    return ImmutableRowTablePlacementPlanner::select({mode},input,base.build(),{.vram=PhysicalMemoryPlan{}}).placement;
 }
 /** @return One actual consumer with an authenticated final source; no graph row capacity becomes work. */
 DevicePlanConfig device(DeviceId id,std::shared_ptr<const ResolvedImmutableRowTablePlacement> placement) {

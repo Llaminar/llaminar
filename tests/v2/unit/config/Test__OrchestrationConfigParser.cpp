@@ -3224,28 +3224,25 @@ TEST(Test__OrchestrationConfigParser, ParseArgs_RepeatedFlag_LastWriteWins)
     EXPECT_FLOAT_EQ(config.temperature, 0.9f);
 }
 
-/** @test Explicit row-store mode and exact bounded mapping geometry survive public parsing. */
+/** @test The explicit row-store mode survives public parsing. */
 TEST(Test__OrchestrationConfigParser, NgramStorageCliAndYamlRetainTypedPolicy)
 {
     OrchestrationConfigParser parser;
-    ArgvHelper args{"llaminar2", "--ngram-storage=mmap", "--ngram-mmap-window-bytes", "131072",
-                    "--ngram-mmap-window-count", "17"};
+    ArgvHelper args{"llaminar2", "--ngram-storage=mmap"};
     const auto config = parser.parseArgs(args.argc(), args.argv());
     EXPECT_EQ(config.ngram_table_policy.storage, ImmutableRowStoragePreference::MemoryMapped);
-    EXPECT_EQ(config.ngram_table_policy.window_bytes, 131072u);
-    EXPECT_EQ(config.ngram_table_policy.window_count, 17u);
     const auto yaml = parser.parseYamlString(
-        "ngram:\n  storage: mmap\n  mmap_window_bytes: 131072\n  mmap_window_count: 17\n");
+        "ngram:\n  storage: mmap\n");
     EXPECT_EQ(yaml.ngram_table_policy, config.ngram_table_policy);
     const auto flat = parser.parseYamlString(
-        "ngram_storage: mmap\nngram_mmap_window_bytes: 131072\nngram_mmap_window_count: 17\n");
+        "ngram_storage: mmap\n");
     EXPECT_EQ(flat.ngram_table_policy, config.ngram_table_policy);
     ArgvHelper ram{"llaminar2", "--ngram-storage", "ram"};
     EXPECT_EQ(parser.parseArgs(ram.argc(), ram.argv()).ngram_table_policy.storage, ImmutableRowStoragePreference::RAM);
 }
 
-/** @test Invalid modes, incomplete numbers and unbounded windows fail without substitution. */
-TEST(Test__OrchestrationConfigParser, NgramStorageRejectsUnknownAndUnboundedPolicy)
+/** @test Invalid modes, and the options of the mappings that are gone, fail without substitution. */
+TEST(Test__OrchestrationConfigParser, NgramStorageRejectsUnknownPolicyAndRetiredMappings)
 {
     OrchestrationConfigParser parser;
     for (const auto *value : {"automatic", "ssd", "RAM", ""})
@@ -3253,19 +3250,14 @@ TEST(Test__OrchestrationConfigParser, NgramStorageRejectsUnknownAndUnboundedPoli
         ArgvHelper args{"llaminar2", "--ngram-storage", value};
         EXPECT_THROW(parser.parseArgs(args.argc(), args.argv()), std::invalid_argument);
     }
-    for (const auto *value : {"0", "-1", "4x", "18446744073709551616"})
+    for (const auto *option : {"--ngram-mmap-window-count", "--ngram-mmap-window-bytes"})
     {
-        ArgvHelper args{"llaminar2", "--ngram-mmap-window-count", value};
-        EXPECT_THROW(parser.parseArgs(args.argc(), args.argv()), std::invalid_argument);
-    }
-    for (const auto *value : {"0", "1", "4097"})
-    {
-        ArgvHelper args{"llaminar2", "--ngram-storage", "mmap", "--ngram-mmap-window-bytes", value};
+        ArgvHelper args{"llaminar2", "--ngram-storage", "mmap", option, "4096"};
         EXPECT_THROW(parser.parseArgs(args.argc(), args.argv()), std::invalid_argument);
     }
     EXPECT_EQ(parser.parseYamlString("ngram:\n  storage: auto\n").ngram_table_policy.storage,
               ImmutableRowStoragePreference::Automatic);
-    EXPECT_THROW(parser.parseYamlString("ngram:\n  mmap_window_count: 0\n"), std::invalid_argument);
+    EXPECT_THROW(parser.parseYamlString("ngram:\n  mmap_window_count: 4\n"), std::invalid_argument);
     EXPECT_THROW(parser.parseYamlString("ngram:\n  invented: 1\n"), std::invalid_argument);
 }
 
@@ -3295,8 +3287,7 @@ TEST(Test__OrchestrationConfigParser, NgramHostAdaptiveRamSsdCliAndYamlRemainFir
     {
         ArgvHelper args{"llaminar2","--ngram-storage","host-adaptive-ram-ssd","--ngram-cache-max-rows",rows,
             "--ngram-cache-bytes","8192","--ngram-cache-aging-accesses","97",
-            "--ngram-cache-protected-numerator","2","--ngram-cache-protected-denominator","5",
-            "--ngram-mmap-window-bytes","131072","--ngram-mmap-window-count","7"};
+            "--ngram-cache-protected-numerator","2","--ngram-cache-protected-denominator","5"};
         const auto c=parser.parseArgs(args.argc(),args.argv());
         EXPECT_TRUE(c.ngram_table_policy.isHostAdaptive());
         EXPECT_EQ(c.ngram_table_policy.host_adaptive.maximum_cache_rows,std::stoull(rows));
@@ -3305,8 +3296,7 @@ TEST(Test__OrchestrationConfigParser, NgramHostAdaptiveRamSsdCliAndYamlRemainFir
         EXPECT_EQ(c.ngram_table_policy.host_adaptive.policy.protected_numerator,2u);
         EXPECT_EQ(c.ngram_table_policy.host_adaptive.policy.protected_denominator,5u);
         const auto yaml=parser.parseYamlString(std::string("ngram:\n  storage: host-adaptive-ram-ssd\n  ram_cache_max_rows: ")+rows+
-            "\n  ram_cache_bytes: 8192\n  aging_accesses: 97\n  protected_numerator: 2\n  protected_denominator: 5"
-            "\n  mmap_window_bytes: 131072\n  mmap_window_count: 7\n");
+            "\n  ram_cache_bytes: 8192\n  aging_accesses: 97\n  protected_numerator: 2\n  protected_denominator: 5\n");
         EXPECT_EQ(c.ngram_table_policy,yaml.ngram_table_policy);
     }
     ArgvHelper automatic{"llaminar2"};
@@ -3365,7 +3355,6 @@ TEST(Test__OrchestrationConfigParser, NgramGPUAdaptiveVramRamSsdPreservesDisjoin
             "--ngram-gpu-cache-protected-denominator","5","--ngram-source-cache-max-rows","32",
             "--ngram-source-cache-bytes","65536","--ngram-source-cache-aging-accesses","113",
             "--ngram-source-cache-protected-numerator","1","--ngram-source-cache-protected-denominator","3",
-            "--ngram-mmap-window-bytes","131072","--ngram-mmap-window-count","7",
             "--ngram-storage","gpu-adaptive-vram-ram-ssd"};
         const auto c=parser.parseArgs(args.argc(),args.argv());const auto &p=c.ngram_table_policy;
         ASSERT_TRUE(p.isGPUAdaptive());EXPECT_EQ(p.host_adaptive,HostAdaptiveRAMSSDRequest{});
@@ -3376,7 +3365,7 @@ TEST(Test__OrchestrationConfigParser, NgramGPUAdaptiveVramRamSsdPreservesDisjoin
         const auto yaml=parser.parseYamlString(std::string("ngram:\n  storage: gpu-adaptive-vram-ram-ssd\n  gpu_cache_max_rows: ")+rows+
             "\n  gpu_cache_bytes: 1048576\n  gpu_aging_accesses: 97\n  gpu_protected_numerator: 2\n  gpu_protected_denominator: 5\n"
             "  source_cache_max_rows: 32\n  source_cache_bytes: 65536\n  source_aging_accesses: 113\n"
-            "  source_protected_numerator: 1\n  source_protected_denominator: 3\n  mmap_window_bytes: 131072\n  mmap_window_count: 7\n");
+            "  source_protected_numerator: 1\n  source_protected_denominator: 3\n");
         EXPECT_EQ(yaml.ngram_table_policy,p);
         EXPECT_EQ(parser.parseYamlString(serializeOrchestrationConfig(c)).ngram_table_policy,p);
     }

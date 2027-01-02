@@ -28,7 +28,7 @@ Authority: `inference/{model,kernel,engram}.py` of `deepseek-ai/DeepSeek-V4.1-Fl
 | Speed of the complete model | Release, 2 H100 NVL and 2 sockets, n-gram table in RAM, chunks of 2,048 rows, 224 of 384 experts per layer on the cards on average, experts chosen by the routing prior. Decode 16.3 to 18.0 ms per token. Prefill 320 ms for 300 tokens, 0.95 s for 1,600, 3.35 s for 8,000 (2,390 tokens/s), 12.4 s for 32,000 (2,590 tokens/s). Same logits as with every other placement and chunk size. Loading takes about 300 s |
 | Everything fits without disk reads | Table below, from the GGUF directory |
 | Engram cannot be served from the model volume (NFS) | 54-61K random reads/s. A 32K prompt needs 36 (docs prose) or 19 (C++) distinct pages per token after reuse, 48 without: about 1,500-3,000 tok/s |
-| Node-local `/scratch` could serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
+| A node-local disk can serve it | 330-370K random reads/s over 96 GiB with other jobs running: about 9,000-17,000 tok/s. One token's 48 reads together: 0.13 ms mean. No gain from more queue depth, and 512 B reads are no faster than 4 KiB |
 | V4's FP8 planes do not fit these weights | 21 sampled dense matrices plus `engram_kv`: 11-99% of 128x128 blocks are exact E4M3 with one power of two, 100% of 32x32 blocks |
 
 ## Model
@@ -109,13 +109,32 @@ rows are decoded inside the pre grid. The token map (0.5 MB) is a constant of th
 RAM is the default. Beside the experts no node of the target host holds the table, so its end may lie on the nodes of other ranks: the plan cuts
 it so that all nodes keep the same free memory, each rank claims the part on its node, and the reading rank maps all parts as one range. The
 plan of all ranks of a host, with 1.5 GiB per rank for the code and the runtimes that no plan contains, must also fit the memory limit of its control group; ranks with
-separate limits are counted as if they shared one. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
-explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
-On a local disk it is slow for two reasons, neither of them the disk. One thread reads one row after the other: the 384,000 rows of an 8,000-token prompt took 25.5 s this
-way and 0.7 s with 64 readers. And the table is mapped in 1,024 windows of 64 KiB, which 96% of the rows miss: each then costs an unmapping, which interrupts
-every core of the process. That is 3 us per row in a process with one thread, 15 us beside 31 busy ones, and about 10 us in the server, with all pages in
-the page cache. A standing mapping of the whole table needs 0.06 us. Prompts need 13 to 38 distinct 4 KiB pages per token.
-On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
+separate limits are counted as if they shared one.
+
+**Table on a local disk.** `--ngram-storage mmap` is an explicit mode, never entered automatically, and the NFS volume is not a supported source for it. It leaves the
+rows in the file and reads them when a chunk or a token asks (`ImmutableRowFileReader`). Nothing is mapped any more; the option kept its name. A thread tries a row
+without waiting, asks the kernel for its page when it is missing, goes on with the next ones and reads the missing row when 64 of them are on their
+way. A prompt chunk is shared with three helper threads that sleep between chunks; a decoded token is read by the lookup thread alone. The rows pass through
+the page cache, which the system can drop at any time, so the table needs no memory of the plan. A disk error or a cut file ends the request with the
+name of the file. Sorting the rows and reading each page once was tried and is not faster: the page cache already reads a page once.
+
+| One row of 272 bytes, 2,048 tokens together | From the disk | In the page cache |
+|---|---:|---:|
+| One thread, one row after the other | 66 us | 3 to 15 us through the 1,024 mapped windows of before |
+| One thread that asks ahead | 3.3 us | 1.4 us |
+| Four threads that ask ahead (this reader) | 1.5 to 2.0 us | 0.4 to 0.5 us |
+| 32 threads that only read | 2.2 us | 0.3 us |
+
+Two cards ask for the same rows at the same time, so a server sees about twice the work. Only the first chunk of a prompt waits for its rows: the card asks for those of a later chunk
+while an earlier one computes. First 10 layers with all rows of the whole table, two cards and both CPUs, chunks of 2,048 rows, median of 7; these layers use 24 rows
+per token instead of 48. The logits have the same bytes in all three columns.
+
+| ms | From the disk | In the page cache | Table in RAM |
+|---|---:|---:|---:|
+| Prompt of 300 tokens | 79.6 | 69.7 | 70.4 |
+| 1,600 | 322 | 265 | 265 |
+| 8,000, varied text | 1,347 | 1,294 | 1,291 |
+| Decode step behind 1,600 tokens | 4.75 | 4.73 | 4.81 |
 
 **Host memory outside or above the plan.** One rank with two cards and its CPU (`cards=cuda:0,cuda:1` with `cpu:0`) plans the workspace of
 its CPU experts twice: 1.19 GiB too much with chunks of 512 rows, 4.75 GiB with 2,048. The complete model may be refused there although
@@ -126,7 +145,7 @@ contains these copies. Leave mapping on for this model.
 and the low watermark of the node (`/proc/zoneinfo`; half of it when that file cannot be read). Before, it counted half, and the table was refused after
 another large model had been read. Measured on Linux 4.18 with 3 GiB free, 64 GiB inactive and 132 GiB active cache: a bound allocation of 157 GiB, 23 GiB more
 than the old rule allowed, took no swap, and 102 GiB of the active cache went. Reclaiming costs about 0.1 s per GiB. The last 41 GiB below the new limit were
-not touched. `--ngram-storage mmap` starts with less memory, but is slower.
+not touched. `--ngram-storage mmap` starts with less memory.
 
 ## The two grids
 
@@ -300,4 +319,4 @@ Not planned here: DSpark, image prompts, several requests per graph, ROCm. All f
   the other rank 1.2, for the other card 0.5, start of the forward with the vocabulary head 0.9. `LLAMINAR_DEEPSEEK41_GRID_RECORDS=1` makes the decode
   grids record this; the timing test prints it. The dense products of the grids read their weights at about 2 TB/s, the n-gram
   projection at 2.7.
-- The CPU's bare memory bandwidth and the n-gram gather rate for a chunk of 2,048 rows are unmeasured.
+- The CPU's bare memory bandwidth is unmeasured.

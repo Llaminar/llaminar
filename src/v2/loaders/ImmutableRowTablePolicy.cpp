@@ -131,20 +131,15 @@ AdaptiveGPUCachePlacementRequest parseAdaptiveGPUCachePlacement(const std::strin
     }while(true);
     result.validate();return result;
 }
-/** @brief Concrete mode construction validates the shared lossless cache geometry once. */
-ImmutableRowTableStoragePolicy ImmutableRowTableStoragePolicy::forStorage(
-    ImmutableRowStorage storage, std::size_t window_bytes, std::size_t window_count)
+ImmutableRowTableStoragePolicy ImmutableRowTableStoragePolicy::forStorage(ImmutableRowStorage storage)
 {
-    ImmutableRowStoragePreference preference;
     switch (storage)
     {
-    case ImmutableRowStorage::VRAM: preference = ImmutableRowStoragePreference::VRAM; break;
-    case ImmutableRowStorage::RAM: preference = ImmutableRowStoragePreference::RAM; break;
-    case ImmutableRowStorage::MemoryMapped: preference = ImmutableRowStoragePreference::MemoryMapped; break;
-    default: throw std::invalid_argument("unknown concrete immutable row storage");
+    case ImmutableRowStorage::VRAM:
+    case ImmutableRowStorage::RAM:
+    case ImmutableRowStorage::MemoryMapped: return ImmutableRowTableStoragePolicy(storage);
     }
-    ImmutableRowTablePolicy{preference, window_bytes, window_count}.validate();
-    return ImmutableRowTableStoragePolicy(storage, window_bytes, window_count);
+    throw std::invalid_argument("unknown concrete immutable row storage");
 }
 bool immutableRowLookupUsesNativeDeviceStorage(ImmutableRowLookupExecution execution)
 {
@@ -225,11 +220,5 @@ void ImmutableRowTablePolicy::validate() const
             !validPolicy(gpu_adaptive.gpu_policy) || !validPolicy(gpu_adaptive.host.policy))
             throw std::invalid_argument("AdaptiveVRAMRAMSSD needs bounded GPU/host slots and explicit valid policies");
     }
-    const auto page_size = ::sysconf(_SC_PAGESIZE);
-    if (page_size <= 0 || window_bytes == 0 ||
-        window_bytes % static_cast<std::size_t>(page_size) != 0)
-        throw std::invalid_argument("immutable row mmap window must be page-aligned and nonzero");
-    if (window_count == 0 || window_count > std::numeric_limits<std::size_t>::max() / window_bytes)
-        throw std::invalid_argument("immutable row mmap window count must be positive without budget overflow");
 }
 }

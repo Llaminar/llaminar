@@ -8,7 +8,7 @@
  * Optional policy values remain optional instead of becoming today's defaults.
  * The current version carries ordered discovery-rank selection, explicit
  * host-participation intent, optional planning workload and exact physical
- * backend-device counts, native ngram storage/window policies, an optional
+ * backend-device counts, native ngram storage policies, an optional
  * explicit shared predictor source and benchmark campaign input identity,
  * and the typed serving-capacity intent axes (§9.4).
  * Resolved node-local route transport and diagnostic binding are retained
@@ -25,7 +25,7 @@
 namespace llaminar2
 {
     /** @brief Exact field schema shared by the writer and fail-closed reader. */
-    inline constexpr int kOrchestrationConfigDocumentSchemaVersion = 14;
+    inline constexpr int kOrchestrationConfigDocumentSchemaVersion = 15;
 
     /**
      * @brief Encode every supported configuration field without normalization.

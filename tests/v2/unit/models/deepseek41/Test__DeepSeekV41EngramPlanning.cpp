@@ -107,8 +107,7 @@ TEST(DeepSeekV41EngramPlanning, AHostWithoutRoomIsRefusedInsteadOfMappingTheFile
     const auto mapped = participant(190 * kGiB, {.storage = ImmutableRowStoragePreference::MemoryMapped});
     const auto selected = ImmutableRowTablePlacementPlanner::select(request(profile, mapped), MemoryPlanner::plan(profile, {mapped}).physicalPlan());
     EXPECT_EQ(selected.placement->storage(), ImmutableRowStorage::MemoryMapped);
-    EXPECT_GE(tableBytes(selected.physical_plan), kImmutableRowDefaultWindowBytes * kImmutableRowDefaultWindowCount);
-    EXPECT_LT(tableBytes(selected.physical_plan), kGiB);
+    EXPECT_EQ(tableBytes(selected.physical_plan), ImmutableRowFileReader::physicalBytes());
 }
 
 /** @brief Beside the experts of both CPUs no node holds the table, so it lies on both, and both keep the same free memory. */

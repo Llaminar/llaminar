@@ -255,24 +255,25 @@ qualification claim for distributed serving.
 Models with native ngram tables select storage with `--ngram-storage auto`
 (the default), `vram`, `ram`, or `mmap`. Automatic admission first fixes model
 weights, expert placement, KV/context, graph rows, workspace and every other
-consumer, then chooses VRAM, RAM, or bounded SSD mmap from the remaining
+consumer, then chooses VRAM, RAM, or mmap from the remaining
 canonical memory plan. VRAM keeps one original native-format table on each GPU
 that executes PLE; a real CPU PLE consumer makes VRAM ineligible. RAM and mmap
 share one rank-local host table. Explicit choices must fit and never retry a
-cheaper mode. The mmap mode reads the original GGUF through bounded read-only
-file mappings; model-file staging is a separate source-storage policy.
-`--ngram-mmap-window-bytes` sets the page-aligned mapping extent (default 65,536
-bytes), and `--ngram-mmap-window-count` sets the maximum retained mappings
-(default 1,024). The resolved mode stays fixed after admission, including on an
-allocation or SSD-read failure.
+cheaper mode. The mmap mode leaves the table in the original GGUF and reads the
+rows that a step needs, many at a time, through the page cache of the system. It
+keeps no table memory of its own and is meant for a local disk; model-file
+staging is a separate source-storage policy. The name dates from when the file
+was mapped. `--ngram-mmap-window-bytes` and `--ngram-mmap-window-count` are gone.
+The resolved mode stays fixed after admission, including on an allocation or
+disk failure.
 
 `--ngram-storage host-adaptive-ram-ssd` explicitly selects one CPU-owned native
-RAM cache over that bounded SSD source. It supports CPU lookup and the existing
+RAM cache over the same source on disk. It supports CPU lookup and the existing
 hosted GPU lookup service; it does not create GPU cache pools or change Automatic
 selection. Set both `--ngram-cache-max-rows` and `--ngram-cache-bytes` to bound the
 optional cache; the latter includes its native payload and all slot/index/policy
 metadata. Both default to zero, which is a valid SSD response service without
-RAM cache slots. Mandatory SSD windows, request metadata and lookup execution
+RAM cache slots. Mandatory request metadata and lookup execution
 are admitted before expert quotas; optional slots use only the final complete
 PMA plan after other owners are fixed. Admission can resolve fewer slots than
 the requested ceilings without changing mode, model placement or graph rows.
@@ -364,8 +365,7 @@ host-adaptive mode and cannot be mixed into this arm, regardless of flag order.
 YAML `ngram` keys are `storage`, `gpu_cache_max_rows`, `gpu_cache_bytes`,
 `gpu_aging_accesses`, `gpu_protected_numerator`, `gpu_protected_denominator`,
 `source_cache_max_rows`, `source_cache_bytes`, `source_aging_accesses`,
-`source_protected_numerator`, and `source_protected_denominator`; the unchanged
-`mmap_window_bytes` / `mmap_window_count` bound the original SSD service.
+`source_protected_numerator`, and `source_protected_denominator`.
 
 MTP is enabled automatically when the GGUF includes complete learned MTP heads.
 Dynamic depth is the default and adapts how many tokens the model proposes and

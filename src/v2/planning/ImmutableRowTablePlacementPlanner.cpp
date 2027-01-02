@@ -250,7 +250,7 @@ ImmutableRowTableLayoutGeometry ImmutableRowTablePlacementInput::hostAdaptiveLay
     return ImmutableRowTableLayoutGeometry::checked(extent_,ImmutableRowTableTiers::of(tiers),
         ImmutableRowTableResidency::Adaptive,{{{identity(host_),ImmutableRowStorage::RAM},0,slots,std::nullopt,host_placement_}},
         std::move(consumers),{},{{identity(host_),ImmutableRowTableStoragePolicy::forStorage(
-            ImmutableRowStorage::MemoryMapped,requested.window_bytes,requested.window_count)}},{},std::nullopt,maximum_live_ids);
+            ImmutableRowStorage::MemoryMapped)}},{},std::nullopt,maximum_live_ids);
 }
 ImmutableRowTableLayoutGeometry ImmutableRowTablePlacementInput::gpuAdaptiveLayout(
     const ImmutableRowTablePolicy &requested,std::size_t gpu_slots,std::size_t host_slots,std::size_t maximum_live_ids) const
@@ -296,7 +296,7 @@ ImmutableRowTableLayoutGeometry ImmutableRowTablePlacementInput::gpuAdaptiveLayo
     const bool independent = !declared && consumers.size() > 1;
     return ImmutableRowTableLayoutGeometry::checked(extent_,ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,
         std::move(owners),std::move(consumers),{},{{identity(host_),ImmutableRowTableStoragePolicy::forStorage(
-            requested.gpu_adaptive.sourceStorage(),requested.window_bytes,requested.window_count)}},{},
+            requested.gpu_adaptive.sourceStorage())}},{},
         !independent && active?std::optional{requester}:std::nullopt,maximum_live_ids,
         independent ? ImmutableRowTableAdaptiveGPUDomain::ConsumerLocal : ImmutableRowTableAdaptiveGPUDomain::SharedCoordinator,
         gpu_peer_access_, reader_peer_access_, declared ? std::optional{requester} : std::nullopt);
@@ -770,7 +770,7 @@ ImmutableRowTablePlacementSelection ImmutableRowTablePlacementPlanner::selectImp
                      << "(pass --ngram-storage mmap to silence, or grant mempolicy syscalls for RAM residency)");
             continue;
         }
-        const auto concrete = ImmutableRowTableStoragePolicy::forStorage(storage, requested.window_bytes, requested.window_count);
+        const auto concrete = ImmutableRowTableStoragePolicy::forStorage(storage);
         const auto &mode = contributions.forStorage(storage);
         PhysicalMemoryPlanBuilder candidate(higher_priority);
         // Include every observation before admission, even if this concrete

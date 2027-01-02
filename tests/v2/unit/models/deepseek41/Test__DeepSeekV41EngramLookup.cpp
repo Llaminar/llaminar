@@ -72,7 +72,7 @@ struct TableFile
 
 std::shared_ptr<HostImmutableRowProvider> open(const TableFile &file, ImmutableRowStorage storage)
 {
-    const auto policy = ImmutableRowTableStoragePolicy::forStorage(storage, hostPageBytes(), 2);
+    const auto policy = ImmutableRowTableStoragePolicy::forStorage(storage);
     PhysicalMemoryPlanBuilder plan;
     plan.add({0, DeviceId::cpu(), 1ull << 34, 1ull << 34}, PhysicalMemoryOwner::ImmutableTableStorage, ImmutableRowTable::physicalBytes(file.source, policy));
     auto memory = std::make_shared<PhysicalMemoryAuthority>(std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);

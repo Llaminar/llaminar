@@ -67,8 +67,8 @@ std::vector<PerfStatRecord> example(DeviceId owner=DeviceId::cuda(0),bool zero=f
     const std::uint64_t requests=hitsOnly?0:zero?3:2,ids=gpu[4];
     const auto metadata=requests*(::llaminar2::qwen4exp::kLookupRequestLiveBytes+::llaminar2::qwen4exp::kLookupCompletionLiveBytes)+
         ids*(sizeof(ImmutableRowSubordinateIntent)+sizeof(ImmutableRowInvalidationAcknowledgement));
-    const std::array<std::uint64_t,20> source{1,requests,ids,ids*8,ids*90,metadata,requests*8,24,0,
-        hitsOnly?0u:1u,hitsOnly?0u:2u,0,requests,hitsOnly||zero?0u:1u,hitsOnly?0u:zero?6u:3u,0,
+    const std::array<std::uint64_t,19> source{1,requests,ids,ids*8,ids*90,metadata,requests*8,24,0,
+        hitsOnly?0u:1u,hitsOnly?0u:2u,requests,hitsOnly||zero?0u:1u,hitsOnly?0u:zero?6u:3u,0,
         hitsOnly||zero?0u:2u,hitsOnly||zero?0u:1u,0,0};
     std::vector<PerfStatRecord> records;
     for(std::size_t i=0;i<gpu.size();++i)
@@ -242,7 +242,7 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, CompletePositiveZeroAndAllHitWindowsReta
 /** @test No absent field, including a zero failure observation, can become implicit successful work. */
 TEST(Qwen4ExpGPUAdaptiveLookupEvidence, EveryGPUAndSourceFieldIsMandatoryAndResetIsNotWork)
 {
-    const auto original=example();ASSERT_EQ(original.size(),29u);
+    const auto original=example();ASSERT_EQ(original.size(),28u);
     for(std::size_t missing=0;missing<original.size();++missing)
     {
         auto records=original;records.erase(records.begin()+static_cast<std::ptrdiff_t>(missing));
@@ -329,7 +329,7 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, PerRequestTuplesCannotBorrowEachOthersMi
     for(std::size_t i=0;i<9;++i)second[i].tags["request"]="1";
     records.insert(records.end(),second.begin(),second.end());
     EXPECT_NO_THROW((void)validate(records));
-    ++records[4].value;--records[29+4].value;
+    ++records[4].value;--records[28+4].value;
     EXPECT_THROW((void)validate(records),std::invalid_argument);
 }
 /** @test CPU cache events cannot exceed actual source IDs, including zero-source all-hit windows. */
@@ -354,7 +354,7 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, SourceCacheEventBoundsUseLiveIdsAndPrese
             EXPECT_THROW((void)validate(records),std::invalid_argument) << name;
             std::ostringstream after;writeQwen4ExpLookupCounterCSV(after,records);
             EXPECT_EQ(after.str(),before.str());
-            EXPECT_EQ(selected->value,ids->value+1);EXPECT_EQ(records.size(),29u);
+            EXPECT_EQ(selected->value,ids->value+1);EXPECT_EQ(records.size(),28u);
         }
 }
 /** @test The raw diagnostic CSV retains malformed producer evidence unchanged before fatal validation. */
@@ -364,7 +364,7 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, RawCSVAndInputsRemainUntouchedOnFailure)
     std::ostringstream csv;writeQwen4ExpLookupCounterCSV(csv,records);
     EXPECT_NE(csv.str().find("vram,pooled_subordinate,generation_terminal,CUDA:0,adaptive_source_rows,8192\n"),std::string::npos);
     EXPECT_THROW((void)validate(records),std::invalid_argument);
-    EXPECT_EQ(records[4].value,value);EXPECT_EQ(records.size(),29u);
+    EXPECT_EQ(records[4].value,value);EXPECT_EQ(records.size(),28u);
 }
 
 /** @test Replay the completed native source tuple, including its exact worker-retirement words. */
@@ -375,8 +375,8 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, CompletedWorkerRetirementRetainsExactTer
     // Replaying the same schema with either consumer identity is device-free;
     // native integration remains responsible for executing each backend.
     constexpr std::array<std::uint64_t,9> device{1,32,0,32,32,2880,0,0,0};
-    constexpr std::array<std::uint64_t,20> source{
-        1,1,32,256,2880,992,8,24,0,32,0,0,1,0,32,0,0,0,0,0};
+    constexpr std::array<std::uint64_t,19> source{
+        1,1,32,256,2880,992,8,24,0,32,0,1,0,32,0,0,0,0,0};
     for(const auto owner:{DeviceId::cuda(0),DeviceId::rocm(0)})
     {
         auto records=example(owner,true);
@@ -401,12 +401,12 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, CompletedWorkerRetirementRetainsExactTer
 } // namespace llaminar2::test::parity::qwen4exp
 
 namespace llaminar2::test::parity::qwen4exp {
-/** @test Full-RAM source observations bind actual original backing, never redundant cache/mapping work. */
-TEST(Qwen4ExpGPUAdaptiveLookupEvidence, FullRAMSourceRequiresExactModeAndZeroWindowWork){
+/** @test Full-RAM source observations bind actual original backing, never redundant cache or file work. */
+TEST(Qwen4ExpGPUAdaptiveLookupEvidence, FullRAMSourceRequiresExactModeAndZeroFileRows){
     auto records=example(DeviceId::cuda(0),true);
     for(auto& record:records)if(record.tags.at("storage")!="vram"){
         record.tags["storage"]=std::string(hostImmutableRowModeName(HostImmutableRowMode::AdaptiveFullRAM));
-        if(record.name.starts_with("window_"))record.value=0;
+        if(record.name=="ready_rows" || record.name=="waited_rows")record.value=0;
     }
     EXPECT_NO_THROW(requireQwen4ExpGPUAdaptiveLookupEvidence(records,DeviceId::cuda(0),90,8192,0,0,AdaptiveImmutableRowBacking::RAM));
     EXPECT_THROW(requireQwen4ExpGPUAdaptiveLookupEvidence(records,DeviceId::cuda(0),90,8192,0,0),std::invalid_argument);
@@ -415,7 +415,7 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, FullRAMSourceRequiresExactModeAndZeroWin
         auto invalid=records;for(auto& record:invalid)if(record.name==name)record.value=1;
         EXPECT_THROW(requireQwen4ExpGPUAdaptiveLookupEvidence(invalid,DeviceId::cuda(0),90,8192,0,0,AdaptiveImmutableRowBacking::RAM),std::invalid_argument)<<name;
     }
-    for(auto& record:records)if(record.name=="window_misses")record.value=1;
+    for(auto& record:records)if(record.name=="waited_rows")record.value=1;
     EXPECT_THROW(requireQwen4ExpGPUAdaptiveLookupEvidence(records,DeviceId::cuda(0),90,8192,0,0,AdaptiveImmutableRowBacking::RAM),std::invalid_argument);
 }
 }
@@ -474,7 +474,7 @@ TEST(Qwen4ExpGPUAdaptiveLookupEvidence, SharedCoordinatorRetainsSoleSourceAndExa
     auto ram_records=records;
     for(auto& record:ram_records){
         if(record.tags.at("storage")!="vram")record.tags["storage"]=std::string(hostImmutableRowModeName(HostImmutableRowMode::AdaptiveFullRAM));
-        if(record.name=="window_hits" || record.name=="window_misses" || record.name=="window_evictions")record.value=0;
+        if(record.name=="ready_rows" || record.name=="waited_rows")record.value=0;
     }
     EXPECT_NO_THROW(requireQwen4ExpGPUAdaptiveCohortEvidence(ram_records,ram_layout,source,ram_policy.gpu_adaptive));
     ram_records.back().tags["storage"]=std::string(hostImmutableRowModeName(HostImmutableRowMode::AdaptiveRAMSSD));

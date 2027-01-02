@@ -1108,7 +1108,7 @@ TEST(RankMemoryPlanInputs, NgramStorageElectsOneRankOwnerAndKeepsExactUserPolicy
         {
             Fixture fixture(backend,degree);
             fixture.model.flash_next.emplace();fixture.model.flash_next->ple_decoder_layer=1;
-            fixture.plan.runtime.ngram_table_policy={ImmutableRowStoragePreference::MemoryMapped,131072,7};
+            fixture.plan.runtime.ngram_table_policy={ImmutableRowStoragePreference::MemoryMapped};
             const auto configs=buildRankMemoryPlanInputs(fixture.request());
             for (const auto &cfg:configs)
             {

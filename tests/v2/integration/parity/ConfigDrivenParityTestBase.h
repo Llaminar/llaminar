@@ -939,9 +939,7 @@ namespace llaminar2::test::parity::qwen2
                 const auto &policy = static_cast<const Derived *>(this)
                                          ->modelParityCase().ngram_table_policy;
                 if (policy)
-                    key << "|ngram_storage=" << static_cast<int>(policy->storage)
-                        << "|ngram_window_bytes=" << policy->window_bytes
-                        << "|ngram_window_count=" << policy->window_count;
+                    key << "|ngram_storage=" << static_cast<int>(policy->storage);
                 if(policy && policy->isHostAdaptive())
                 {
                     const auto &a=policy->host_adaptive;

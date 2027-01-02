@@ -63,7 +63,7 @@ void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 /** @brief Immutable one-geometry selection; no accelerator API is called by parsing. */
 struct Options {
     DeviceId device=DeviceId::invalid();std::string storage,scenario="distinct_a";
-    size_t tableRows=1048576,capacity=512,tokens=1,ramSlots=64,samples=7,warmup=2,windowBytes=65536,windowCount=2;
+    size_t tableRows=1048576,capacity=512,tokens=1,ramSlots=64,samples=7,warmup=2;
     bool cold=false;
 };
 /** @brief Parse a complete bounded decimal value, rejecting overflow and trailing bytes. */
@@ -78,7 +78,6 @@ Options parse(int argc,char** argv){
         else if(key=="--table-rows")o.tableRows=number(value);else if(key=="--capacity-tokens")o.capacity=number(value);
         else if(key=="--tokens")o.tokens=number(value);else if(key=="--ram-slots")o.ramSlots=number(value);
         else if(key=="--samples")o.samples=number(value);else if(key=="--warmup")o.warmup=number(value);
-        else if(key=="--window-bytes")o.windowBytes=number(value);else if(key=="--window-count")o.windowCount=number(value);
         else throw std::invalid_argument("Unknown host lookup measurement option");}
     require(o.device.is_valid()&&(o.storage=="ram"||o.storage=="mmap"||o.storage=="adaptive"),"Explicit backend and ram/mmap/adaptive storage required");
     require(o.capacity&&o.capacity<=512&&o.tokens<=o.capacity&&o.tableRows>=16*(o.capacity+1)*4&&o.tableRows%16==0&&o.tableRows<=static_cast<size_t>(std::numeric_limits<off_t>::max())/RowBytes,"Invalid original token/head geometry");
@@ -155,7 +154,7 @@ public:
         RetainedHostServiceDeclarations::Builder services(0);
         services.addOriginal(ioInstance);
         const auto serviceDeclarations = std::move(services).freeze();
-        PhysicalMemoryPlanBuilder bom;const auto descriptor=file.source();const auto policy=ImmutableRowTableStoragePolicy::forStorage(o.storage=="ram"?ImmutableRowStorage::RAM:ImmutableRowStorage::MemoryMapped,o.windowBytes,o.windowCount);
+        PhysicalMemoryPlanBuilder bom;const auto descriptor=file.source();const auto policy=ImmutableRowTableStoragePolicy::forStorage(o.storage=="ram"?ImmutableRowStorage::RAM:ImmutableRowStorage::MemoryMapped);
         std::optional<CpuAdaptiveImmutableRowCacheGeometry> adaptive;
         if(o.storage=="adaptive") {const PhysicalMemoryAllocatorIdentity host{0,DeviceId::cpu()};const std::array tiers{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped};
             const auto layout=ImmutableRowTableLayoutGeometry::checked(ImmutableRowTableExtent::fromNative(descriptor.format,descriptor.rows,descriptor.rowBytes()),ImmutableRowTableTiers::of(tiers),ImmutableRowTableResidency::Adaptive,
@@ -296,7 +295,7 @@ void Actor::sample(size_t index,bool report) {
         <<"\",\"format\":\"IQ4_NL\",\"width\":160,\"row_bytes\":90,\"tokens\":"<<liveTokens<<",\"capacity_tokens\":"<<o.capacity<<",\"live_ids\":"<<original.size()
         <<",\"unique_ids\":"<<trace::uniqueCount(original)<<",\"scenario\":\""<<o.scenario<<"\",\"phase\":\""<<trace::scheduledInvocation(scenario(o.scenario),o.warmup,index).phase<<"\",\"schedule\":\""<<trace::Schedule<<"\",\"gpu_slots\":0,\"ram_slots\":"<<(o.storage=="adaptive"?std::to_string(o.ramSlots):"null")
         <<",\"sample\":"<<index-o.warmup<<",\"trajectory_index\":"<<index<<",\"locality\":\"scattered\",\"event_us\":"<<std::setprecision(10)<<elapsed*1000.0<<",\"wall_us\":"<<std::chrono::duration<double,std::micro>(wallStop-wallStart).count()
-        <<",\"window_bytes\":"<<o.windowBytes<<",\"window_count\":"<<o.windowCount<<",\"live_working_page_bytes\":"<<before.second*static_cast<size_t>(::sysconf(_SC_PAGESIZE))
+        <<",\"live_working_page_bytes\":"<<before.second*static_cast<size_t>(::sysconf(_SC_PAGESIZE))
         <<",\"scope\":\"open_interval_complete_lookup_excluding_admission_terminal_and_observations\",\"trajectory_id\":1,\"table_rows\":"<<o.tableRows<<",\"source_pattern\":\""<<trace::NativePattern
         <<"\",\"cache_regime\":\""<<regime<<"\",\"actual_tier_stats\":null,\"promotion\":null,\"eviction\":null"
         <<",\"physical_io\":{\"scope\":\"process_not_per_file_attribution\",\"read_bytes\":"<<(ioKnown?std::to_string(blockBytes):"null")<<",\"major_faults\":"<<(usageBeforeKnown&&usageAfterKnown&&usageAfter.ru_majflt>=usageBefore.ru_majflt?std::to_string(usageAfter.ru_majflt-usageBefore.ru_majflt):"null")
@@ -326,7 +325,7 @@ void Actor::close() {
     std::cout<<"NGRAM_PERF_TRAJECTORY {\"schema\":1,\"trajectory_id\":1,\"continuation\":\""<<o.device.toString()<<"\",\"kind\":\"ordinary_"<<o.storage<<"\",\"scope\":\"warmup_and_samples_one_original_service_interval\",\"warmup\":"<<o.warmup<<",\"samples\":"<<o.samples
         <<",\"terminal_close_us\":"<<std::chrono::duration<double,std::micro>(end-begin).count()<<",\"actual_tier_stats\":{\"requests\":"<<c.requests<<",\"ids\":"<<c.ids<<",\"id_bytes\":"<<c.idBytes<<",\"native_bytes\":"<<c.nativeBytes
         <<",\"adaptive_batches\":"<<c.adaptiveBatches<<",\"ram_rows\":"<<(o.storage=="ram"?c.ids:c.ramRows)<<",\"source_rows\":"<<(o.storage=="mmap"?c.ids:c.sourceRows)<<",\"duplicate_rows\":"<<c.duplicateRows
-        <<",\"window_hits\":"<<c.windowHits<<",\"window_misses\":"<<c.windowMisses<<",\"window_evictions\":"<<c.windowEvictions<<",\"cache_admissions\":"<<c.cacheAdmissions<<",\"cache_evictions\":"<<c.cacheEvictions<<",\"admission_rejections\":"<<c.cacheAdmissionRejections
+        <<",\"ready_rows\":"<<c.readyRows<<",\"waited_rows\":"<<c.waitedRows<<",\"cache_admissions\":"<<c.cacheAdmissions<<",\"cache_evictions\":"<<c.cacheEvictions<<",\"admission_rejections\":"<<c.cacheAdmissionRejections
         <<"},\"promotion\":"<<c.cacheAdmissions<<",\"eviction\":"<<c.cacheEvictions<<",\"worker_retirement\":\"proved_by_original_awaitTerminal\"}\n";
 }
 
@@ -345,7 +344,7 @@ void measureHostProvider(const Options& o) {
     require(manager.hardware(),"CPU source inventory unavailable");
     const auto cpu=manager.hardware()->cpuDevice();const PhysicalMemoryResource hr{0,DeviceId::cpu(),cpu.total_memory_bytes,cpu.free_memory_bytes};
     const PhysicalMemoryAllocatorIdentity host{0,DeviceId::cpu()};
-    const auto descriptor=file.source();const auto policy=ImmutableRowTableStoragePolicy::forStorage(o.storage=="ram"?ImmutableRowStorage::RAM:ImmutableRowStorage::MemoryMapped,o.windowBytes,o.windowCount);
+    const auto descriptor=file.source();const auto policy=ImmutableRowTableStoragePolicy::forStorage(o.storage=="ram"?ImmutableRowStorage::RAM:ImmutableRowStorage::MemoryMapped);
     std::optional<CpuAdaptiveImmutableRowCacheGeometry> adaptive;PhysicalMemoryPlanBuilder bom;
     if(o.storage=="adaptive") {
         const std::array tiers{ImmutableRowStorage::RAM,ImmutableRowStorage::MemoryMapped};
@@ -378,8 +377,8 @@ void measureHostProvider(const Options& o) {
         std::cout<<"NGRAM_PERF_SAMPLE {\"schema\":1,\"kind\":\"cpu_provider_"<<o.storage<<"\",\"scope\":\"actual_host_provider_native_copy_without_gpu_or_service\",\"tokens\":"<<original.size()/16
             <<",\"capacity_tokens\":"<<o.capacity<<",\"sample\":"<<index-o.warmup<<",\"trajectory_index\":"<<index<<",\"wall_us\":"<<std::setprecision(10)<<std::chrono::duration<double,std::micro>(stop-start).count()
             <<",\"source_pattern\":\""<<trace::NativePattern<<"\",\"schedule\":\""<<trace::Schedule<<"\",\"table_rows\":"<<o.tableRows<<",\"locality\":\"scattered\",\"scenario\":\""<<o.scenario<<"\",\"live_ids\":"<<original.size()
-            <<",\"native_bytes\":"<<original.size()*RowBytes<<",\"window_bytes\":"<<o.windowBytes<<",\"window_count\":"<<o.windowCount<<",\"window_hits\":"<<statsAfter.window_hits-statsBefore.window_hits
-            <<",\"window_misses\":"<<statsAfter.window_misses-statsBefore.window_misses<<",\"window_evictions\":"<<statsAfter.window_evictions-statsBefore.window_evictions
+            <<",\"native_bytes\":"<<original.size()*RowBytes<<",\"ready_rows\":"<<statsAfter.ready_rows-statsBefore.ready_rows
+            <<",\"waited_rows\":"<<statsAfter.waited_rows-statsBefore.waited_rows
             <<",\"minor_faults\":"<<usageAfter.ru_minflt-usageBefore.ru_minflt<<",\"major_faults\":"<<usageAfter.ru_majflt-usageBefore.ru_majflt
             <<",\"read_bytes\":"<<(ioKnown?std::to_string(*ioAfter-*ioBefore):"null")<<",\"file_advice_result\":"<<(o.cold?std::to_string(advice):"null")
             <<",\"live_pages\":"<<before.second<<",\"resident_before\":"<<before.first<<",\"resident_after\":"<<after.first<<",\"byte_validation\":\"exact_live_and_inactive_tail\"}\n";
