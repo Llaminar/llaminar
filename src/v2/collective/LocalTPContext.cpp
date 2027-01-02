@@ -3952,6 +3952,9 @@ namespace llaminar2
     bool LocalTPContext::hasRankOrderedPeerPush() const noexcept
     { return backend_impl_ && backend_impl_->hasRankOrderedPeerPush(); }
 
+    std::size_t LocalTPContext::inlinePeerPushChannels() const noexcept
+    { return backend_impl_ ? backend_impl_->inlinePeerPushChannels() : 0u; }
+
     std::vector<RankOrderedNativeResources> LocalTPContext::rankOrderedResources() const
     { return backend_impl_ ? backend_impl_->rankOrderedResources() : std::vector<RankOrderedNativeResources>{}; }
 

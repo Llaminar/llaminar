@@ -188,6 +188,8 @@ struct CUDAServingWindowDevice::Impl
         state.cost_target_row_us = g.cost_target_row_us;
         state.cost_draft_start_us = g.cost_draft_start_us;
         state.cost_draft_per_us = g.cost_draft_per_us;
+        state.cost_target_knee_rows = g.cost_target_knee_rows;
+        state.cost_target_row_hi_us = g.cost_target_row_hi_us;
         if (g.most_drafts) state.depth_policies = at<std::int32_t>("depth_policies");
         if (g.buckets())
         {
@@ -963,11 +965,16 @@ void CUDAServingWindowDevice::setStepCostLedger(const serving_cost::StepCostLedg
     d.g.cost_target_row_us = ledger.target_row_us;
     d.g.cost_draft_start_us = ledger.draft_start_us;
     d.g.cost_draft_per_us = ledger.draft_per_us;
-    const std::uint32_t costs[4]{
-        ledger.target_base_us, ledger.target_row_us, ledger.draft_start_us, ledger.draft_per_us};
+    d.g.cost_target_knee_rows = ledger.target_knee_rows;
+    d.g.cost_target_row_hi_us = ledger.target_row_hi_us;
+    const std::uint32_t costs[6]{
+        ledger.target_base_us, ledger.target_row_us, ledger.draft_start_us, ledger.draft_per_us,
+        ledger.target_knee_rows, ledger.target_row_hi_us};
     static_assert(offsetof(serving_step::State, cost_target_row_us) == offsetof(serving_step::State, cost_target_base_us) + 4u);
     static_assert(offsetof(serving_step::State, cost_draft_start_us) == offsetof(serving_step::State, cost_target_base_us) + 8u);
     static_assert(offsetof(serving_step::State, cost_draft_per_us) == offsetof(serving_step::State, cost_target_base_us) + 12u);
+    static_assert(offsetof(serving_step::State, cost_target_knee_rows) == offsetof(serving_step::State, cost_target_base_us) + 16u);
+    static_assert(offsetof(serving_step::State, cost_target_row_hi_us) == offsetof(serving_step::State, cost_target_base_us) + 20u);
     d.upload(reinterpret_cast<std::uint8_t *>(d.state_at) + offsetof(serving_step::State, cost_target_base_us), costs, sizeof(costs));
     d.finishWindow();
 }

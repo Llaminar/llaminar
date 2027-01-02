@@ -27,7 +27,8 @@ namespace llaminar2::deepseek4::decode_flow
      * @brief Scratch of one post-attention row, in this order: codes of the hidden row and of the routed middle rows (bytes), then FP32 words:
      *        their block scales and the gate and up rows of the shared expert.
      */
-    inline constexpr unsigned kMaxServingBodyRows = 32u;
+    inline constexpr unsigned kMaxWideBodyRows = 64u;
+    inline constexpr unsigned kGroupedPostSharedBytes = 55296u; ///< 54 KB dynamic SMEM: 4 * 54 KB = 216 KB <= 227 KB (4 CTAs/SM on H100).
     inline constexpr std::size_t kPostRowHidden = 4096, kPostRowMiddle = 6u * 1024u, kPostRowShared = 1024;
     inline constexpr std::size_t kPostRowScratchBytes = kPostRowHidden + kPostRowMiddle +
         (kPostRowHidden / 32u + kPostRowMiddle / 32u + 2u * kPostRowShared) * sizeof(float);
@@ -199,10 +200,12 @@ namespace llaminar2::deepseek4::decode_flow
     struct PreAttentionRowArrivals
     {
         PreAttentionRowInputs::Arrival arrival[PreAttentionRowInputs::kBlocks];
+        PreAttentionRowInputs::Arrival preSplitState; ///< Dedicated readiness packet for hidden2Limb (disjoint from OutputB).
     };
     struct PreAttentionRowScratch
     {
         alignas(128) std::uint8_t limbs[PreAttentionRowInputs::kBlocks][PreAttentionRowInputs::kBytes]; ///< In the order of rows_panel::storeWide().
+        alignas(128) std::uint8_t hidden2Limb[2u * PreAttentionRowInputs::kBytes];                        ///< Pre-split 2-limb BF16 normalized hidden row for state matrices (disjoint from limbs).
         alignas(128) float query[1024];                                                                   ///< Query A, normalized for the readers of query B.
         alignas(128) float extraKept[64][6u * decode_flow::kThreads]; ///< Overflow KeptValues slot for a block's 4th value job when kMaxRows > 6.
     };

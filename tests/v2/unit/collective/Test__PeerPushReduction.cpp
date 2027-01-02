@@ -6,6 +6,7 @@
  * and disjoint block ownership while native replay proves the compiled device
  * protocol. They do not infer a numerical or performance pass without devices.
  */
+#include "collective/CUDAPeerPushQuote.h"
 #include "collective/PeerPushReduction.h"
 #include "collective/RankOrderedPeerPushOptIn.h"
 #include "../../utils/PeerPushReplayValues.h"
@@ -38,8 +39,8 @@ TEST(PeerPushReduction, InlineChannelsAreDisjointSlicesOfOneBank)
 {
     using llaminar2::PeerPushEndpoint;
     EXPECT_EQ(PeerPushLayout::create(1024,2,60).inlineChannels(),1u);
-    const auto layout = PeerPushLayout::create(256u*1024u,3,256);
-    ASSERT_EQ(layout.inlineChannels(),PeerPushLayout::inline_channels);
+    const auto layout = PeerPushLayout::create(48u*1024u,3,48);
+    ASSERT_EQ(layout.inlineChannels(),6u);
     EXPECT_EQ(layout.channelTableBytes(),6u*layout.endpointBytes());
     constexpr std::size_t columns = PeerPushLayout::inline_channel_columns, perLane = 2u*PeerPushLayout::threads;
     // One lane block per source rank and one slot per source rank and epoch parity: the last row must stay inside both.
@@ -59,8 +60,8 @@ TEST(PeerPushReduction, InlineChannelsAreDisjointSlicesOfOneBank)
     std::vector<PeerPushEndpoint> tables(3u*layout.inlineChannels());
     const llaminar2::PeerPushBinding binding{tables.data(),layout,nullptr,1,static_cast<int>(layout.inlineChannels())};
     EXPECT_EQ(binding.channel(0).endpoints,tables.data());
-    EXPECT_EQ(binding.channel(5).endpoints,tables.data()+15);
-    EXPECT_THROW((void)binding.channel(6),std::out_of_range);
+    EXPECT_EQ(binding.channel(layout.inlineChannels()-1u).endpoints,tables.data()+3u*(layout.inlineChannels()-1u));
+    EXPECT_THROW((void)binding.channel(layout.inlineChannels()),std::out_of_range);
     EXPECT_THROW((void)binding.channel(2).channel(1),std::out_of_range);
 }
 
@@ -193,4 +194,17 @@ TEST(PeerPushReduction, PackedBroadcastPacketBoundsAndTrivialCopy)
     packet.total_words = offset;
     EXPECT_EQ(packet.field_count, 7u);
     EXPECT_EQ(packet.total_words, 7u);
+}
+
+/** @test CUDA PeerPush residency tiers (32 / 40 / 64 inline channels) match live layout.inlineChannels(). */
+TEST(PeerPushReduction, CUDAPeerPushInlineChannelsMatchResidencyTiers)
+{
+    struct Tier { std::size_t residency, expected_channels; };
+    for (const auto [residency, expected] : std::array<Tier, 4>{{{256u, 32u}, {319u, 32u}, {320u, 40u}, {512u, 64u}}})
+    {
+        const std::size_t bank = llaminar2::cudaPeerPushBankElements(residency);
+        EXPECT_EQ(PeerPushLayout::inlineChannelsFor(bank), expected) << "residency=" << residency;
+        const auto layout = PeerPushLayout::create(bank, 2, residency);
+        EXPECT_EQ(layout.inlineChannels(), expected) << "residency=" << residency;
+    }
 }

@@ -24,6 +24,21 @@ struct ModelMemoryProfile;
 std::uint32_t gpuServingKernelRows(const ModelMemoryProfile &profile) noexcept;
 
 /**
+ * @brief Dynamically compute serving body row cap from concurrency, draft depth,
+ *        hardware kernel row capacity, and optional graph-body count budget (Issue #163).
+ *
+ * Replaces a fixed policy cap with exact demand sizing:
+ *   demand = seats * (1 + most_drafts), bounded by [max(1, most_drafts + 1), min(kernel_cap, kMaxBodyRows)],
+ *   and stepped down smoothly if @p graph_body_budget constrains retained decode graph bodies.
+ */
+std::uint32_t computeServingBodyRows(
+    const ModelMemoryProfile &profile,
+    std::uint32_t seats,
+    std::uint32_t most_drafts,
+    bool mixed_block_verify,
+    std::optional<std::uint32_t> graph_body_budget = std::nullopt) noexcept;
+
+/**
  * @brief Compute page/chunk serving geometry aligned to model serving state.
  * @param profile Model memory profile.
  * @param block_size Prefix-cache block size (page token granularity before model alignment).

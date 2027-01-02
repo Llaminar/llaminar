@@ -301,6 +301,8 @@ namespace llaminar2
         std::vector<RankOrderedNativeResources> rankOrderedResources() const;
         /** @return Whether this original communicator quoted the prepared CUDA direct peer-push transport. */
         bool hasRankOrderedPeerPush() const noexcept { return !rank_ordered_resources_.empty(); }
+        /** @return Live inline PeerPush channel count admitted by this communicator's quoted bank (0 when inactive). */
+        std::size_t inlinePeerPushChannels() const noexcept;
         /** @return Whether fused FP32-via-FP16 direct peer push is prepared and ready. */
         bool supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept;
         /** @copydoc ICollectiveBackend::allreduceFP32ViaFP16MultiOnStreams */
@@ -646,6 +648,7 @@ namespace llaminar2
         // Stored as void* to avoid including nccl.h in public header
         RankOrderedPeerPushRequest rank_ordered_request_ = RankOrderedPeerPushRequest::Disabled;
         bool rank_ordered_push_selected_ = false;
+        std::size_t rank_ordered_bank_elements_ = 0;
         std::vector<RankOrderedNativeResources> rank_ordered_resources_;
         struct RankOrderedAttachment;
         std::unique_ptr<RankOrderedAttachment> rank_ordered_attachment_;

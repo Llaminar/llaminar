@@ -13,6 +13,16 @@
 
 namespace llaminar2
 {
+    /** @return Bank elements admitted for CUDA peer push: 512K (64 inline channels for wide serving/DSpark) when residency supports it, else 320K (40) or 256K (32). */
+    [[nodiscard]] constexpr std::size_t cudaPeerPushBankElements(std::size_t residency) noexcept
+    {
+        constexpr std::size_t kWideInlineElements = 2u * PeerPushLayout::inline_channels * PeerPushLayout::inline_channel_columns;
+        constexpr std::size_t kMidInlineElements = 2u * 40u * PeerPushLayout::inline_channel_columns;
+        if (residency >= PeerPushLayout::blocksFor(kWideInlineElements)) return kWideInlineElements;
+        if (residency >= PeerPushLayout::blocksFor(kMidInlineElements)) return kMidInlineElements;
+        return rankOrderedPushMaxElements;
+    }
+
     /** @return Original endpoint obligations, empty when the policy selects ordinary NCCL.
      * @throws std::invalid_argument If the required transport is not admissible.
      * @param ordinals Physical CUDA endpoints in communicator order.
@@ -39,7 +49,7 @@ namespace llaminar2
         }
         if (ordinals.size() > std::size_t(std::numeric_limits<int>::max()))
             throw std::overflow_error("CUDA peer-push participant count overflow");
-        const auto layout = PeerPushLayout::create(rankOrderedPushMaxElements, static_cast<int>(ordinals.size()), residency);
+        const auto layout = PeerPushLayout::create(cudaPeerPushBankElements(residency), static_cast<int>(ordinals.size()), residency);
         const auto bytes = layout.inboxBytes() + layout.flagBytes() + layout.channelTableBytes();
         std::vector<RankOrderedNativeResources> resources;
         resources.reserve(ordinals.size());

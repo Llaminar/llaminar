@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include "collective/PeerPushReduction.h"
+
 namespace llaminar2::deepseek4
 {
 struct CUDADraftExit
@@ -19,7 +21,7 @@ struct CUDADraftExit
     [[nodiscard]] static constexpr bool admits(int hidden, int hc) noexcept { return hidden == kHidden && hc == kStreams; }
 
     int rows = 0;
-    const float *block = nullptr;        ///< [rows, hidden] complete FFN output.
+    const float *block = nullptr;        ///< [rows, hidden] complete FFN output (or local partial when @c sum is set).
     const float *post = nullptr;         ///< [rows, 4] write weights of the last read.
     const float *comb = nullptr;         ///< [rows, 4 sources, 4 streams] of the last read.
     float *trunk = nullptr;              ///< [rows, 4, hidden], updated in place.
@@ -30,6 +32,7 @@ struct CUDADraftExit
     float normEps = 0.f, hcEps = 0.f, outputEps = 0.f;
     float *raw = nullptr;                ///< [rows, hidden] head row before its norm.
     float *normalized = nullptr;         ///< [rows, hidden].
+    PeerPushBinding sum{};               ///< Optional multi-channel inline rank-ordered sum of @c block (channel @p r per row).
 };
 
 /**

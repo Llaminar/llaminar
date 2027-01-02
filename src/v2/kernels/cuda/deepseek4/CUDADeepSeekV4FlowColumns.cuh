@@ -11,6 +11,7 @@
  */
 #pragma once
 #include "kernels/deepseek4/DeepSeekV4DecodeFlow.h"
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -81,7 +82,8 @@ namespace llaminar2::deepseek4::cuda::held_columns
     {
         static constexpr unsigned kUnits = 8; ///< Units of 4 KB that wait per team, see TeamEntry.
         static constexpr unsigned kRound = 4; ///< Columns per team between two folds.
-        unsigned char ring[2][kUnits][4096];
+        static constexpr unsigned kUnitStride = 4096u + 16u; ///< +16 B skew avoids 8-way SMEM bank conflicts across B columns.
+        unsigned char ring[2][kUnits][kUnitStride];
         float parts[2 * kRound][256];
         unsigned unit[2][TeamEntry::kMaxUnits], column[2][TeamEntry::kMaxColumns], end[2][TeamEntry::kGroups];
     };
@@ -141,6 +143,235 @@ namespace llaminar2::deepseek4::cuda::held_columns
             for (unsigned k = 0; k < 8; ++k) x[half + k] = make_float2(x[half + k].x * inverse * g[k].x, x[half + k].y * inverse * g[k].y);
         }
     }
+    /** @brief Split a pair of FP32 values into 2 exact BF16 limb pairs (14-bit mantissa, ~2e-5 RMS error vs FP32). */
+    __device__ __forceinline__ void split2BF16Pair(float v0, float v1, unsigned &h0, unsigned &h1)
+    {
+        const __nv_bfloat16 a0 = __float2bfloat16_rn(v0), b0 = __float2bfloat16_rn(v1);
+        const float r1a = isfinite(v0) ? (v0 - __bfloat162float(a0)) : 0.f;
+        const float r1b = isfinite(v1) ? (v1 - __bfloat162float(b0)) : 0.f;
+        const __nv_bfloat16 a1 = __float2bfloat16_rn(r1a), b1 = __float2bfloat16_rn(r1b);
+        h0 = unsigned(__bfloat16_as_ushort(a0)) | (unsigned(__bfloat16_as_ushort(b0)) << 16);
+        h1 = unsigned(__bfloat16_as_ushort(a1)) | (unsigned(__bfloat16_as_ushort(b1)) << 16);
+    }
+
+    /**
+     * @brief Batch-invariant 2-limb BF16 Tensor-Core projection for 1-row state matrices (0-ULP M=1 == M=2..40).
+     */
+    template <unsigned Groups, class Matrices, class Hidden, class Inverse, class Publish, class Done>
+    __device__ __forceinline__ void projectTeamsTC(const Matrices &all, TeamScratch &s, unsigned rows, const Hidden &hidden,
+                                                   const float *gain, const Inverse &inverse, const Publish &publish, const Done &done)
+    {
+        static_assert(Groups <= TeamEntry::kGroups && TeamScratch::kUnits == 2u * TeamScratch::kRound);
+        const unsigned tid = thread(), warp = tid >> 5, lane = tid & 31u;
+        const unsigned g = lane >> 2, t4 = lane & 3u;
+        const unsigned hHalf = warp >> 2, wInHalf = warp & 3u, kWarpBase = warp * 512u;
+        const float *const gPtr = gain + kWarpBase;
+        float (&tcPart)[2][8][16][8] = *reinterpret_cast<float (*)[2][8][16][8]>(s.parts);
+        static_assert(sizeof(tcPart) <= sizeof(s.parts));
+        unsigned issued = TeamScratch::kUnits;
+#pragma unroll 1
+        for (unsigned grp = 0u; grp < Groups; ++grp)
+        {
+            const auto before = [&](unsigned who) { return grp ? s.end[who][grp - 1u] : 0u; };
+            const unsigned most = max(s.end[0][grp] - before(0u), s.end[1][grp] - before(1u));
+            if (!most)
+            {
+#pragma unroll 1
+                for (unsigned row = 0u; row < rows; ++row) done(row, grp);
+            }
+#pragma unroll 1
+            for (unsigned base = 0u; base < most; base += TeamScratch::kRound)
+            {
+                const unsigned team = tid >> 7, from = before(team) + base, to = min(from + TeamScratch::kRound, s.end[team][grp]);
+                if (from < to) awaitAllBut(issued - 2u * to);
+                __syncthreads();
+                const unsigned colWho = g & 1u, colOwn = before(colWho) + base + (g >> 1);
+                const bool validCol = colOwn < s.end[colWho][grp];
+                const unsigned *const wColBase = reinterpret_cast<const unsigned *>(
+                    s.ring[colWho][(2u * (validCol ? colOwn : 0u) + hHalf) % TeamScratch::kUnits] + wInHalf * 1024u);
+#pragma unroll 1
+                for (unsigned first = 0u; first < rows; first += 16u)
+                {
+                    const unsigned r0 = first + g, r1 = first + g + 8u;
+                    const bool live0 = r0 < rows, live1 = r1 < rows;
+                    const float inv0 = live0 ? inverse(r0) : 0.f;
+                    const float inv1 = live1 ? inverse(r1) : 0.f;
+                    const float *const hPtr0 = live0 ? (hidden(r0) + kWarpBase) : nullptr;
+                    const float *const hPtr1 = live1 ? (hidden(r1) + kWarpBase) : nullptr;
+                    float d[4] = {};
+#pragma unroll 1
+                    for (unsigned step = 0u; step < 32u; ++step)
+                    {
+                        const unsigned idxLo = step * 8u + t4, idxHi = idxLo + 4u;
+                        const unsigned kLo = step * 16u + 2u * t4, kHi = kLo + 8u;
+                        const unsigned b0 = validCol ? wColBase[idxLo] : 0u;
+                        const unsigned b1 = validCol ? wColBase[idxHi] : 0u;
+                        const float g00 = __ldg(gPtr + kLo), g01 = __ldg(gPtr + kLo + 1u);
+                        const float g10 = __ldg(gPtr + kHi), g11 = __ldg(gPtr + kHi + 1u);
+                        unsigned a0[2] = {}, a1[2] = {}, a2[2] = {}, a3[2] = {};
+                        if (live0)
+                        {
+                            split2BF16Pair(__ldg(hPtr0 + kLo) * inv0 * g00, __ldg(hPtr0 + kLo + 1u) * inv0 * g01, a0[0], a0[1]);
+                            split2BF16Pair(__ldg(hPtr0 + kHi) * inv0 * g10, __ldg(hPtr0 + kHi + 1u) * inv0 * g11, a2[0], a2[1]);
+                        }
+                        if (live1)
+                        {
+                            split2BF16Pair(__ldg(hPtr1 + kLo) * inv1 * g00, __ldg(hPtr1 + kLo + 1u) * inv1 * g01, a1[0], a1[1]);
+                            split2BF16Pair(__ldg(hPtr1 + kHi) * inv1 * g10, __ldg(hPtr1 + kHi + 1u) * inv1 * g11, a3[0], a3[1]);
+                        }
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%10,%11,%12,%13}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                            : "r"(a0[0]), "r"(a1[0]), "r"(a2[0]), "r"(a3[0]), "r"(b0), "r"(b1),
+                              "r"(a0[1]), "r"(a1[1]), "r"(a2[1]), "r"(a3[1]));
+                    }
+                    const unsigned buf = (first >> 4) & 1u;
+                    tcPart[buf][warp][g][2u * t4] = d[0];
+                    tcPart[buf][warp][g][2u * t4 + 1u] = d[1];
+                    tcPart[buf][warp][g + 8u][2u * t4] = d[2];
+                    tcPart[buf][warp][g + 8u][2u * t4 + 1u] = d[3];
+                    __syncthreads();
+                    if (tid < 128u)
+                    {
+                        const unsigned rLocal = tid >> 3, c = tid & 7u, row = first + rLocal;
+                        const unsigned who = c & 1u, own = before(who) + base + (c >> 1);
+                        if (row < rows && own < s.end[who][grp])
+                        {
+                            const float sum =
+                                ((tcPart[buf][0][rLocal][c] + tcPart[buf][4][rLocal][c]) +
+                                 (tcPart[buf][2][rLocal][c] + tcPart[buf][6][rLocal][c])) +
+                                ((tcPart[buf][1][rLocal][c] + tcPart[buf][5][rLocal][c]) +
+                                 (tcPart[buf][3][rLocal][c] + tcPart[buf][7][rLocal][c]));
+                            publish(row, s.column[who][own], sum);
+                        }
+                    }
+                    if (base + TeamScratch::kRound >= most)
+                    {
+                        const unsigned endRow = min(first + 16u, rows);
+#pragma unroll 1
+                        for (unsigned row = first; row < endRow; ++row) done(row, grp);
+                    }
+                }
+                __syncthreads();
+                if (from < to)
+#pragma unroll 1
+                    for (; issued < 2u * to + TeamScratch::kUnits; ++issued) issueUnit(all, s, issued);
+            }
+        }
+    }
+
+    /**
+     * @brief Pre-split 2-limb BF16 Tensor-Core projection with 1-step-ahead L2 prefetch (0-ULP identical to projectTeamsTC).
+     * @details Reads uint2(h0, h1) (16 KB/row, 2x less L2 traffic, 2x fewer regs -> full 1-step-ahead prefetch hiding L2 latency).
+     */
+    template <unsigned Groups, class Matrices, class PackedA, class Publish, class Done>
+    __device__ __forceinline__ void projectTeamsTCPreSplit(const Matrices &all, TeamScratch &s, unsigned rows,
+                                                           const PackedA &packedA, const Publish &publish, const Done &done)
+    {
+        static_assert(Groups <= TeamEntry::kGroups && TeamScratch::kUnits == 2u * TeamScratch::kRound);
+        float (&tcPart)[2][8][16][8] = *reinterpret_cast<float (*)[2][8][16][8]>(s.parts);
+        static_assert(sizeof(tcPart) <= sizeof(s.parts));
+        unsigned issued = TeamScratch::kUnits;
+#pragma unroll 1
+        for (unsigned grp = 0u; grp < Groups; ++grp)
+        {
+            const auto before = [&](unsigned who) { return grp ? s.end[who][grp - 1u] : 0u; };
+            const unsigned most = max(s.end[0][grp] - before(0u), s.end[1][grp] - before(1u));
+            if (!most)
+            {
+                __syncthreads();
+                for (unsigned row = thread(); row < rows; row += 256u) done(row, grp);
+            }
+#pragma unroll 1
+            for (unsigned base = 0u; base < most; base += TeamScratch::kRound)
+            {
+                const unsigned team = thread() >> 7, from = before(team) + base, to = min(from + TeamScratch::kRound, s.end[team][grp]);
+                if (from < to) awaitAllBut(issued - 2u * to);
+                __syncthreads();
+#pragma unroll 1
+                for (unsigned first = 0u; first < rows; first += 16u)
+                {
+                    {
+                        const unsigned tid = thread(), warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t4 = lane & 3u;
+                        const unsigned colWho = g & 1u, colOwn = before(colWho) + base + (g >> 1);
+                        const bool validCol = colOwn < s.end[colWho][grp];
+                        const unsigned *const wColBase = reinterpret_cast<const unsigned *>(
+                            s.ring[colWho][(2u * (validCol ? colOwn : 0u) + (warp >> 2)) % TeamScratch::kUnits] + (warp & 3u) * 1024u);
+                        const unsigned r0 = first + g, r1 = first + g + 8u;
+                        const bool live0 = r0 < rows, live1 = r1 < rows;
+                        const uint2 *const base0 = live0 ? (packedA(r0) + warp * 256u) : nullptr;
+                        const uint2 *const base1 = live1 ? (packedA(r1) + warp * 256u) : nullptr;
+                        float d[4] = {};
+                        uint2 v0Lo = live0 ? __ldg(base0 + t4) : make_uint2(0u, 0u);
+                        uint2 v0Hi = live0 ? __ldg(base0 + 4u + t4) : make_uint2(0u, 0u);
+                        uint2 v1Lo = live1 ? __ldg(base1 + t4) : make_uint2(0u, 0u);
+                        uint2 v1Hi = live1 ? __ldg(base1 + 4u + t4) : make_uint2(0u, 0u);
+#pragma unroll 1
+                        for (unsigned step = 0u; step < 32u; ++step)
+                        {
+                            const unsigned idxLo = step * 8u + t4, idxHi = idxLo + 4u;
+                            const unsigned b0 = validCol ? wColBase[idxLo] : 0u;
+                            const unsigned b1 = validCol ? wColBase[idxHi] : 0u;
+                            uint2 n0Lo{}, n0Hi{}, n1Lo{}, n1Hi{};
+                            if (step + 1u < 32u)
+                            {
+                                if (live0)
+                                {
+                                    n0Lo = __ldg(base0 + idxLo + 8u);
+                                    n0Hi = __ldg(base0 + idxHi + 8u);
+                                }
+                                if (live1)
+                                {
+                                    n1Lo = __ldg(base1 + idxLo + 8u);
+                                    n1Hi = __ldg(base1 + idxHi + 8u);
+                                }
+                            }
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%10,%11,%12,%13}, {%8,%9}, {%0,%1,%2,%3};"
+                                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                                : "r"(v0Lo.x), "r"(v1Lo.x), "r"(v0Hi.x), "r"(v1Hi.x), "r"(b0), "r"(b1),
+                                  "r"(v0Lo.y), "r"(v1Lo.y), "r"(v0Hi.y), "r"(v1Hi.y));
+                            v0Lo = n0Lo; v0Hi = n0Hi; v1Lo = n1Lo; v1Hi = n1Hi;
+                        }
+                        const unsigned buf = (first >> 4) & 1u;
+                        tcPart[buf][warp][g][2u * t4] = d[0];
+                        tcPart[buf][warp][g][2u * t4 + 1u] = d[1];
+                        tcPart[buf][warp][g + 8u][2u * t4] = d[2];
+                        tcPart[buf][warp][g + 8u][2u * t4 + 1u] = d[3];
+                    }
+                    __syncthreads();
+                    if (const unsigned tid = thread(); tid < 128u)
+                    {
+                        const unsigned buf = (first >> 4) & 1u;
+                        const unsigned rLocal = tid >> 3, c = tid & 7u, row = first + rLocal;
+                        const unsigned who = c & 1u, own = before(who) + base + (c >> 1);
+                        if (row < rows && own < s.end[who][grp])
+                        {
+                            const float sum =
+                                ((tcPart[buf][0][rLocal][c] + tcPart[buf][4][rLocal][c]) +
+                                 (tcPart[buf][2][rLocal][c] + tcPart[buf][6][rLocal][c])) +
+                                ((tcPart[buf][1][rLocal][c] + tcPart[buf][5][rLocal][c]) +
+                                 (tcPart[buf][3][rLocal][c] + tcPart[buf][7][rLocal][c]));
+                            publish(row, s.column[who][own], sum);
+                        }
+                    }
+                    if (base + TeamScratch::kRound >= most)
+                    {
+                        __syncthreads();
+                        const unsigned endRow = min(first + 16u, rows);
+                        if (const unsigned row = first + thread(); row < endRow) done(row, grp);
+                    }
+                }
+                __syncthreads();
+                if (from < to)
+#pragma unroll 1
+                    for (; issued < 2u * to + TeamScratch::kUnits; ++issued) issueUnit(all, s, issued);
+            }
+        }
+    }
+
     struct NoGroup { __device__ __forceinline__ void operator()(unsigned) const {} };
     /**
      * @brief Project the columns of this block in order and report each group as soon as it is complete.

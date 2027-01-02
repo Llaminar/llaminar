@@ -190,11 +190,15 @@ template <class Window>
             + std::to_string(samples[i].probe.draft_depth) + ")->"
             + std::to_string(static_cast<std::uint64_t>(std::llround(samples[i].step_us))) + "us";
     }
+    const std::string slope_desc = ledger.target_knee_rows > 0u
+        ? (std::to_string(ledger.target_row_us) + " us/row (knee=" + std::to_string(ledger.target_knee_rows)
+           + " rows -> " + std::to_string(ledger.target_row_hi_us) + " us/row)")
+        : (std::to_string(ledger.target_row_us) + " us/row");
     LOG_INFO("[Serving] Calibration probes (P,k->median): " << probe_summary);
     LOG_INFO("[Serving] Calibrated runtime step cost ledger on " << g.cards << " CUDA card"
              << (g.cards > 1u ? "s" : "") << " in " << elapsed_ms << " ms: "
              << "target_base=" << ledger.target_base_us << " us, "
-             << "target_row=" << ledger.target_row_us << " us/row, "
+             << "target_row=" << slope_desc << ", "
              << "draft_start=" << ledger.draft_start_us << " us, "
              << "draft_per=" << ledger.draft_per_us << " us/req");
     return ledger;

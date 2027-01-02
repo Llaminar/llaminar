@@ -17,6 +17,7 @@
 #endif
 #ifdef HAVE_CUDA
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
+#include "kernels/cuda/gemm/CUDAFloatingPointGemmKernel.h"
 #endif
 #include "../../../backends/BackendManager.h"
 #include "../../../backends/IBackend.h"
@@ -1222,19 +1223,34 @@ namespace llaminar2
 #endif
 
             // Complete all-codebook general two-stage path (Q4/Q5/Q6/IQ/floating/bias/small-N/CUDA).
-            const bool gemm_ok = lm_gemm->multiply_tensor(
-                hidden_states,
-                logits,
-                lm_m,
-                params_.vocab_size,
-                params_.d_model,
-                true,
-                1.0f, 0.0f,
-                params_.bias_tensor,
-                params_.mpi_ctx,
-                params_.device_id.toKernelDeviceIndex(),
-                bound_workspace_,
-                lm_activation_offset);
+            bool gemm_ok = false;
+#ifdef HAVE_CUDA
+            auto *const fp_gemm_m1 = (params_.device_id.is_cuda() && params_.serial_equivalent_partition_width == 0)
+                ? dynamic_cast<cuda::CUDAFloatingPointGemmKernel *>(lm_gemm)
+                : nullptr;
+            if (fp_gemm_m1 && fp_gemm_m1->canUseBF16ExactTCLMHead(
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor, lm_activation_offset))
+            {
+                gemm_ok = fp_gemm_m1->multiply_bf16_exact_tc_lmhead(
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, lm_activation_offset);
+            }
+            else
+#endif
+            {
+                gemm_ok = lm_gemm->multiply_tensor(
+                    hidden_states,
+                    logits,
+                    lm_m,
+                    params_.vocab_size,
+                    params_.d_model,
+                    true,
+                    1.0f, 0.0f,
+                    params_.bias_tensor,
+                    params_.mpi_ctx,
+                    params_.device_id.toKernelDeviceIndex(),
+                    bound_workspace_,
+                    lm_activation_offset);
+            }
             if (!gemm_ok)
             {
                 LOG_ERROR("[LMHeadStage] General LM-head GEMM failed before shard-local argmax");
@@ -1399,19 +1415,33 @@ namespace llaminar2
         }
         else
         {
-            success = lm_gemm->multiply_tensor(
-                hidden_states,
-                logits,
-                lm_m,
-                params_.vocab_size,
-                params_.d_model,
-                true, // transpose_B (lm_head is [vocab_size, d_model])
-                1.0f, 0.0f,
-                params_.bias_tensor, // Bias fused into GEMM
-                params_.mpi_ctx,
-                params_.device_id.toKernelDeviceIndex(),
-                bound_workspace_,
-                lm_activation_offset);
+#ifdef HAVE_CUDA
+            auto *const fp_gemm_ord = (params_.device_id.is_cuda() && params_.serial_equivalent_partition_width == 0)
+                ? dynamic_cast<cuda::CUDAFloatingPointGemmKernel *>(lm_gemm)
+                : nullptr;
+            if (fp_gemm_ord && fp_gemm_ord->canUseBF16ExactTCLMHead(
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor, lm_activation_offset))
+            {
+                success = fp_gemm_ord->multiply_bf16_exact_tc_lmhead(
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, lm_activation_offset);
+            }
+            else
+#endif
+            {
+                success = lm_gemm->multiply_tensor(
+                    hidden_states,
+                    logits,
+                    lm_m,
+                    params_.vocab_size,
+                    params_.d_model,
+                    true, // transpose_B (lm_head is [vocab_size, d_model])
+                    1.0f, 0.0f,
+                    params_.bias_tensor, // Bias fused into GEMM
+                    params_.mpi_ctx,
+                    params_.device_id.toKernelDeviceIndex(),
+                    bound_workspace_,
+                    lm_activation_offset);
+            }
         }
 
         if (!success)
@@ -1483,6 +1513,34 @@ namespace llaminar2
         // Selection writes every compact destination, including clamped indices.
         // Inheriting the source request's count here would change that row domain.
         if (materialized) original_rows = DeviceRowRange::fullyActive(lm_m);
+        auto verifier_rows = lm_gemm->beginVerifierDecodeEquivalentScope(original_rows);
+#ifdef HAVE_CUDA
+        if (is_gpu && params_.device_id.is_cuda() && params_.serial_equivalent_partition_width == 0)
+        {
+            if (auto *fp_gemm = dynamic_cast<cuda::CUDAFloatingPointGemmKernel *>(lm_gemm);
+                fp_gemm && fp_gemm->canUseBF16ExactTCLMHead(
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor))
+            {
+                const DeviceRowRange *const prefix_rows = ITensorGemm::VerifierKernelModeScope::prefixForFloating(lm_m);
+                const DeviceRequestRowRanges *const req_rows = ITensorGemm::VerifierKernelModeScope::requestsFor(lm_m);
+                if (!fp_gemm->multiply_bf16_exact_tc_lmhead(
+                        hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, 0, prefix_rows, req_rows))
+                {
+                    LOG_ERROR("[LMHeadStage] Batch-invariant 3-limb BF16 TC LM-head failed");
+                    return false;
+                }
+                gpuExecution().publish(logits);
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "lm_head_grouped_decode_equivalent_verifier_prefill_rows",
+                    static_cast<double>(lm_m),
+                    {},
+                    params_.device_id.to_string(),
+                    {{"route", "cuda_bf16_3limb_tc"}});
+                return true;
+            }
+        }
+#endif
         if (!is_gpu && lm_m >= 2 && original_rows.has_value())
         {
             if (auto *native_kernel = dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(lm_gemm))
@@ -1506,7 +1564,6 @@ namespace llaminar2
                 }
             }
         }
-        auto verifier_rows = lm_gemm->beginVerifierDecodeEquivalentScope(original_rows);
         std::optional<VerifierProjectionBundleBinding> operation;
         if (materialized && params_.serial_equivalent_partition_width == 0)
             operation = VerifierProjectionBundleBinding::bind(

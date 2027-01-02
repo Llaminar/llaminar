@@ -796,10 +796,13 @@ class ReceiptCacheAndSinglePassHandoffTest(unittest.TestCase):
                 self.assertEqual(identities_seen[0], identities_seen[3])
 
                 # 5. Invalid header misses manifest and fails preprocessing closed.
+                # ThreadPoolExecutor.map cancels pending futures once the first failing target raises,
+                # so 1 or 2 targets may enter run() depending on thread scheduling.
                 hdr.write_text("#error broken\n", encoding="utf-8")
                 with self.assertRaisesRegex(guard.SpillGuardError, "device input preprocessing failed"):
                     guard.compile_hip(command, output)
-                self.assertEqual(len(preprocess_calls), 2)
+                self.assertGreaterEqual(len(preprocess_calls), 1)
+                self.assertLessEqual(len(preprocess_calls), 2)
 
                 # 6. Compiler change (size/mtime) misses manifest even with valid header restored.
                 preprocess_calls.clear()

@@ -36,7 +36,7 @@ namespace llaminar2::deepseek4::cuda::held_panel
             float sum[256];       ///< Reduction of a norm, before the products.
             float part[2][kRows]; ///< Sums over both halves of the inputs.
         };
-        unsigned peak[41];
+        unsigned peak[65];
 
         /** @return Place for a row of 1024 FP32 values. Panels with K = 1024 use only the first two input rows. */
         __device__ __forceinline__ float (&row())[1024] { return *reinterpret_cast<float (*)[1024]>(input[4]); }
@@ -57,6 +57,15 @@ namespace llaminar2::deepseek4::cuda::held_panel
             closeGroup();
             awaitAllBut<InFlight - 1u>();
         }
+    }
+    /** @brief Non-blocking panel preload for K=1024: issues all cp.async rows in 1 group with zero in-loop stalls. */
+    __device__ __forceinline__ void holdAsync(const std::uint8_t *codes, unsigned rows, Panel &s)
+    {
+        const unsigned piece = thread() & 63u;
+#pragma unroll 1
+        for (unsigned row = thread() >> 6; row < rows; row += 4u)
+            copy16(s.code[0] + place(row, piece), codes + std::size_t(row) * kRowBytes + piece * 16u);
+        closeGroup();
     }
     /**
      * @return Biased exponent of the weight block that multiplies inputs 16t .. 16t + 15 of this thread. Request it before the row exists.
