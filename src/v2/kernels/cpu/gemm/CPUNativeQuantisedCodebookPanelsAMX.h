@@ -218,6 +218,19 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
 #endif
     }
 
+    /** @brief True when AMX-BF16 hardware + OS tile state are active for tiled BF16 attention kernels. */
+    [[nodiscard]] inline bool canUseAMXBF16(ISALevel isa) noexcept
+    {
+#if LLAMINAR_COMPILED_WITH_AMX
+        return isa >= ISALevel::AVX512 &&
+               cpuAMXEnabled() &&
+               cpu_amx_bf16_ready();
+#else
+        (void)isa;
+        return false;
+#endif
+    }
+
     /**
      * @brief Minimum row count where AMX-INT8 outperforms direct AVX-512 VNNI.
      *
@@ -465,8 +478,43 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
     // Persistent Worker Tile-Config Guard & Pre-Packed A_amx Input View
     // =========================================================================
 
+    enum class AMXCfgKind : uint8_t
+    {
+        None = 0,
+        SingleScale = 1,
+        DualScale = 2,
+        AttnFull16x64 = 3,
+        AttnInt8Block32 = 4,
+        External = 5,
+    };
+
+    struct ThreadAMXTileState
+    {
+        int region_depth = 0;
+        AMXCfgKind active_kind = AMXCfgKind::None;
+        uint8_t active_rows = 0;
+    };
+
+    [[nodiscard]] inline ThreadAMXTileState &threadAMXState() noexcept
+    {
+        thread_local ThreadAMXTileState st{};
+        return st;
+    }
+
     void enterAMXWorkerRegion() noexcept;
     void leaveAMXWorkerRegion() noexcept;
+
+    [[nodiscard]] inline bool inAMXWorkerRegion() noexcept
+    {
+        return threadAMXState().region_depth > 0;
+    }
+
+    inline void notifyExternalAMXTileUse() noexcept
+    {
+        auto &st = threadAMXState();
+        st.active_kind = AMXCfgKind::External;
+        st.active_rows = 0;
+    }
 
     /**
      * @brief RAII scope hoisting `ldtilecfg` caching and `_tile_release()` out of per-chunk calls.

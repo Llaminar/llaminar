@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "kernels/cpu/attention/CPUDeepSelectTopK.h"
 #include "kernels/cpu/gemm/CPUSerialColumnDot.h"
 #include "kernels/deepseek4/DeepSeekV4KVFormat.h"
 #include "kernels/deepseek4/DeepSeekV4Kernels.h"
@@ -237,6 +238,83 @@ inline void decode(ISALevel isa, const PackedKVEntryFormat &format, const std::u
     }
     (void)isa;
     for (; c < format.ropeDim; ++c) tail[c] = qat::decodeBF16(static_cast<std::uint16_t>(rope[2 * c] | (rope[2 * c + 1] << 8)));
+}
+
+/**
+ * @brief Losslessly decode one packed DSv4 KV record (`FP8 E4M3 nope * UE8M0 + BF16 rope`) directly into BF16.
+ * @details Every FP8 E4M3 value has <= 3 mantissa bits scaled by an exact power of 2, so RNE BF16 (7 mantissa bits)
+ *          is 100% lossless and copies the trailing BF16 rope channels directly via `memcpy`.
+ */
+inline void decodeToBF16(ISALevel isa, const PackedKVEntryFormat &format, const std::uint8_t *entry, std::uint16_t *out) noexcept
+{
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (isa >= ISALevel::AVX512)
+    {
+        const auto scaleOf = [&](int block) { return qat::exp2i(static_cast<int>(entry[format.scaleOffset() + block]) - 127); };
+        const __m512i bias = _mm512_set1_epi32(120 << 23);
+        const __m512 grid = _mm512_set1_ps(0.001953125f);
+        const __m512i mask7f = _mm512_set1_epi32(0x7f);
+        const __m512i mask80 = _mm512_set1_epi32(0x80);
+        const __m512i eight = _mm512_set1_epi32(8);
+        const __m512i rne_bias = _mm512_set1_epi32(0x7FFF);
+        const __m512i one = _mm512_set1_epi32(1);
+        for (int b = 0; b < format.scaleCount(); ++b)
+        {
+            const __m512 scale = _mm512_set1_ps(scaleOf(b));
+            for (int i = b * kFP8BlockSize; i < (b + 1) * kFP8BlockSize; i += 16)
+            {
+                const __m512i code = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(entry + i)));
+                const __m512i low = _mm512_and_si512(code, mask7f);
+                const __m512 normal = _mm512_castsi512_ps(_mm512_add_epi32(_mm512_slli_epi32(low, 20), bias));
+                const __m512 magnitude = _mm512_mask_mul_ps(normal, _mm512_cmplt_epi32_mask(low, eight), _mm512_cvtepi32_ps(low), grid);
+                const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(code, mask80), 24);
+                const __m512 value = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(magnitude), sign)), scale);
+                const __m512i u = _mm512_castps_si512(value);
+                const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(rne_bias, _mm512_and_si512(_mm512_srli_epi32(u, 16), one))), 16);
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), _mm512_cvtepi32_epi16(rounded));
+            }
+        }
+    }
+    else
+#endif
+    {
+        alignas(64) float tmp[kMaxHeadDim];
+        decode(isa, format, entry, tmp);
+        for (int i = 0; i < format.nopeDim(); ++i)
+        {
+            std::uint32_t u = qat::bitsOf(tmp[i]);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            out[i] = static_cast<std::uint16_t>(u >> 16);
+        }
+    }
+    if (format.ropeDim > 0)
+        std::memcpy(out + format.nopeDim(), entry + format.ropeOffset(), static_cast<std::size_t>(format.ropeDim) * sizeof(std::uint16_t));
+}
+
+/** @brief Round one FP32 vector `[dim]` to BF16 (exact RNE). */
+inline void encodeFP32ToBF16Row(ISALevel isa, const float *src, int dim, std::uint16_t *dst) noexcept
+{
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (isa >= ISALevel::AVX512)
+    {
+        const __m512i rne_bias = _mm512_set1_epi32(0x7FFF);
+        const __m512i one = _mm512_set1_epi32(1);
+        for (; i + 16 <= dim; i += 16)
+        {
+            const __m512i u = _mm512_castps_si512(_mm512_loadu_ps(src + i));
+            const __m512i r = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(rne_bias, _mm512_and_si512(_mm512_srli_epi32(u, 16), one))), 16);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm512_cvtepi32_epi16(r));
+        }
+    }
+#endif
+    (void)isa;
+    for (; i < dim; ++i)
+    {
+        std::uint32_t u = qat::bitsOf(src[i]);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        dst[i] = static_cast<std::uint16_t>(u >> 16);
+    }
 }
 
 /**
@@ -776,20 +854,6 @@ inline void attend(ISALevel isa, const float *query, const float *sinks, int hea
  */
 inline void selectBest(const float *scores, int visible, int topK, std::int32_t *selected)
 {
-    const int keep = std::min(topK, visible);
-    std::iota(selected, selected + keep, 0);
-    std::fill(selected + keep, selected + topK, -1);
-    if (visible <= keep) return;
-    // The root of the heap is the worst selected block. Later blocks lose a tie, so only a higher score replaces it.
-    const auto better = [scores](std::int32_t a, std::int32_t b) { return scores[a] > scores[b] || (scores[a] == scores[b] && a < b); };
-    std::make_heap(selected, selected + keep, better);
-    for (int block = keep; block < visible; ++block)
-        if (scores[block] > scores[selected[0]])
-        {
-            std::pop_heap(selected, selected + keep, better);
-            selected[keep - 1] = block;
-            std::push_heap(selected, selected + keep, better);
-        }
-    std::sort(selected, selected + keep);
+    llaminar2::cpu::tiled_attention::deepSelectTopK(activeISALevel(), scores, visible, topK, selected);
 }
 } // namespace llaminar2::deepseek4::cpu_keys

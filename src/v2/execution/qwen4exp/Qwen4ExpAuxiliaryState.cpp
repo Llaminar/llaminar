@@ -427,6 +427,12 @@ void Qwen4ExpAuxiliaryState::importBlock(CacheAuxiliaryBlockRange range,CacheAux
                 firstBlock,blockCount,stream);
         }
 #endif
+        if(params_.device.is_cpu()) {
+            qwen4exp::cpuQwenSparseQuantizePoolsRange(
+                pointer<const float>(e.pooledKeys),
+                pointer<qwen4exp::QwenSparsePoolQ8Record>(*e.pooledKeysQ8),
+                firstBlock,blockCount);
+        }
     }
     publish(stream);
 }

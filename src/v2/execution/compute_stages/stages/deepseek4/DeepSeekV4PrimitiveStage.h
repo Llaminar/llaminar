@@ -168,6 +168,7 @@ public:
         std::optional<IntInput> tokens;     ///< Vision: chunk token ids (image spans widen the window).
         deepseek4::ImageSentinelIds imageIds{};
         bool poolInPages = false;           ///< As in CompressorPool.
+        deepseek4::DeepSeekV4AttentionArithmetic arithmetic = deepseek4::DeepSeekV4AttentionArithmetic::FixedFP32;
     };
     /**
      * @brief Publish the forward's real rows to the canonical cache sequence frontier (GPU).

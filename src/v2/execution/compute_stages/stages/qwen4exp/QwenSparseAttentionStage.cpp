@@ -449,7 +449,7 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .observations=a.observations ? pointer<qwen4exp::QwenSparseAttentionObservation>(*a.observations,Access::Output) : nullptr,
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
                 .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.gqa_group_size=a.gqaGroupSize,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
-                .terminal_row_only=a.terminalRowOnly},stream);
+                .terminal_row_only=a.terminalRowOnly,.cpu_tiled_prefill=a.cpuTiledPrefill},stream);
             if (device().is_cpu() && omp_get_thread_num() == 0)
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
         },
@@ -663,6 +663,7 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
         mix(static_cast<uint64_t>(attention->keyRotarySource));
         mix(reinterpret_cast<std::uintptr_t>(attention->kvRotation));
         mix(static_cast<uint64_t>(attention->terminalRowOnly));
+        if(attention->cpuTiledPrefill)mix(1ULL);
         for(const auto& weight:weights_){mix(reinterpret_cast<std::uintptr_t>(weight.tensor));mix(weight.elements);}
     }
     if(retained) {

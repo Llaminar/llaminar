@@ -2483,6 +2483,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
     kernels/qwen4exp/QwenSparseAttention.cpp
     kernels/cpu/attention/CPUQwenSparseAttention.cpp
+    kernels/cpu/attention/CPUTiledAttentionAMX.cpp
     tensors/PreparedCPUWeightTensor.cpp
     tensors/TensorBase.cpp
     tensors/FP32Tensor.cpp

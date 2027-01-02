@@ -5,6 +5,7 @@
  *        hot-path heap allocations and hit-first SSD MoE expert streaming.
  */
 #include "CPUNemoChonkMegakernels.h"
+#include "CPUNemoChonkMQADSAAttention.h"
 #include "../../../execution/moe/CpuRoutedExpertStorageCache.h"
 #include "../../../tensors/BlockStructures.h"
 #include "../../../tensors/MXFP4Format.h"
@@ -3112,12 +3113,7 @@ namespace llaminar2::cpu::nemochonk
         const int q_dim = qh * hd;
 
         BumpScratch scratch(inv.scratch, inv.scratch_bytes);
-        struct MQARowMeta
-        {
-            const MQARequest *req = nullptr;
-            int pos = 0;
-            int causal_len = 0;
-        };
+        using detail_mqadsa::MQARowMeta;
         MQARowMeta *row_meta = scratch.alloc<MQARowMeta>(static_cast<std::size_t>(M));
         for (int t = 0; t < M; ++t)
             row_meta[t] = MQARowMeta{};
@@ -3277,8 +3273,6 @@ namespace llaminar2::cpu::nemochonk
                     ? nullptr
                     : static_cast<const CPUNativeQuantisedPackedWeights *>(inv.wo.floating_data);
             float *wo_out = inv.mixer_out;
-            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
-            const int total_th = M * qh;
             std::atomic<bool> team_failed{false};
 
             auto run_mqa_team = [&]() {
@@ -3428,97 +3422,12 @@ namespace llaminar2::cpu::nemochonk
                         }
                         matmulRows(cur, inv.idx_proj, idx_w, M, inv.verifier_serial_mode, scratch, false,
                                    1.0f / std::sqrt(static_cast<float>(inv.idx_heads * inv.idx_dim)));
-                        #pragma omp for schedule(dynamic, 1)
-                        for (int t = 0; t < M; ++t)
-                        {
-                            const auto &rm = row_meta[t];
-                            if (!rm.req || rm.causal_len <= inv.idx_top_k)
-                                continue;
-                            const int causal_len = rm.causal_len;
-                            std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(causal_len));
-                            const float *iq_t = idx_q + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_heads) * static_cast<std::size_t>(inv.idx_dim);
-                            const float *iw_t = idx_w + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_heads);
-                            for (int ik = 0; ik < causal_len; ++ik)
-                            {
-                                const auto *ik_vec = reinterpret_cast<const float *>(rm.req->index(ik));
-                                float sc = 0.0f;
-                                for (int h = 0; h < inv.idx_heads; ++h)
-                                {
-                                    const float dot = dot16LaneFP32(iq_t + h * inv.idx_dim, ik_vec, inv.idx_dim);
-                                    sc += (dot > 0.0f ? dot : 0.0f) * iw_t[h];
-                                }
-                                scored[static_cast<std::size_t>(ik)] = {sc, ik};
-                            }
-                            std::partial_sort(scored.begin(), scored.begin() + inv.idx_top_k, scored.end(),
-                                              [](const auto &a, const auto &b) {
-                                                  return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
-                                              });
-                            int *sel_t = selected_all + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_top_k);
-                            for (int i = 0; i < inv.idx_top_k; ++i)
-                                sel_t[i] = scored[static_cast<std::size_t>(i)].second;
-                            std::sort(sel_t, sel_t + inv.idx_top_k);
-                        }
+                        detail_mqadsa::runDSAIndexerInTeam(
+                            inv, row_meta, M, idx_q, idx_w, selected_all, dot16LaneFP32);
                     }
 
-                    thread_local std::vector<float> tl_logits;
-                    #pragma omp for schedule(dynamic, 1)
-                    for (int th = 0; th < total_th; ++th)
-                    {
-                        const int t = th / qh;
-                        const int h = th % qh;
-                        const auto &rm = row_meta[t];
-                        float *oh_vec = attn_out + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
-                        if (!rm.req)
-                        {
-                            std::memset(oh_vec, 0, static_cast<std::size_t>(hd) * sizeof(float));
-                            continue;
-                        }
-                        const int causal_len = rm.causal_len;
-                        const bool row_sparse = use_sparse && (causal_len > inv.idx_top_k);
-                        const int n_attend = row_sparse ? inv.idx_top_k : causal_len;
-                        const int *sel_t = row_sparse ? (selected_all + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_top_k)) : nullptr;
-                        if (tl_logits.size() < static_cast<std::size_t>(n_attend))
-                            tl_logits.resize(static_cast<std::size_t>(n_attend));
-
-                        const float *qh_vec = Q + (static_cast<std::size_t>(t) * static_cast<std::size_t>(qh) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(hd);
-                        float max_v = -std::numeric_limits<float>::infinity();
-                        for (int i = 0; i < n_attend; ++i)
-                        {
-                            const int ik = row_sparse ? sel_t[i] : i;
-                            const auto *kv_k = reinterpret_cast<const float *>(rm.req->key(ik));
-                            const float s = dot16LaneFP32(qh_vec, kv_k, hd) * attn_scale;
-                            tl_logits[static_cast<std::size_t>(i)] = s;
-                            if (s > max_v)
-                                max_v = s;
-                        }
-                        double sum_e = 0.0;
-                        for (int i = 0; i < n_attend; ++i)
-                        {
-                            const float e = std::exp(tl_logits[static_cast<std::size_t>(i)] - max_v);
-                            tl_logits[static_cast<std::size_t>(i)] = e;
-                            sum_e += e;
-                        }
-                        const float inv_sum = 1.0f / static_cast<float>(sum_e);
-                        std::memset(oh_vec, 0, static_cast<std::size_t>(hd) * sizeof(float));
-                        for (int i = 0; i < n_attend; ++i)
-                        {
-                            const float w = tl_logits[static_cast<std::size_t>(i)] * inv_sum;
-                            const int ik = row_sparse ? sel_t[i] : i;
-                            const auto *kv_v = reinterpret_cast<const float *>(rm.req->value(ik));
-                            int d = 0;
-#if defined(__AVX512F__)
-                            const __m512 vw = _mm512_set1_ps(w);
-                            for (; d + 16 <= hd; d += 16)
-                                _mm512_storeu_ps(oh_vec + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(kv_v + d), _mm512_loadu_ps(oh_vec + d)));
-#elif defined(__AVX2__) && defined(__FMA__)
-                            const __m256 vw = _mm256_set1_ps(w);
-                            for (; d + 8 <= hd; d += 8)
-                                _mm256_storeu_ps(oh_vec + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(kv_v + d), _mm256_loadu_ps(oh_vec + d)));
-#endif
-                            for (; d < hd; ++d)
-                                oh_vec[d] = std::fma(w, kv_v[d], oh_vec[d]);
-                        }
-                    }
+                    detail_mqadsa::runMQADSAAttentionInTeam(
+                        inv, row_meta, M, Q, selected_all, use_sparse, attn_out, dot16LaneFP32);
 
                     if (can_fuse_team)
                     {
@@ -3608,106 +3517,16 @@ namespace llaminar2::cpu::nemochonk
                        1.0f / std::sqrt(static_cast<float>(inv.idx_heads * inv.idx_dim)));
 
             selected_all = scratch.alloc<int>(static_cast<std::size_t>(M) * static_cast<std::size_t>(inv.idx_top_k));
-            auto do_idx = [&]() {
-                #pragma omp for schedule(dynamic, 1)
-                for (int t = 0; t < M; ++t)
-                {
-                    const auto &rm = row_meta[t];
-                    if (!rm.req || rm.causal_len <= inv.idx_top_k)
-                        continue;
-                    const int causal_len = rm.causal_len;
-                    std::vector<std::pair<float, int>> scored(static_cast<std::size_t>(causal_len));
-                    const float *iq_t = idx_q + static_cast<std::size_t>(t) * inv.idx_heads * inv.idx_dim;
-                    const float *iw_t = idx_w + static_cast<std::size_t>(t) * inv.idx_heads;
-                    for (int ik = 0; ik < causal_len; ++ik)
-                    {
-                        const auto *ik_vec = reinterpret_cast<const float *>(rm.req->index(ik));
-                        float sc = 0.0f;
-                        for (int h = 0; h < inv.idx_heads; ++h)
-                        {
-                            const float dot = dot16LaneFP32(iq_t + h * inv.idx_dim, ik_vec, inv.idx_dim);
-                            sc += (dot > 0.0f ? dot : 0.0f) * iw_t[h];
-                        }
-                        scored[static_cast<std::size_t>(ik)] = {sc, ik};
-                    }
-                    std::partial_sort(scored.begin(), scored.begin() + inv.idx_top_k, scored.end(),
-                                      [](const auto &a, const auto &b) {
-                                          return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
-                                      });
-                    int *sel_t = selected_all + static_cast<std::size_t>(t) * static_cast<std::size_t>(inv.idx_top_k);
-                    for (int i = 0; i < inv.idx_top_k; ++i)
-                        sel_t[i] = scored[static_cast<std::size_t>(i)].second;
-                    std::sort(sel_t, sel_t + inv.idx_top_k);
-                }
-            };
-            OMP_WORKSHARE_REGION(do_idx);
         }
 
         float *attn_out = scratch.alloc<float>(static_cast<std::size_t>(M) * static_cast<std::size_t>(q_dim));
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        const int total_th = M * qh;
-        auto do_attn = [&]() {
-            thread_local std::vector<float> tl_logits;
-            #pragma omp for schedule(dynamic, 1)
-            for (int th = 0; th < total_th; ++th)
-            {
-                const int t = th / qh;
-                const int h = th % qh;
-                const auto &rm = row_meta[t];
-                float *oh_vec = attn_out + (static_cast<std::size_t>(t) * qh + h) * hd;
-                if (!rm.req)
-                {
-                    std::memset(oh_vec, 0, static_cast<std::size_t>(hd) * sizeof(float));
-                    continue;
-                }
-                const int causal_len = rm.causal_len;
-                const bool row_sparse = use_sparse && (causal_len > inv.idx_top_k);
-                const int n_attend = row_sparse ? inv.idx_top_k : causal_len;
-                const int *sel_t = row_sparse ? (selected_all + static_cast<std::size_t>(t) * inv.idx_top_k) : nullptr;
-                if (tl_logits.size() < static_cast<std::size_t>(n_attend))
-                    tl_logits.resize(static_cast<std::size_t>(n_attend));
-
-                const float *qh_vec = Q + (static_cast<std::size_t>(t) * qh + h) * hd;
-                float max_v = -std::numeric_limits<float>::infinity();
-                for (int i = 0; i < n_attend; ++i)
-                {
-                    const int ik = row_sparse ? sel_t[i] : i;
-                    const auto *kv_k = reinterpret_cast<const float *>(rm.req->key(ik));
-                    const float s = dot16LaneFP32(qh_vec, kv_k, hd) * attn_scale;
-                    tl_logits[static_cast<std::size_t>(i)] = s;
-                    if (s > max_v)
-                        max_v = s;
-                }
-                double sum_e = 0.0;
-                for (int i = 0; i < n_attend; ++i)
-                {
-                    const float e = std::exp(tl_logits[static_cast<std::size_t>(i)] - max_v);
-                    tl_logits[static_cast<std::size_t>(i)] = e;
-                    sum_e += e;
-                }
-                const float inv_sum = 1.0f / static_cast<float>(sum_e);
-                std::memset(oh_vec, 0, static_cast<std::size_t>(hd) * sizeof(float));
-                for (int i = 0; i < n_attend; ++i)
-                {
-                    const float w = tl_logits[static_cast<std::size_t>(i)] * inv_sum;
-                    const int ik = row_sparse ? sel_t[i] : i;
-                    const auto *kv_v = reinterpret_cast<const float *>(rm.req->value(ik));
-                    int d = 0;
-#if defined(__AVX512F__)
-                    const __m512 vw = _mm512_set1_ps(w);
-                    for (; d + 16 <= hd; d += 16)
-                        _mm512_storeu_ps(oh_vec + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(kv_v + d), _mm512_loadu_ps(oh_vec + d)));
-#elif defined(__AVX2__) && defined(__FMA__)
-                    const __m256 vw = _mm256_set1_ps(w);
-                    for (; d + 8 <= hd; d += 8)
-                        _mm256_storeu_ps(oh_vec + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(kv_v + d), _mm256_loadu_ps(oh_vec + d)));
-#endif
-                    for (; d < hd; ++d)
-                        oh_vec[d] = std::fma(w, kv_v[d], oh_vec[d]);
-                }
-            }
+        auto do_idx_and_attn = [&]() {
+            llaminar2::cpu::native_quantised::codebook_panels_amx::AMXWorkerRegionGuard amx_guard;
+            if (use_sparse)
+                detail_mqadsa::runDSAIndexerInTeam(inv, row_meta, M, idx_q, idx_w, selected_all, dot16LaneFP32);
+            detail_mqadsa::runMQADSAAttentionInTeam(inv, row_meta, M, Q, selected_all, use_sparse, attn_out, dot16LaneFP32);
         };
-        OMP_WORKSHARE_REGION(do_attn);
+        OMP_WORKSHARE_REGION(do_idx_and_attn);
 
         matmulRows(attn_out, inv.wo, inv.mixer_out, M, inv.verifier_serial_mode, scratch);
     }

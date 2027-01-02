@@ -78,25 +78,8 @@ namespace llaminar2::cpu::native_quantised::codebook_panels_amx
         };
         static_assert(sizeof(AMXTileCfg) == 64);
 
-        enum class AMXCfgKind : uint8_t
-        {
-            None = 0,
-            SingleScale = 1,
-            DualScale = 2,
-        };
-
-        struct ThreadAMXTileState
-        {
-            int region_depth = 0;
-            AMXCfgKind active_kind = AMXCfgKind::None;
-            uint8_t active_rows = 0;
-        };
-
-        inline ThreadAMXTileState &threadAMXState() noexcept
-        {
-            thread_local ThreadAMXTileState st{};
-            return st;
-        }
+        // AMXCfgKind, ThreadAMXTileState, and threadAMXState() live inline in the header so
+        // AMX codebook GEMM and AMX tiled attention share one cached ldtilecfg state per thread.
 
         /** @brief Configure TMUL tiles only when `(kind, mr)` differs from the thread's live config. */
         inline void ensureAMXTileConfig(AMXCfgKind kind, int m_tile) noexcept

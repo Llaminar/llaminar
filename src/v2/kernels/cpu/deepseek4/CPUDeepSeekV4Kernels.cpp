@@ -12,6 +12,9 @@
  * only heap use is the indexer's per-row (visible blocks) score vector.
  */
 #include "kernels/cpu/attention/CPUPagedRows.h"
+#include "kernels/cpu/attention/CPUTiledAttentionAMX.h"
+#include "kernels/cpu/attention/CPUTiledAttentionConfig.h"
+#include "kernels/cpu/attention/CPUTiledAttentionSIMD.h"
 #include "../../deepseek4/DeepSeekV4Kernels.h"
 #include "../../deepseek4/DeepSeekV4DSparkKernels.h"
 #include "../../deepseek4/DeepSeekV4Math.h"
@@ -21,6 +24,7 @@
 #include "../../deepseek4/DeepSeekV4VerifierSparseAttention.h"
 #include "../gemm/CPUSerialColumnDot.h"
 #include "CPUPackedKeys.h"
+#include "CPUDeepSeekV4TiledAttention.h"
 #include "CPUResidualStreams.h"
 #include "../../../utils/OpenMPUtils.h"
 
@@ -753,6 +757,398 @@ struct IndexSelection
     std::int32_t *selected; ///< [rows, topK].
 };
 
+/** @brief Unpack 16 MXFP4 bytes (32 E2M1 nibbles) into 32 exact signed int8 (`2*e2m1 in [-12,12]`). */
+inline void unpackMXFP4Block32I8(const std::uint8_t *src16, std::int8_t *dst32) noexcept
+{
+    alignas(16) static constexpr std::int8_t kLut[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12,
+    };
+#if defined(__AVX2__) || defined(__AVX512F__)
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i *>(kLut));
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src16));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo_v = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
+    const __m128i hi_v = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst32 + 0), _mm_unpacklo_epi8(lo_v, hi_v));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst32 + 16), _mm_unpackhi_epi8(lo_v, hi_v));
+#else
+    for (int j = 0; j < 16; ++j)
+    {
+        const std::uint8_t pair = src16[j];
+        dst32[2 * j + 0] = kLut[pair & 0xFu];
+        dst32[2 * j + 1] = kLut[pair >> 4];
+    }
+#endif
+}
+
+/** @brief Unpack 16 MXFP4 bytes (32 E2M1 nibbles) into 32 unsigned-shifted bytes (`2*e2m1 + 12 in [0,24]`). */
+inline void unpackMXFP4Block32U8Plus12(const std::uint8_t *src16, std::uint8_t *dst32) noexcept
+{
+    alignas(16) static constexpr std::uint8_t kLut[16] = {
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0,
+    };
+#if defined(__AVX2__) || defined(__AVX512F__)
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i *>(kLut));
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src16));
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i lo_v = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask));
+    const __m128i hi_v = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst32 + 0), _mm_unpacklo_epi8(lo_v, hi_v));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst32 + 16), _mm_unpackhi_epi8(lo_v, hi_v));
+#else
+    for (int j = 0; j < 16; ++j)
+    {
+        const std::uint8_t pair = src16[j];
+        dst32[2 * j + 0] = kLut[pair & 0xFu];
+        dst32[2 * j + 1] = kLut[pair >> 4];
+    }
+#endif
+}
+
+/**
+ * @brief 0-ULP exact 3-ISA INT8 block-32 indexer (`AMX TDPBSSD` / `AVX-512 VNNI` / `AVX2 vpmaddubsw`)
+ *        fused with single-team `DeepSelectTopK`.
+ * @return True if all query blocks satisfied the exact FP4-QAT integer contract and execution completed;
+ *         false to fall back to the FP32 `IndexTile` scorer (e.g. non-FP4-QAT synthetic test queries).
+ */
+template <class Visible, class Entry>
+bool selectIndexBlocksExactINT8(ISALevel isa, const IndexSelection &a, int most, Visible visible, Entry entry)
+{
+    using namespace llaminar2::cpu::tiled_attention;
+    const int dim = a.format.headDim;
+    if (a.format.fp8() || a.rows <= 0 || a.heads <= 0 || dim <= 0 || (dim % kFP4BlockSize) != 0 ||
+        dim > kMaxHeadDim || most <= 0)
+        return false;
+    const bool use_amx = amx::availableINT8(isa);
+    if (!use_amx && isa < ISALevel::AVX2)
+        return false;
+
+    const int n_blocks = dim / kFP4BlockSize;
+    const auto caches = detectedAttentionCaches();
+    const auto plan = computeAttentionCacheTilingPlan(dim, /*use_bf16=*/false, caches);
+    const int k_bk = std::clamp(plan.bk_int8, 32, 64);
+    const int amx_m_cap = (caches.l2_bytes >= 1024u * 1024u) ? 256 : 128;
+    const int target_m_slab = use_amx ? amx_m_cap : 64;
+    const int max_rows_slab = std::max(1, target_m_slab / a.heads);
+    const int rows_per_slab = std::max(1, std::min(a.rows, max_rows_slab));
+    const int num_row_slabs = (a.rows + rows_per_slab - 1) / rows_per_slab;
+    const int num_key_chunks = (most + k_bk - 1) / k_bk;
+    const int scale_off = a.format.scaleOffset();
+    const auto scoresOf = [&](int row) { return a.scores + static_cast<std::size_t>(row) * a.stride; };
+    const int workers = cpu_tiled::tiledWorkerCount();
+
+    auto quantizeQueryRange = [&](int r0, int nr,
+                                  std::vector<std::int8_t> &q_i8_buf,
+                                  std::vector<int> &q_basis_buf,
+                                  std::vector<std::int32_t> &q_sum_buf) noexcept -> bool {
+        const int m_slab = nr * a.heads;
+        q_i8_buf.resize(static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(m_slab) * 32u);
+        q_basis_buf.resize(static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(m_slab));
+        if (!use_amx)
+            q_sum_buf.resize(static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(m_slab));
+        for (int ml = 0; ml < m_slab; ++ml)
+        {
+            const int m_global = r0 * a.heads + ml;
+            const float *q_head = a.query + static_cast<std::size_t>(m_global) * static_cast<std::size_t>(dim);
+            for (int b = 0; b < n_blocks; ++b)
+            {
+                const float *q_blk = q_head + b * kFP4BlockSize;
+                int max_class = 0;
+                for (int i = 0; i < kFP4BlockSize; ++i)
+                    max_class = std::max(max_class, qat::indexerExponentClass(q_blk[i]));
+                const int basis = qat::indexerQueryBasis(max_class);
+                const std::size_t bm = static_cast<std::size_t>(b) * static_cast<std::size_t>(m_slab) + static_cast<std::size_t>(ml);
+                q_basis_buf[bm] = basis;
+                std::int8_t *dst_q = q_i8_buf.data() + bm * 32u;
+                std::int32_t sum_i = 0;
+                for (int i = 0; i < kFP4BlockSize; ++i)
+                {
+                    int qi = 0;
+                    if (!qat::indexerQueryInteger(q_blk[i], basis, qi))
+                        return false;
+                    dst_q[i] = static_cast<std::int8_t>(qi);
+                    sum_i += qi;
+                }
+                if (!use_amx)
+                    q_sum_buf[bm] = sum_i;
+            }
+        }
+        return true;
+    };
+
+    auto scoreChunkINT8 = [&](int r0, int nr, int kb, int bk,
+                              const std::int8_t *q_i8_ptr,
+                              const int *q_basis_ptr,
+                              const std::int32_t *q_sum_ptr,
+                              std::vector<std::int8_t> &a_slab_pad,
+                              std::vector<std::int32_t> &c_i32,
+                              std::vector<float> &dot_buf,
+                              std::int8_t *key_i8,
+                              std::uint8_t *key_u8,
+                              std::int8_t *b_vnni,
+                              float *key_scale,
+                              float *row_score,
+                              const std::uint8_t **entries) noexcept {
+        const int m_slab = nr * a.heads;
+        for (int k = 0; k < bk; ++k)
+            entries[k] = entry(kb + k);
+
+        std::memset(dot_buf.data(), 0, static_cast<std::size_t>(m_slab) * static_cast<std::size_t>(bk) * sizeof(float));
+
+        for (int b = 0; b < n_blocks; ++b)
+        {
+            const int nib_off = b * (kFP4BlockSize / 2);
+            const std::size_t b_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(m_slab);
+            if (use_amx)
+            {
+                for (int k = 0; k < bk; ++k)
+                {
+                    unpackMXFP4Block32I8(entries[k] + nib_off, key_i8 + k * 32);
+                    key_scale[k] = qat::exp2i(static_cast<int>(entries[k][scale_off + b]) - 127);
+                }
+                amx::packINT8KeysBlock32ToVNNI4AMX(key_i8, bk, 32, b_vnni);
+                const std::int8_t *a_ptr = q_i8_ptr + b_off * 32u;
+                if ((m_slab % 16) != 0)
+                {
+                    const int m_pad = ((m_slab + 15) / 16) * 16;
+                    if (a_slab_pad.size() < static_cast<std::size_t>(m_pad) * 32u)
+                        a_slab_pad.resize(static_cast<std::size_t>(m_pad) * 32u);
+                    std::memcpy(a_slab_pad.data(), a_ptr, static_cast<std::size_t>(m_slab) * 32u);
+                    std::memset(a_slab_pad.data() + static_cast<std::size_t>(m_slab) * 32u, 0,
+                                static_cast<std::size_t>(m_pad - m_slab) * 32u);
+                    a_ptr = a_slab_pad.data();
+                }
+                amx::gemmINT8Block32AMX(a_ptr, b_vnni, m_slab, bk, c_i32.data(), bk);
+            }
+            else
+            {
+                for (int k = 0; k < bk; ++k)
+                {
+                    unpackMXFP4Block32U8Plus12(entries[k] + nib_off, key_u8 + k * 32);
+                    key_scale[k] = qat::exp2i(static_cast<int>(entries[k][scale_off + b]) - 127);
+                }
+                llaminar2::cpu::tiled_attention::simd::gemmINT8Block32ExactSIMD(
+                    isa, q_i8_ptr + b_off * 32u, 32, q_sum_ptr + b_off, m_slab,
+                    key_u8, 32, bk, c_i32.data(), bk);
+            }
+
+            // Exact ascending-block fold: dot[m, k] = fmaRn(indexerBlockValue(C[m, k], basis), key_scale[k], dot[m, k]).
+            const int *basis_b = q_basis_ptr + b_off;
+            for (int m = 0; m < m_slab; ++m)
+            {
+                const int e = basis_b[m] - 151;
+                const int first_e = e < -126 ? -126 : e;
+                const float s1 = qat::exp2i(first_e);
+                const float s2 = qat::exp2i(e - first_e);
+                const std::int32_t *c_row = c_i32.data() + static_cast<std::size_t>(m) * static_cast<std::size_t>(bk);
+                float *d_row = dot_buf.data() + static_cast<std::size_t>(m) * static_cast<std::size_t>(bk);
+                int k = 0;
+#if defined(__AVX512F__)
+                if (isa >= ISALevel::AVX512)
+                {
+                    const __m512 vs1 = _mm512_set1_ps(s1);
+                    const __m512 vs2 = _mm512_set1_ps(s2);
+                    for (; k + 16 <= bk; k += 16)
+                    {
+                        const __m512 cf = _mm512_cvtepi32_ps(_mm512_loadu_si512(c_row + k));
+                        const __m512 blk = _mm512_mul_ps(_mm512_mul_ps(cf, vs1), vs2);
+                        const __m512 ksc = _mm512_loadu_ps(key_scale + k);
+                        _mm512_storeu_ps(d_row + k, _mm512_fmadd_ps(blk, ksc, _mm512_loadu_ps(d_row + k)));
+                    }
+                }
+                else
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                if (isa >= ISALevel::AVX2)
+                {
+                    const __m256 vs1 = _mm256_set1_ps(s1);
+                    const __m256 vs2 = _mm256_set1_ps(s2);
+                    for (; k + 8 <= bk; k += 8)
+                    {
+                        const __m256 cf = _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(c_row + k)));
+                        const __m256 blk = _mm256_mul_ps(_mm256_mul_ps(cf, vs1), vs2);
+                        const __m256 ksc = _mm256_loadu_ps(key_scale + k);
+                        _mm256_storeu_ps(d_row + k, _mm256_fmadd_ps(blk, ksc, _mm256_loadu_ps(d_row + k)));
+                    }
+                }
+#endif
+                for (; k < bk; ++k)
+                {
+                    const float blk = qat::mulRn(qat::mulRn(static_cast<float>(c_row[k]), s1), s2);
+                    d_row[k] = qat::fmaRn(blk, key_scale[k], d_row[k]);
+                }
+            }
+        }
+
+        // Exact ascending-head ReLU-weighted accumulation into a.scores[row, kb .. kb + vis_bk).
+        for (int rl = 0; rl < nr; ++rl)
+        {
+            const int row = r0 + rl;
+            const int vis_bk = std::min(bk, std::max(0, visible(row) - kb));
+            if (vis_bk <= 0)
+                continue;
+            std::memset(row_score, 0, static_cast<std::size_t>(vis_bk) * sizeof(float));
+            const float *w_row = a.weights + static_cast<std::size_t>(row) * static_cast<std::size_t>(a.heads);
+            for (int h = 0; h < a.heads; ++h)
+            {
+                const float w = qat::mulRn(w_row[h], a.weightScale);
+                const float *d_row = dot_buf.data() + static_cast<std::size_t>(rl * a.heads + h) * static_cast<std::size_t>(bk);
+                int k = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                if (isa >= ISALevel::AVX512)
+                {
+                    const __m512 vw = _mm512_set1_ps(w);
+                    for (; k + 16 <= vis_bk; k += 16)
+                    {
+                        const __m512 d = _mm512_loadu_ps(d_row + k);
+                        const __m512 r = cpu_keys::detail::relu(d);
+                        _mm512_storeu_ps(row_score + k, _mm512_fmadd_ps(r, vw, _mm512_loadu_ps(row_score + k)));
+                    }
+                }
+                else
+#endif
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+                if (isa >= ISALevel::AVX2)
+                {
+                    const __m256 vw = _mm256_set1_ps(w);
+                    for (; k + 8 <= vis_bk; k += 8)
+                    {
+                        const __m256 d = _mm256_loadu_ps(d_row + k);
+                        const __m256 r = cpu_keys::detail::relu(d);
+                        _mm256_storeu_ps(row_score + k, _mm256_fmadd_ps(r, vw, _mm256_loadu_ps(row_score + k)));
+                    }
+                }
+#endif
+                for (; k < vis_bk; ++k)
+                    row_score[k] = qat::fmaRn(qat::reluBits(d_row[k]), w, row_score[k]);
+            }
+            std::memcpy(scoresOf(row) + kb, row_score, static_cast<std::size_t>(vis_bk) * sizeof(float));
+        }
+    };
+
+    // Prefill path (num_row_slabs >= workers): each worker owns complete causal-folded row slabs
+    // with L1-hot thread-private query tiles (zero cross-thread stack sharing, zero inner barriers!).
+    if (num_row_slabs >= workers)
+    {
+        auto run_slabs = [&]() {
+            amx::AttentionAMXRegionGuard amx_guard;
+            const int max_m_slab = rows_per_slab * a.heads;
+            const int max_m_pad = ((max_m_slab + 15) / 16) * 16;
+            std::vector<std::int8_t> slab_q_i8;
+            std::vector<int> slab_q_basis;
+            std::vector<std::int32_t> slab_q_sum;
+            std::vector<std::int8_t> a_slab_pad(use_amx && (max_m_slab % 16 != 0) ? static_cast<std::size_t>(max_m_pad) * 32u : 0u, 0);
+            std::vector<std::int32_t> c_i32(static_cast<std::size_t>(max_m_slab) * static_cast<std::size_t>(k_bk));
+            std::vector<float> dot_buf(static_cast<std::size_t>(max_m_slab) * static_cast<std::size_t>(k_bk));
+            alignas(64) std::int8_t key_i8[64 * 32];
+            alignas(64) std::uint8_t key_u8[64 * 32];
+            alignas(64) std::int8_t b_vnni[4 * 512];
+            alignas(64) float key_scale[64];
+            alignas(64) float row_score[64];
+            const std::uint8_t *entries[64];
+            DeepSelectWorkspace ds_ws;
+
+#pragma omp for schedule(dynamic, 1)
+            for (int raw_slab = 0; raw_slab < num_row_slabs; ++raw_slab)
+            {
+                const int slab = foldCausalRow(raw_slab, num_row_slabs);
+                const int r0 = slab * rows_per_slab;
+                const int r1 = std::min(a.rows, r0 + rows_per_slab);
+                const int nr = r1 - r0;
+                int max_vis = 0;
+                for (int r = r0; r < r1; ++r)
+                    max_vis = std::max(max_vis, visible(r));
+
+                if (max_vis > 0)
+                {
+                    if (quantizeQueryRange(r0, nr, slab_q_i8, slab_q_basis, slab_q_sum))
+                    {
+                        for (int kb = 0; kb < max_vis; kb += k_bk)
+                        {
+                            const int bk = std::min(k_bk, max_vis - kb);
+                            scoreChunkINT8(r0, nr, kb, bk, slab_q_i8.data(), slab_q_basis.data(), slab_q_sum.data(),
+                                           a_slab_pad, c_i32, dot_buf, key_i8, key_u8, b_vnni, key_scale, row_score, entries);
+                        }
+                    }
+                    else
+                    {
+                        // Exact FP32 IndexTile fallback for non-FP4-QAT synthetic query rows in this slab.
+                        constexpr int tileKeys = cpu_keys::kTileKeys;
+                        cpu_keys::IndexTile tile;
+                        for (int r = r0; r < r1; ++r)
+                        {
+                            const int end = visible(r);
+                            const auto head = static_cast<std::size_t>(r) * a.heads;
+                            for (int first = 0; first < end; first += tileKeys)
+                            {
+                                const int count = std::min(tileKeys, end - first);
+                                const std::uint8_t *keys[tileKeys];
+                                for (int k = 0; k < count; ++k) keys[k] = entry(first + k);
+                                cpu_keys::gather(isa, a.format, keys, count, tile);
+                                cpu_keys::scores(isa, a.query + head * dim, a.weights + head, a.heads, a.weightScale,
+                                                 dim, tile, count, scoresOf(r) + first);
+                            }
+                        }
+                    }
+                }
+                for (int r = r0; r < r1; ++r)
+                {
+                    ds_ws.selectFromScores(isa, scoresOf(r), visible(r), a.topK,
+                                           a.selected + static_cast<std::size_t>(r) * static_cast<std::size_t>(a.topK));
+                }
+            }
+        };
+        OMP_WORKSHARE_REGION(run_slabs);
+        return true;
+    }
+
+    // Small-row / decode path (num_row_slabs < workers): quantize tiny `a.rows * a.heads` query bank
+    // before worksharing (deterministic & read-only inside both standalone and retained teams), then
+    // split key chunks across all workers writing disjoint slices of caller-shared `a.scores`.
+    std::vector<std::int8_t> small_q_i8;
+    std::vector<int> small_q_basis;
+    std::vector<std::int32_t> small_q_sum;
+    if (!quantizeQueryRange(0, a.rows, small_q_i8, small_q_basis, small_q_sum))
+        return false;
+
+    auto run_small = [&]() {
+        amx::AttentionAMXRegionGuard amx_guard;
+        const int m_tot = a.rows * a.heads;
+        const int m_pad = ((m_tot + 15) / 16) * 16;
+        std::vector<std::int8_t> a_slab_pad(use_amx && (m_tot % 16 != 0) ? static_cast<std::size_t>(m_pad) * 32u : 0u, 0);
+        std::vector<std::int32_t> c_i32(static_cast<std::size_t>(m_tot) * static_cast<std::size_t>(k_bk));
+        std::vector<float> dot_buf(static_cast<std::size_t>(m_tot) * static_cast<std::size_t>(k_bk));
+        alignas(64) std::int8_t key_i8[64 * 32];
+        alignas(64) std::uint8_t key_u8[64 * 32];
+        alignas(64) std::int8_t b_vnni[4 * 512];
+        alignas(64) float key_scale[64];
+        alignas(64) float row_score[64];
+        const std::uint8_t *entries[64];
+
+#pragma omp for schedule(static)
+        for (int kc = 0; kc < num_key_chunks; ++kc)
+        {
+            const int kb = kc * k_bk;
+            const int bk = std::min(k_bk, most - kb);
+            scoreChunkINT8(0, a.rows, kb, bk, small_q_i8.data(), small_q_basis.data(), small_q_sum.data(),
+                           a_slab_pad, c_i32, dot_buf, key_i8, key_u8, b_vnni, key_scale, row_score, entries);
+        }
+
+        DeepSelectWorkspace ds_ws;
+#pragma omp for schedule(static)
+        for (int raw = 0; raw < a.rows; ++raw)
+        {
+            const int row = foldCausalRow(raw, a.rows);
+            ds_ws.selectFromScores(isa, scoresOf(row), visible(row), a.topK,
+                                   a.selected + static_cast<std::size_t>(row) * static_cast<std::size_t>(a.topK));
+        }
+    };
+    OMP_WORKSHARE_REGION(run_small);
+    return true;
+}
+
 /**
  * @brief Score the visible blocks of every row and select the best ones.
  * @details With fewer rows than workers the blocks of a row are shared among them, because one decode row would otherwise
@@ -766,6 +1162,10 @@ void selectIndexBlocks(const IndexSelection &a, Visible visible, Entry entry)
     constexpr int tileKeys = cpu_keys::kTileKeys;
     const auto isa = activeISALevel();
     const int dim = a.format.headDim;
+    int most = 0;
+    for (int row = 0; row < a.rows; ++row) most = std::max(most, visible(row));
+    if (selectIndexBlocksExactINT8(isa, a, most, visible, entry))
+        return;
     const auto scoresOf = [&](int row) { return a.scores + static_cast<std::size_t>(row) * a.stride; };
     const auto score = [&](int row, int firstBlock, int endBlock) {
         const auto head = static_cast<std::size_t>(row) * a.heads;
@@ -783,8 +1183,6 @@ void selectIndexBlocks(const IndexSelection &a, Visible visible, Entry entry)
     const auto select = [&](int row) {
         cpu_keys::selectBest(scoresOf(row), visible(row), a.topK, a.selected + static_cast<std::size_t>(row) * a.topK);
     };
-    int most = 0;
-    for (int row = 0; row < a.rows; ++row) most = std::max(most, visible(row));
     const int tiles = (most + tileKeys - 1) / tileKeys, width = cpu_keys::unitsPerTask(a.rows, tiles, tiles, 0, workerCount());
     const int parts = (tiles + width - 1) / width;
     if (parts <= 1)
@@ -1157,6 +1555,13 @@ public:
         const int rows = liveRows(a.extent);
         if (rows == 0) return;
         const int start = contiguousStart(a.positions, rows);
+        if (a.arithmetic == DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals &&
+            rows >= 4 && a.heads >= 16)
+        {
+            const RopeFreqTable freqs(a.rope);
+            cpu_tiled::runSparseAttentionTiled(a, rows, start, freqs, applyRopeTail);
+            return;
+        }
         const int dim = a.format.headDim;
         const auto isa = activeISALevel();
         const auto entryBytes = static_cast<std::size_t>(a.format.entryBytes());
@@ -1432,6 +1837,13 @@ void runCPUDeepSeekV4DSparkBlockAttention(const DSparkBlockAttentionArgs &a, std
     const auto stride = static_cast<std::size_t>(a.format.entryBytes());
     const auto isa = activeISALevel();
     const auto *const ring = a.ring + static_cast<std::size_t>(a.seat ? *a.seat : 0u) * a.window * stride;
+    if (a.arithmetic == DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals &&
+        a.heads >= 16 && (live + a.blockRows) >= 32)
+    {
+        const RopeFreqTable freqs(a.rope);
+        cpu_tiled::runDSparkBlockAttentionTiled(a, queryRows, frontier, live, ring, decodedContext, freqs, applyRopeTail);
+        return;
+    }
     // The fold order is physical, even after wrap. Decode each retained key
     // once (not once per query/head); inactive slots are never read.
     if (live != 0)
@@ -1524,20 +1936,29 @@ void runCPUDeepSeekV4NextNAttention(const NextNAttentionArgs &a, std::span<float
     require(decoded.size() >= static_cast<std::size_t>(live) * dim, "NextN attention scratch does not cover its window");
     const auto stride = static_cast<std::size_t>(a.format.entryBytes());
     const auto isa = activeISALevel();
-    // Same chronological key order as the target's own decode row. A proposal
-    // record replaces the ring slot it would occupy without writing there.
-    if (live != 0)
-        forTasks(live, [&](int i) {
-            const int key = first + i;
-            const auto *record = key < committed ? a.ring + static_cast<std::size_t>(key % a.window) * stride
-                                                 : a.pending + static_cast<std::size_t>(key - committed) * stride;
-            cpu_keys::decode(isa, a.format, record, decoded.data() + static_cast<std::size_t>(i) * dim);
+    if (a.arithmetic == DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals &&
+        a.heads >= 16 && (live + 1) >= 32)
+    {
+        const RopeFreqTable freqs(a.rope);
+        cpu_tiled::runNextNAttentionTiled(a, first, committed, live, decoded, freqs, applyRopeTail);
+    }
+    else
+    {
+        // Same chronological key order as the target's own decode row. A proposal
+        // record replaces the ring slot it would occupy without writing there.
+        if (live != 0)
+            forTasks(live, [&](int i) {
+                const int key = first + i;
+                const auto *record = key < committed ? a.ring + static_cast<std::size_t>(key % a.window) * stride
+                                                     : a.pending + static_cast<std::size_t>(key - committed) * stride;
+                cpu_keys::decode(isa, a.format, record, decoded.data() + static_cast<std::size_t>(i) * dim);
+            });
+        attendRows(1, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int) { return a.position; }, [&](int) {
+            return std::pair{live + 1, [&, live, dim](int i, float *) -> const float * {
+                return i < live ? decoded.data() + static_cast<std::size_t>(i) * dim : a.key;
+            }};
         });
-    attendRows(1, a.heads, dim, a.scale, a.rope, a.query, a.sinks, a.output, [&](int) { return a.position; }, [&](int) {
-        return std::pair{live + 1, [&, live, dim](int i, float *) -> const float * {
-            return i < live ? decoded.data() + static_cast<std::size_t>(i) * dim : a.key;
-        }};
-    });
+    }
     OMP_SINGLE([&]() {
         qat::packKVEntry(a.format, a.key, a.pending + static_cast<std::size_t>(a.step) * stride);
     });

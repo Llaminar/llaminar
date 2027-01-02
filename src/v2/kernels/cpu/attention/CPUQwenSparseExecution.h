@@ -413,6 +413,14 @@ public:
     }
     /** @return Selected token count for admitted live row @p row. */
     [[nodiscard]] int selectedCount(int row)const noexcept{return p_.selected_count[row];}
+    /** @return Sealed original attention parameters. */
+    [[nodiscard]] const QwenSparseAttention&params()const noexcept{return p_;}
+    /** @return Sealed CPU-owned replay snapshot. */
+    [[nodiscard]] const QwenSparseReplay&replay()const noexcept{return replay_;}
+    /** @return Sealed native key bank binding. */
+    [[nodiscard]] const native_bank::Binding&keysBinding()const noexcept{return keys_;}
+    /** @return Sealed native value bank binding. */
+    [[nodiscard]] const native_bank::Binding&valuesBinding()const noexcept{return values_;}
     /**
      * @brief Execute up to 4 single-row GQA KV groups together in ONE 3-barrier cooperative pass.
      *

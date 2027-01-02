@@ -1084,10 +1084,10 @@ namespace
             if (w.usesCompactMultiScale() && w.codebook_id >= 9 && w.codebook_id <= 17)
             {
                 if (single_acc)
-                    multi_scale::avx512_compact::dispatchCompactM1AVX512<multi_scale::Reduction::Contiguous>(
+                    multi_scale::avx512_compact::dispatchCompactM1AVX512WithPrefetch<multi_scale::Reduction::Contiguous>(
                         w, row.input, output, chunk, 0, blocks, false, 1, 0, next_chunk_data);
                 else
-                    multi_scale::avx512_compact::dispatchCompactM1AVX512<multi_scale::Reduction::OrderedPartitions>(
+                    multi_scale::avx512_compact::dispatchCompactM1AVX512WithPrefetch<multi_scale::Reduction::OrderedPartitions>(
                         w, row.input, output, chunk, 0, blocks, false, eff_parts, eff_bpt, next_chunk_data);
                 return;
             }

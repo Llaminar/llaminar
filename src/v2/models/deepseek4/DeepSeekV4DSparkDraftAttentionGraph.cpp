@@ -81,7 +81,8 @@ public:
                 .query = static_cast<const float *>(q_.raw_data()), .key = static_cast<const float *>(kv_.raw_data()),
                 .ring = static_cast<const std::uint8_t *>(ring_.raw_data()) + ringOffset_,
                 .pending = static_cast<std::uint8_t *>(pending_->raw_mutable_data()),
-                .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data())},
+                .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data()),
+                .arithmetic = deepseek4::DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals},
                 {static_cast<float *>(decoded_.raw_mutable_data()), decoded_.size_bytes() / sizeof(float)});
             return true;
         }
@@ -91,7 +92,8 @@ public:
             .query = static_cast<const float *>(q_.raw_data()), .blockKV = static_cast<const float *>(kv_.raw_data()),
             .ring = static_cast<const std::uint8_t *>(ring_.raw_data()) + ringOffset_,
             .sinks = static_cast<const float *>(sinks_.raw_data()), .output = static_cast<float *>(out_.raw_mutable_data()),
-            .queryRows = queryRows_},
+            .queryRows = queryRows_,
+            .arithmetic = deepseek4::DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals},
             {static_cast<float *>(decoded_.raw_mutable_data()), decoded_.size_bytes() / sizeof(float)});
         return true;
     }

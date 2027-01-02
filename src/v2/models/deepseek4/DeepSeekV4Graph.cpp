@@ -1836,12 +1836,18 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Decode &&
         core_.modelForwardInput().execution_role == ForwardExecutionRole::MainInference)
         split_decode_partial = f32(BufferId::DSV4_ATTN_PARTIAL);
+    const auto cpu_attn_arithmetic =
+        (device.is_cpu() && core_.activeForwardInputConstruction() &&
+         core_.modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill &&
+         core_.modelForwardInput().execution_role == ForwardExecutionRole::MainInference)
+            ? deepseek4::DeepSeekV4AttentionArithmetic::TileBF16WithFP32Totals
+            : deepseek4::DeepSeekV4AttentionArithmetic::FixedFP32;
     graph.addNode(prefix + "attention", std::make_unique<Stage>(Stage::Params{
         .device_id = device, .mpi_ctx = core_.mpiContext().get(), .rows = stage_rows,
         .operation = Stage::SparseAttention{shard.head_count, layout.kv, m.window(), policy.ratio, m.indexerTopK(), pool_rows,
             access, 1.0f / std::sqrt(static_cast<float>(hd)), policy.rope, positions, f32(BufferId::DSV4_Q),
             f32(BufferId::K_PROJ), raw_ring, pool, selected, gain(w.sinks, "attn_sinks"), f32(BufferId::DSV4_ATTN),
-            split_decode_partial, imageTokens(rows, device), imageSentinelIds(), layout.inPages()}}),
+            split_decode_partial, imageTokens(rows, device), imageSentinelIds(), layout.inPages(), cpu_attn_arithmetic}}),
         device);
     for (const auto &dependency : attention_dependencies) graph.addDependency(prefix + "attention", dependency);
     // The window ring is overwritten only after attention read the previous window.

@@ -2061,6 +2061,8 @@ namespace llaminar2
             effective_kv_len > params_.seq_len;
         bool success = false;
         attention::AttentionExecutionPolicy effective_execution_policy = params_.execution_policy;
+        if (small_verifier_decode || (is_decode_mode && params_.seq_len <= attention::kMaxGroupedVerifierAttentionRows))
+            effective_execution_policy.prefill_arithmetic = attention::AttentionPrefillArithmetic::CanonicalFP32;
         if (params_.kv_cache &&
             ((effective_K && effective_K->native_type() == TensorType::Q8_1) ||
              (effective_V && effective_V->native_type() == TensorType::Q8_1)))

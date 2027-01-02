@@ -495,7 +495,7 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
                     w32(a.sinks), out(a.output) + at, a.splitDecodePartial ? out(*a.splitDecodePartial) : nullptr,
                     a.splitDecodePartial ? deepseek4::kDeepSeekV4SparseAttentionChunks : 1,
                     a.tokens ? intInput(*a.tokens) + first : nullptr,
-                    a.imageIds, 0, nullptr, paged ? &pages : nullptr}, stream);
+                    a.imageIds, 0, nullptr, paged ? &pages : nullptr, 0, {}, a.arithmetic}, stream);
             });
         },
         [&](const AdvanceSequenceFrontier &a) {
@@ -767,6 +767,8 @@ std::uint64_t DeepSeekV4PrimitiveStage::graphCaptureVariantSignature() const
             mix(a.tokens.has_value() ? 1u : 0u);
             mix(static_cast<std::uint64_t>(a.imageIds.base));
             mix(static_cast<std::uint64_t>(a.imageIds.count));
+            if (a.arithmetic != deepseek4::DeepSeekV4AttentionArithmetic::FixedFP32)
+                mix(static_cast<std::uint64_t>(a.arithmetic));
         },
         [&](const AdvanceSequenceFrontier &a) {
             mixPtr(a.cache);
