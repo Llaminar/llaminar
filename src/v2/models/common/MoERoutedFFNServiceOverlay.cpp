@@ -694,7 +694,9 @@ namespace llaminar2
                                           graph_local_continuation_participant,
                                           continuation_root_participant)
                                     : MoERuntimeHistogramProducerRole::ProductionDecode,
-                                .source = routed_histogram_source,
+                                // A session decodes one row with the verifier kernels as well, but the experts see an ordinary decode then.
+                                .source = core_.config().paged_serving_state && mapped_intermediate_shards && total_tokens == 1
+                                    ? ExpertHistogramSource::DecodeToken : routed_histogram_source,
                             };
                     }
                     dispatch_params.output_lifetime = dispatch_output_lifetime;

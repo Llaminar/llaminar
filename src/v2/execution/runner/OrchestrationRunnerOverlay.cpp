@@ -238,16 +238,9 @@ namespace llaminar2
                  */
                 const bool retains_mtp_capacity =
                     retainsMTPGraphCapacity(mtp);
-                const int activation_max_decode_rows =
-                    retains_mtp_capacity
-                        ? std::max(
-                              1,
-                              resolveMTPRetainedTargetQueryRows(mtp))
-                        : plan_.speculative_target_rows;
-                const int activation_max_mtp_draft_depth = retains_mtp_capacity
-                    ? resolveMTPRetainedDraftCapacity(mtp) : plan_.speculative_target_rows - 1;
+                const auto decode = MoEOverlayDecodeCapacity::of(plan_, mtp);
                 const int activation_identity_rows = std::max(
-                    activation_max_decode_rows,
+                    decode.rows,
                     std::max(
                         1,
                         plan_.runtime.moe_routed_prefill
@@ -263,9 +256,9 @@ namespace llaminar2
                             : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
                         /*graph_family_generation=*/1,
                         activation_identity_rows,
-                        activation_max_decode_rows,
-                        std::max(1, plan_.runtime.batch_size),
-                        activation_max_mtp_draft_depth);
+                        decode.rows,
+                        decode.requests,
+                        decode.draft_depth);
                 const std::size_t model_graph_topology_variant_count =
                     snapshot_capture_setup_.retainedModelGraphTopologyVariantCount();
                 // The --mmproj vision tower is priced before automatic expert
@@ -406,9 +399,11 @@ namespace llaminar2
                 const auto host_service_projection=RetainedHostServiceBudgetProjection::original();
                 // The experts are priced after the graphs. So a session is planned twice: as small as possible, which shows how much memory
                 // all others leave, and then with that memory.
+                // Ranks with CPU experts of such a session have none to size, but every attempt is a vote of all ranks.
                 struct Attempt { int rows; std::optional<std::size_t> session_bytes; };
+                const bool follows_session = !serves && plan_.runtime.overlay_serving_seats > 0;
                 std::deque<Attempt> attempts;
-                for (const int rows : graph_row_candidates) attempts.push_back({rows, serves ? std::optional<std::size_t>(0) : std::nullopt});
+                for (const int rows : graph_row_candidates) attempts.push_back({rows, serves || follows_session ? std::optional<std::size_t>(0) : std::nullopt});
                 while (!attempts.empty())
                 {
                     const int candidate_rows = attempts.front().rows;
@@ -655,6 +650,11 @@ namespace llaminar2
                         selected_capacity = std::move(complete_candidate);
                     }
 
+                    if (follows_session && !*session_bytes)
+                    {
+                        attempts.push_front({candidate_rows, std::size_t{1}});
+                        continue;
+                    }
                     if (const auto session = local_candidate->capacity.fixed_memory_plan.gpuServing(); session && !*session_bytes)
                     {
                         std::size_t left = std::numeric_limits<std::size_t>::max();
@@ -1997,7 +1997,7 @@ namespace llaminar2
                 if (!catalog) return setError("Dynamic overlay lost its prepared-service catalog");
                 const auto topology = ExpertHistogramProductionTopology::forRetainedExecution(
                     metadata.num_layers, metadata.main_inference_layer_count,
-                    expertHistogramServingRegime(mtp), metadata.first_model_layer);
+                    expertHistogramServingRegime(mtp, plan_.runtime.overlay_serving_seats), metadata.first_model_layer);
                 prepared_target_service_plan = MoEOverlayPreparedTargetServicePlan::checked(
                     initial_snapshot, catalog, topology);
                 return true;
@@ -2057,7 +2057,7 @@ namespace llaminar2
                     auto owner = std::make_shared<MoEOverlayCPUHostMaintenance>(MoEOverlayCPUHostMaintenance::Config{
                         .metadata = metadata, .storage = storage, .rebalance = config_.moe_rebalance,
                         .topology = ExpertHistogramProductionTopology::forRetainedExecution(metadata.num_layers,
-                            metadata.main_inference_layer_count, expertHistogramServingRegime(retainedMTPConfig()), metadata.first_model_layer),
+                            metadata.main_inference_layer_count, expertHistogramServingRegime(retainedMTPConfig(), plan_.runtime.overlay_serving_seats), metadata.first_model_layer),
                         .memory = physical_memory_authority_, .admission = physical_memory_authority_->admission(),
                         .authority = moe_expert_overlay_residency_authority_, .residency = moe_expert_overlay_participant_residency_,
                         .histogram = moe_expert_overlay_decode_histogram_,
@@ -2137,7 +2137,7 @@ namespace llaminar2
                             forRetainedExecution(
                                 metadata.num_layers,
                                 metadata.main_inference_layer_count,
-                                expertHistogramServingRegime(mtp));
+                                expertHistogramServingRegime(mtp, plan_.runtime.overlay_serving_seats));
                     const auto economy_sources =
                         production_topology.economyActiveSources();
                     std::shared_ptr<IMoEOverlayEconomyEvidenceExchange>
@@ -2609,7 +2609,7 @@ namespace llaminar2
                 ExpertHistogramProductionTopology::forRetainedExecution(
                     metadata.num_layers,
                     metadata.main_inference_layer_count,
-                    expertHistogramServingRegime(mtp), metadata.first_model_layer);
+                    expertHistogramServingRegime(mtp, plan_.runtime.overlay_serving_seats), metadata.first_model_layer);
             const auto economy_sources =
                 production_topology.economyActiveSources();
             const auto layer_weight_manifest =
@@ -4361,17 +4361,10 @@ namespace llaminar2
                     *model_ctx_, active_mtp);
             const int top_k = model_ctx_->concreteLoader().getInt(
                 model_ctx_->architecture() + ".expert_used_count", 0);
-            const int max_decode_rows =
-                retains_mtp_capacity
-                    ? std::max(
-                          1,
-                          resolveMTPRetainedTargetQueryRows(active_mtp))
-                    : plan_.speculative_target_rows;
-            const int max_mtp_draft_depth = retains_mtp_capacity
-                ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1;
+            const auto decode = MoEOverlayDecodeCapacity::of(plan_, active_mtp);
             const int max_graph_rows = std::max(
                 plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
-                max_decode_rows);
+                decode.rows);
             if (metadata.d_model <= 0 || top_k <= 0 || max_graph_rows <= 0)
             {
                 return setError(
@@ -4390,9 +4383,9 @@ namespace llaminar2
                         : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
                     /*graph_family_generation=*/1,
                     max_graph_rows,
-                    max_decode_rows,
-                    std::max(1, plan_.runtime.batch_size),
-                    max_mtp_draft_depth).forRoutedLayerInterval(
+                    decode.rows,
+                    decode.requests,
+                    decode.draft_depth).forRoutedLayerInterval(
                         placement.first_model_layer,
                         placement.placementLayerCapacity());
             const int num_experts = model_ctx_->concreteLoader().getInt(
@@ -4920,17 +4913,12 @@ namespace llaminar2
         const MTPRuntimeConfig &active_mtp = retainedMTPConfig();
         const bool retains_mtp_capacity =
             retainsMTPGraphCapacity(active_mtp);
-        const int max_mtp_draft_depth = retains_mtp_capacity
-            ? resolveMTPRetainedDraftCapacity(active_mtp) : plan_.speculative_target_rows - 1;
-        const int max_decode_rows =
-            retains_mtp_capacity
-                ? resolveMTPRetainedTargetQueryRows(active_mtp)
-                : plan_.speculative_target_rows;
+        const auto decode = MoEOverlayDecodeCapacity::of(plan_, active_mtp);
+        const int max_mtp_draft_depth = decode.draft_depth;
         const int max_graph_rows = std::max(
             plan_.runtime.overlay_prefill_schedule.graph_row_capacity,
-            max_decode_rows);
-        const int max_request_count =
-            std::max(1, plan_.runtime.batch_size);
+            decode.rows);
+        const int max_request_count = decode.requests;
         const auto graph_family =
             resolveMoEOverlayInferenceGraphFamilyIdentity(
                 model_ctx_->concreteLoader(),
@@ -4941,7 +4929,7 @@ namespace llaminar2
                     : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
                 /*graph_family_generation=*/1,
                 max_graph_rows,
-                max_decode_rows,
+                decode.rows,
                 max_request_count,
                 max_mtp_draft_depth).forRoutedLayerInterval(
                     config_.moe_routed_expert_plan->first_model_layer,

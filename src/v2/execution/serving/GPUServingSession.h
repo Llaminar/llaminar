@@ -9,6 +9,7 @@
 #pragma once
 
 #include "execution/config/RuntimeConfig.h"
+#include "execution/serving/IServingHostSteps.h"
 #include "execution/serving/IServingLowerTier.h"
 #include "execution/serving/IServingSession.h"
 #include "kernels/common/ServingStepRules.h"
@@ -88,6 +89,11 @@ public:
     virtual const ServingPageBuffer *collect(int seat, std::uint32_t first_page, std::uint32_t rows, ServingStateSource state, bool logits, std::string &error) = 0;
     /** @brief Apply @p commands in order, run up to @p steps steps and read the result. @return False if the device failed. */
     virtual bool run(std::span<const serving_step::Command> commands, std::uint32_t steps, ServingWindowResult &result, std::string &error) = 0;
+    /**
+     * @brief Name the other ranks that take part in the bodies of this window; null takes them away again.
+     * @return False if its bodies need no host. Then @p steps is not kept. Otherwise run() fails without one.
+     */
+    virtual bool bindHostSteps(IServingHostSteps *steps) { (void)steps; return false; }
 };
 
 class GPUServingSession final : public IServingSession

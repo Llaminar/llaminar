@@ -15,12 +15,14 @@ namespace llaminar2
     /**
      * @brief Resolve recurring service phases from the retained MTP policy.
      * @param mtp Exact admitted policy, not a current request's transient depth.
-     * @return Serial, strictly positive MTP, or adaptive serial/MTP economy.
+     * @param seats Requests whose rows one decode step can have together. The experts see such a step as grouped rows.
+     * @return Serial, strictly positive MTP, or adaptive serial/grouped economy.
      */
     [[nodiscard]] inline ExpertHistogramServingRegime expertHistogramServingRegime(
-        const MTPRuntimeConfig &mtp) noexcept
+        const MTPRuntimeConfig &mtp, int seats = 1) noexcept
     {
-        if (!mtp.enabled) return ExpertHistogramServingRegime::Serial;
+        if (!mtp.enabled)
+            return seats > 1 ? ExpertHistogramServingRegime::AdaptiveSerialOrMTP : ExpertHistogramServingRegime::Serial;
         if (mtp.depth_policy.mode != MTPDepthPolicyMode::Fixed && mtp.depth_policy.min_depth == 0)
             return ExpertHistogramServingRegime::AdaptiveSerialOrMTP;
         return ExpertHistogramServingRegime::PositiveDepthMTP;

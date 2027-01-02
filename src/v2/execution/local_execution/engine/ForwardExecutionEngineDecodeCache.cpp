@@ -1894,6 +1894,17 @@ namespace llaminar2
         return view;
     }
 
+    std::size_t ForwardExecutionEngine::retainedDecodeKernelCount(const ForwardGraphSignature &signature) const
+    {
+        if (!retainedDecodeGraph(signature)) return 0u;
+        const auto &native = cache_.at(signature).segment_cache;
+        if (native.retained_parent_capture) return native.retained_parent_capture->computeNodeCount();
+        std::size_t kernels = 0;
+        for (const auto &segment : native.segments)
+            if (segment.capture) kernels += segment.capture->computeNodeCount();
+        return kernels;
+    }
+
     std::optional<std::vector<
         DeviceGraphExecutor::GraphSegmentCache::
             RetainedCaptureUnitTemplateView>>

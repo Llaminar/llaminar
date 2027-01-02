@@ -7,6 +7,7 @@
 #include "kernels/common/ServingDraftTypes.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,6 +51,17 @@ struct ServingBody
     const float *hidden = nullptr;             ///< Of each row, for the predictor; null if the model has none.
     bool compact_argmax = false;               ///< True when logits holds [val, int_as_float(id)] for 1-row argmax.
     const float *confidence = nullptr;         ///< Optional device raw confidence logits from a block drafter (requests x most_drafts).
+    std::optional<std::uint32_t> hosted{};     ///< Instead of @c capture: the body needs the host while it runs, see IServingBodySource::launchHostedBody().
+    std::size_t kernels = 0;                   ///< Of a hosted body; a capture counts its own.
+};
+/** @brief One launch of a body that needs the host. */
+struct HostedServingLaunch
+{
+    std::uint32_t body = 0;                    ///< ServingBody::hosted.
+    bool piece = false;
+    int requests = 0, rows = 0;                ///< As captured.
+    void *stream = nullptr;                    ///< Of the window.
+    std::function<bool()> behind{};            ///< Enqueues what follows the body on @c stream, while the host still serves it.
 };
 class IServingBodySource
 {
@@ -69,5 +81,18 @@ public:
     }
     /** @brief Capture a body once. @return Nothing, with the reason, if the model cannot give it. */
     virtual std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) = 0;
+    /**
+     * @brief Launch a body with ServingBody::hosted and serve it until the host has nothing left to do for it.
+     *
+     * All cards of a group launch the same body at the same time. The launch belongs to the step that the owner of the host side
+     * has open (IServingHostSteps).
+     * @return False with the reason, or an exception, if the launch or the work of the host failed. The session cannot go on then.
+     */
+    virtual bool launchHostedBody(const HostedServingLaunch &launch, std::string &error)
+    {
+        (void)launch;
+        error = "this model has no bodies that need the host";
+        return false;
+    }
 };
 } // namespace llaminar2

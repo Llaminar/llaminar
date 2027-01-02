@@ -422,15 +422,15 @@ namespace llaminar2
     bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
 
     /**
-     * @brief Contract the remote activation packets and the colocated CPU ticket of one prefill layer into one launch.
+     * @brief Contract the remote activation packets and the colocated CPU ticket of one layer into one launch.
      * @param graph Authority graph, after its post-attention region was lowered.
      * @param layer_prefix Layer stage-name prefix.
-     * @param rows The chunk's device-counted rows, one row included.
-     * @param grid The layer's shared prefill selector, which gains the hand-over as its third role.
+     * @param rows The chunk's device-counted rows, one row included; or the fixed decode rows of several requests.
+     * @param grid The layer's shared prefill selector, which gains the hand-over as its third role. Null for fixed rows.
      * @throws std::logic_error If the layer lacks one of its original publishers or its route ledger.
      *
      * Call this before lowerCUDATicketCohortReturn(), which retires the stage that owns the ledger.
-     * Decode and verifier graphs keep the separate stages.
+     * The decode graph of one request keeps the separate stages, which take two launches for its single row.
      */
     void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_prefix, const DeviceRowRange &rows,
         std::shared_ptr<deepseek4::cuda::DenseTPPrefillGridControl> grid);

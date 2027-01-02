@@ -82,16 +82,15 @@ struct CUDAServingWindowGroup::Impl
         if (std::exchange(aborted, true)) return;
         if (!limits.abort || !limits.abort()) LOG_ERROR("[Serving] The exchange between the cards could not be ended");
     }
-    /** @brief Poll the first @p count cards round-robin until all have ended, interleaving @c limits.poll when provided. @return False if @p most expires or @c limits.poll fails. */
-    bool wait(std::size_t count, std::chrono::milliseconds most, std::string *poll_error = nullptr)
+    /** @brief Poll the first @p count cards round-robin until all have ended. @return False if @p most expires. */
+    bool wait(std::size_t count, std::chrono::milliseconds most)
     {
         const auto until = std::chrono::steady_clock::now() + most;
         std::vector<char> done(count, 0);
         std::size_t remaining = count;
         while (remaining > 0)
         {
-            // Poll each card non-blockingly so no worker thread is held for the whole window
-            // and the caller thread stays free to interleave host-side work between rounds.
+            // Poll each card non-blockingly so no worker thread is held for the whole window.
             for (std::size_t i = 0; i < count; ++i)
             {
                 if (done[i]) continue;
@@ -104,15 +103,6 @@ struct CUDAServingWindowGroup::Impl
                 }
             }
             if (remaining == 0) return true;
-            if (limits.poll)
-            {
-                std::string why;
-                if (!limits.poll(why) && poll_error)
-                {
-                    *poll_error = why.empty() ? "host poll callback failed while serving window was active" : std::move(why);
-                    return false;
-                }
-            }
             if (std::chrono::steady_clock::now() >= until) return false;
             std::this_thread::yield();
         }
@@ -125,6 +115,11 @@ struct CUDAServingWindowGroup::Impl
         stuck = !wait(count, limits.after_abort);
         if (stuck) LOG_ERROR("[Serving] A card did not end its window after the exchange was ended; the process has to end");
     }
+    /** @brief Read the reports of all cards. Their windows have ended. @return False, and the group is sealed, unless all are equal and good. */
+    bool finishAll(ServingWindowResult &result, std::string &error);
+    /** @brief Run a window whose bodies need the host: read what the cards plan, and launch each body on all of them. */
+    bool runHosted(ServingWindowResult &result, std::string &error);
+    IServingHostSteps *host = nullptr; ///< Borrowed from the session's owner.
 };
 
 CUDAServingWindowGroup::CUDAServingWindowGroup(const GPUServingGeometry &geometry, std::vector<Card> cards, const GPUServingCodecParameters &codec, Limits limits)
@@ -246,14 +241,70 @@ bool CUDAServingWindowGroup::run(std::span<const serving_step::Command> commands
         d.stop(d.cards.size());
         return d.seal(error, "a serving window did not start on every card: " + why);
     }
-    std::string poll_error;
-    if (!d.wait(d.cards.size(), d.limits.window, &poll_error))
+    if (d.windows.front()->geometry().cpu_experts) return d.runHosted(result, error);
+    if (!d.wait(d.cards.size(), d.limits.window))
     {
         d.stop(d.cards.size());
-        if (!poll_error.empty())
-            return d.seal(error, "a serving window stopped during host poll: " + poll_error);
         return d.seal(error, "a serving window took longer than " + std::to_string(d.limits.window.count()) + " ms");
     }
+    return d.finishAll(result, error);
+}
+bool CUDAServingWindowGroup::bindHostSteps(IServingHostSteps *steps)
+{
+    if (!card(0).geometry().cpu_experts) return false;
+    impl_->host = steps;
+    return true;
+}
+bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::string &error)
+{
+    auto &d = *this;
+    bool opened = false;
+    const auto fail = [&](const std::string &why) {
+        // First the other ranks, because a card can wait for their experts; then the cards, which can wait for each other.
+        if (opened) d.host->abort();
+        d.stop(d.cards.size());
+        return d.seal(error, "a serving window with CPU experts failed: " + why);
+    };
+    std::string why;
+    for (;;)
+    {
+        if (!d.wait(d.cards.size(), d.limits.window)) return fail("a turn took longer than " + std::to_string(d.limits.window.count()) + " ms");
+        const ServingTurn turn = d.windows.front()->planned();
+        if (std::ranges::any_of(d.windows, [&](const auto &window) { return window->planned() != turn; })) return fail("the cards plan different turns");
+        if (!turn.runs()) break;
+        const bool needs = d.windows.front()->needsHost(turn);
+        if (needs)
+        {
+            if (!d.host) return fail("nobody serves its CPU experts");
+            if (!opened && !(opened = d.host->open(why))) return fail(why);
+            if (!d.host->begin(why)) return fail(why);
+        }
+        try
+        {
+            if (!d.onAll(why, [&](std::size_t i, std::string &reason) { return d.windows[i]->runTurn(turn, reason); })) return fail(why);
+        }
+        catch (const std::exception &e)
+        {
+            return fail(e.what());
+        }
+        if (needs && !d.host->end(why)) return fail(why);
+    }
+    if (!d.onAll(why, [&](std::size_t i, std::string &reason) { return d.windows[i]->close(reason); })) return fail(why);
+    if (!d.wait(d.cards.size(), d.limits.window)) return fail("its report took longer than " + std::to_string(d.limits.window.count()) + " ms");
+    const bool good = d.finishAll(result, error);
+    std::uint64_t committed = 0;
+    for (const auto &outputs : result.outputs) committed += outputs.size();
+    if (!opened) return good;
+    if (!good)
+    {
+        d.host->abort();
+        return false;
+    }
+    return d.host->close(committed, why) || d.seal(error, "a serving window with CPU experts could not end on all ranks: " + why);
+}
+bool CUDAServingWindowGroup::Impl::finishAll(ServingWindowResult &result, std::string &error)
+{
+    auto &d = *this;
     std::vector<ServingWindowResult> results(d.cards.size());
     std::vector<ServingGroupReport> reports(d.cards.size());
     if (!d.onAll(error, [&](std::size_t i, std::string &why) { return d.windows[i]->finish(results[i], why, &reports[i]); }))
@@ -288,12 +339,9 @@ bool CUDAServingWindowGroup::runCalibrationWindow(std::span<const serving_step::
         d.stop(d.cards.size());
         return d.seal(error, "a calibration serving window did not start on every card: " + why);
     }
-    std::string poll_error;
-    if (!d.wait(d.cards.size(), d.limits.window, &poll_error))
+    if (!d.wait(d.cards.size(), d.limits.window))
     {
         d.stop(d.cards.size());
-        if (!poll_error.empty())
-            return d.seal(error, "a calibration serving window stopped during host poll: " + poll_error);
         return d.seal(error, "a calibration serving window took longer than " + std::to_string(d.limits.window.count()) + " ms");
     }
     std::vector<double> card_us(d.cards.size(), 0.0);

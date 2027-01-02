@@ -2363,6 +2363,10 @@ namespace llaminar2
                 releasePooledServing();
                 break;
 
+            case MPICommand::SERVING_WINDOW:
+                followServingWindow();
+                break;
+
             case MPICommand::YIELD_RETAINED_RUNNER:
             {
                 if (!mtpRequestPolicyTransitionIsIdle())
@@ -2457,7 +2461,7 @@ namespace llaminar2
     {
         if (!initialization_lifecycle_.readyForInference() || !runner_)
             return "the runner is not ready for inference";
-        if (servesOverRanks() && !admitted_packed_serving_kv_)
+        if (servesOverRanks() && !admitted_packed_serving_kv_ && !admitted_gpu_serving_)
             return no_paged_pool_reason_.empty() ? "continuous batching over these ranks is not implemented yet" : no_paged_pool_reason_;
         return no_paged_pool_reason_.empty() ? runner_->servingRowsUnsupportedReason() : no_paged_pool_reason_;
     }
@@ -2886,7 +2890,7 @@ namespace llaminar2
         if (auto *window = runner_->gpuServingWindow())
         {
             std::string error;
-            if (!openGPULowerTier(window->arithmeticIdentity(), std::move(wakeup), error)) return setError(error);
+            if (!bindServingOverlaySteps(*window, error) || !openGPULowerTier(window->arithmeticIdentity(), std::move(wakeup), error)) return setError(error);
             MTPRuntimeConfig session_mtp = plan_.runtime.mtp;
             if (plan_.speculation && !session_mtp.enabled &&
                 plan_.speculation->depthPolicy() == deepseek4::SpeculativeDepthPolicy::ConfidenceCost)
@@ -2989,6 +2993,9 @@ namespace llaminar2
         if (serving_session_)
             serving_session_->end();
         serving_session_.reset();
+        if (serving_overlay_steps_ && runner_)
+            if (auto *window = runner_->gpuServingWindow()) (void)window->bindHostSteps(nullptr);
+        serving_overlay_steps_.reset();
         if (healthy && serving_leader_)
             serving_leader_->persist();
         else if (healthy && pooled_slots_)
@@ -3077,7 +3084,7 @@ namespace llaminar2
         const std::string refusal = declareGPUServingGroup(card, {.profile = planningModelMetadata().memoryProfile(),
             .seats = plan_.runtime.gpu_serving_group_seats, .block_size = plan_.runtime.prefix_cache.block_size,
             .most_chunk_rows = config_.prefill_max_bucket_size, .drafts = drafts, .lower_tier = lower_tier,
-            .records_logits = records_serving_logits_, .most_bytes = most_bytes}, cards);
+            .records_logits = records_serving_logits_, .cpu_experts = plan_.runtime.overlay_serving_seats > 0, .most_bytes = most_bytes}, cards);
         if (!refusal.empty()) no_paged_pool_reason_ = refusal;
     }
 

@@ -92,6 +92,7 @@ std::string GPUServingGeometry::refusal() const
     if (page_rows < 16u || (page_rows & (page_rows - 1u)) != 0u) return "the page size on a GPU must be a power of two and at least 16 tokens, it is " + std::to_string(page_rows);
     if (!context) return "a request needs a context";
     if (!cards) return "a session needs a card";
+    if (cpu_experts && (cards < 2u || most_drafts || counted_pieces)) return "a session with CPU experts needs several GPUs, no predictor and prompt pieces of exact sizes";
     if (!most_chunk_rows || (most_chunk_rows & (most_chunk_rows - 1u))) return "the largest prompt chunk must be a power of two";
     if (counted_pieces & (counted_pieces - 1u)) return "the smallest prompt body must be a power of two";
     if (counted_pieces > most_chunk_rows) return "this model needs prompt chunks of at least " + std::to_string(counted_pieces) + " tokens (--prefill-max-bucket-size)";

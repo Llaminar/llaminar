@@ -621,9 +621,9 @@ namespace llaminar2::deepseek4::cuda
     }
 
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepareExactVerifier(DeviceId device,
-        const PackedPrefillPostAttentionBinding &b, std::uint64_t generation)
+        const PackedPrefillPostAttentionBinding &b, std::uint64_t generation, NativeCoResidencyReservation reserve)
     {
-        return seal(device, b, generation, NativeCoResidencyReservation::none(), RowAuthority::ExactVerifier, {});
+        return seal(device, b, generation, reserve, RowAuthority::ExactVerifier, {});
     }
 
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::seal(DeviceId device,

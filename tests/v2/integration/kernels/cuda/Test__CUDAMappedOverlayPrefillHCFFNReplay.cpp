@@ -3382,7 +3382,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
     constexpr std::uint32_t kStage = 1; // Behind admission: the grant below is already active.
     constexpr float kPoison = -142.f;
     enum class Routes { Mixed, GpuOnly, LocalOnly, RemoteOnly, LastRemote, Malformed };
-    struct Step { const char *label; int live; Routes routes; };
+    struct Step { const char *label; int live; Routes routes; bool fixed = false; }; // Fixed: decode rows without a count, launched at their exact size.
 
     for (const auto [M, kH] : {std::pair{1, 4096}, std::pair{1, 67}, std::pair{2, 4096}, std::pair{65, 67}, std::pair{513, 512}})
     {
@@ -3470,11 +3470,24 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
         }
         const auto program = handover::preparePrefillCpuHandover(ordinal, arguments, fusedLanes);
         ASSERT_GT(program.arguments.resident, 0u);
+        // The same operands without a count. Every row is live then, and such a program must not run in place of a counted one.
+        auto fixedLanes = fusedLanes;
+        for (auto &lane : fixedLanes) lane.pack.active_row_count_device = nullptr;
+        DeviceArray<handover::PrefillCpuHandoverLane> dFixedLanes(kLanes);
+        dFixedLanes.upload(fixedLanes, s.stream);
+        auto fixedArguments = arguments;
+        fixedArguments.lanes = dFixedLanes.ptr;
+        fixedArguments.liveRows = nullptr;
+        const auto fixedProgram = handover::preparePrefillCpuHandover(ordinal, fixedArguments, fixedLanes);
+        EXPECT_THROW((void)handover::preparePrefillCpuHandover(ordinal, fixedArguments, fusedLanes), std::invalid_argument);
+        EXPECT_THROW(handover::recordPrefillCpuHandover(program, s.stream), std::invalid_argument);
 
         for (const auto &step : {Step{"full", M, Routes::Mixed}, Step{"one row", 1, Routes::Mixed}, Step{"empty", 0, Routes::Mixed},
                 Step{"partial", std::min(M, 17), Routes::Mixed}, Step{"no CPU route", M, Routes::GpuOnly},
                 Step{"local only", M, Routes::LocalOnly}, Step{"remote only", M, Routes::RemoteOnly}, Step{"skewed", M, Routes::LastRemote},
-                Step{"malformed", M, Routes::Malformed}, Step{"after abort", M, Routes::Mixed}})
+                Step{"malformed", M, Routes::Malformed}, Step{"after abort", M, Routes::Mixed},
+                Step{"fixed", M, Routes::Mixed, true}, Step{"fixed without a CPU route", M, Routes::GpuOnly, true},
+                Step{"fixed skewed", M, Routes::LastRemote, true}, Step{"fixed malformed", M, Routes::Malformed, true}})
         {
             SCOPED_TRACE(step.label);
             const int active = step.live * kTopK;
@@ -3549,7 +3562,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparat
             }
             auto sealed = program.arguments;
             void *kernelArguments[]{&sealed};
-            requireCUDA(cudaLaunchCooperativeKernel(program.function,
+            if (step.fixed) handover::recordPrefillCpuHandover(fixedProgram, s.stream);
+            else requireCUDA(cudaLaunchCooperativeKernel(program.function,
                 dim3(handover::prefillCpuHandoverBlocks(static_cast<unsigned>(step.live), sealed.resident)), dim3(program.threads),
                 kernelArguments, 0, s.stream), "prefill CPU hand-over");
             requireCUDA(cudaStreamSynchronize(s.stream), "prefill CPU hand-over completion");

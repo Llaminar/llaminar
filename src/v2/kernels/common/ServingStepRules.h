@@ -129,6 +129,7 @@ struct State
     /** Seats x context, or null without image prompts: what identifies a prompt token, see promptKey(). */
     std::int32_t *prompt_keys;
     std::uint32_t counted_pieces;           ///< As in BodyLimits.
+    std::uint32_t one_row_pieces;           ///< As in BodyLimits.
     std::uint32_t block_drafts;             ///< As in BodyLimits.
     std::uint32_t batched_block_drafts;     ///< Non-zero when a block drafter (DSpark) batches up to mostRequests(l, 1) requests in one graph.
     std::uint32_t mixed_block_verify;       ///< As in BodyLimits: heterogeneous verification widths packed into total-row bodies 1..most_body_rows.
@@ -510,7 +511,7 @@ struct BodyLimits
     std::uint32_t most_rows;       ///< Of a body for several requests: dynamically computed up to kMaxBodyRows. A larger group of requests runs in several turns.
     std::uint32_t most_chunk_rows; ///< Of a piece of a prompt, a power of two.
     /**
-     * Zero: a body computes a piece of exactly its size, a power of two, and a piece of one row is a decode body.
+     * Zero: a body computes a piece of exactly its size, a power of two, and a piece of one row is a decode body unless one_row_pieces is set.
      * Else the bodies read their number of rows. This is the size of the smallest one, a power of two, and a chunk is one piece.
      */
     std::uint32_t counted_pieces;
@@ -518,11 +519,12 @@ struct BodyLimits
     std::uint32_t block_drafts;
     std::uint32_t batched_block_drafts = 0u;
     std::uint32_t mixed_block_verify = 0u;
-    SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : 2u; }
+    std::uint32_t one_row_pieces = 0u; ///< Without counted_pieces: a piece of one row has a body of its own, for a model whose prompt arithmetic is not that of a decode.
+    SERVING_PAGE_RULE std::uint32_t leastPiece() const { return counted_pieces ? counted_pieces : one_row_pieces ? 1u : 2u; }
 };
 SERVING_PAGE_RULE BodyLimits bodyLimits(const State &s)
 {
-    return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts, s.mixed_block_verify};
+    return {s.seat_count, s.most_body_rows, s.most_chunk_rows, s.counted_pieces, s.block_drafts, s.batched_block_drafts, s.mixed_block_verify, s.one_row_pieces};
 }
 /** @return Requests of the largest body with @p width rows for each. */
 SERVING_PAGE_RULE std::uint32_t mostRequests(const BodyLimits &l, std::uint32_t width) { return l.seats < l.most_rows / width ? l.seats : l.most_rows / width; }
@@ -1489,7 +1491,7 @@ SERVING_PAGE_RULE std::uint32_t followingBody(const State &s, std::uint32_t body
 /** @return The smallest body for a piece of @p rows rows. Without counted pieces, one row is the same work as decoding one request. */
 SERVING_PAGE_RULE std::uint32_t pieceBody(const BodyLimits &l, std::uint32_t rows)
 {
-    if (rows <= 1u && !l.counted_pieces) return 0u;
+    if (rows <= 1u && !l.counted_pieces && !l.one_row_pieces) return 0u;
     std::uint32_t body = mostRequests(l, 1u);
     for (std::uint32_t size = l.leastPiece(); size < rows; size *= 2u) ++body;
     return body;
@@ -1563,9 +1565,15 @@ SERVING_PAGE_RULE bool findTurn(const State &s, Window &w)
     w.drafting = 0u;
     return false;
 }
-/** @brief Name the body of this turn; plan a step first if none is open. Without work the window ends. */
+/**
+ * @brief Name the body of this turn; plan a step first if none is open. Without work the window ends.
+ *
+ * A window that is complete stays as it is. A host that launches the turns asks once more behind the last one, and a plan takes
+ * pages, suspends seats and uses staged rows, all of which would be lost with a step that never runs.
+ */
 SERVING_PAGE_RULE void next(State &s, Window &w)
 {
+    if (w.complete) { w.body = caseCount(s); return; }
     if (w.following) { w.body = followingBody(s, w.body); return; } // The same rows.
     w.rows = 0u;
     w.body = caseCount(s);

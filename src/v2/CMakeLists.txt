@@ -2652,6 +2652,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/serving/PooledServingSlotOwner.cpp
     execution/serving/PooledRecurrentCheckpoints.cpp
     execution/runner/OrchestrationRunnerPrefillAndBatch.cpp
+    execution/runner/OrchestrationRunnerServingOverlay.cpp
     execution/runner/OrchestrationRunnerMTP.cpp
     execution/runner/OrchestrationRunnerMTPHelpers.cpp
     execution/runner/OrchestrationRunnerOverlay.cpp

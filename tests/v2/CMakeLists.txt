@@ -3395,6 +3395,15 @@ add_v2_test(V2_Integration_MoEOverlayRestoredPrefixDecodeLifecycle
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayRestoredPrefixDecodeLifecycle)
 
+# A serving session with CPU experts puts prompt pieces and decode steps of several requests into one command.
+add_v2_test(V2_Integration_MoEOverlayServingWindowLifecycle
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_inference_transaction>
+        --gtest_filter=Test__MoEOverlayInferenceTransaction.ServingWindow*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Execution;MoE;Serving;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayServingWindowLifecycle)
+
 # Hosted ordinary generation shares the production ExpertOverlay transaction
 # authority with MTP. Keep its typed depth-zero transition and full-prefix-hit
 # bootstrap in preflight so an HTTP request cannot be the first place that a
@@ -19306,6 +19315,13 @@ add_v2_test(V2_Integration_MoEOverlayServingPoolAdmissionContract
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;Serving;ContinuousBatching;MoE;PMA;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 40
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_DeepSeekV4ServePlacementContract
+    COMMAND $<TARGET_FILE:v2_test_execution_plan_builder>
+        --gtest_filter=DeepSeekV4TopologyAdmission.ServeIsRefusedFromTheResolvedPlanBeforeLoading
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;Serving;MoE;Contract;Regression"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 40
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4ServePlacementContract)
 
 # Stage-local TP is validated before native birth; no enclosing rank context
 # may be allocated merely to satisfy the model-geometry guard.
@@ -21809,6 +21825,12 @@ target_link_libraries(v2_integration_continuous_batching_cpu
 add_executable(v2_serving_logit_panel EXCLUDE_FROM_ALL integration/serving/ServingLogitPanel.cpp)
 target_include_directories(v2_serving_logit_panel PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_serving_logit_panel llaminar2_core v2_test_utils MPI::MPI_CXX)
+
+# Replays requests of a session alone and together and compares tokens and logits by their bytes, on any placement that serves.
+# It needs a model and the devices of the placement: the files of scripts/deepseek4/slice_gguf_layers.py are enough.
+add_executable(v2_serving_batch_replay EXCLUDE_FROM_ALL integration/serving/ServingBatchReplay.cpp)
+target_include_directories(v2_serving_batch_replay PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_serving_batch_replay llaminar2_core v2_test_utils MPI::MPI_CXX)
 
 
 # Models that keep attention state of their own on the paged pool. The test
@@ -29990,7 +30012,8 @@ if(HAVE_CUDA)
             GTest::gtest GTest::gtest_main)
     endif()
     foreach(_case IN ITEMS EveryRequestGivesWhatItGivesAlone SharedPrefixesAndDraftsGiveTheSame SuspendedRequestsGiveTheSame
-            ADifferenceEndsTheSessionBeforeAClientHearsOfIt AWindowThatTakesTooLongIsStopped)
+            ADifferenceEndsTheSessionBeforeAClientHearsOfIt WindowsOfOneStepEndUnderPagePressure TurnsOfTheHostGiveWhatTheLoopGives ARefusedBodyOfTheHostEndsTheSession
+            AMissingLaunchOfOneCardEndsTheSession AWindowThatTakesTooLongIsStopped)
         add_v2_test(V2_Integration_CUDAServingWindowGroup_${_case}
             COMMAND $<TARGET_FILE:v2_integration_cuda_serving_window_group> --gtest_filter=*.${_case}
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;HardwareOptional;Devices2;LocalHostDevices;LocalTP;Serving;PagedKV;Lifecycle;Regression"

@@ -10,6 +10,8 @@
 #include "kernels/common/ServingGroupRules.h"
 #include "kernels/common/ServingStepRules.h"
 
+#include <array>
+#include <cstring>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -196,6 +198,7 @@ public:
             save();
         }
         step = window.step;
+        if (!group.words && window.complete) expectNoPlanBehindTheEnd();
         return worked;
     }
     Result result(std::uint32_t seat)
@@ -218,6 +221,20 @@ public:
     }
 
 private:
+    /** @brief A host that launches the turns asks for one more behind the last step. That must not change anything. */
+    void expectNoPlanBehindTheEnd()
+    {
+        const std::vector<Seat> seats(state.seats, state.seats + state.seat_count);
+        const auto counts = [&] { return std::array{state.pages.free_count, state.pages.idle, state.pages.refused, state.prefixes.kept, state.needy, state.needy_frames, window.in_step}; };
+        const auto before = counts();
+        const Window kept = window;
+        next(state, window);
+        EXPECT_EQ(window.body, caseCount(state));
+        EXPECT_TRUE(window.complete && window.healthy);
+        EXPECT_EQ(counts(), before);
+        EXPECT_EQ(std::memcmp(seats.data(), state.seats, seats.size() * sizeof(Seat)), 0) << "a step was planned that nobody runs";
+        window = kept;
+    }
     void save()
     {
         const std::uint32_t seat = window.step.prompt.seat;
@@ -728,6 +745,11 @@ TEST(Test__ServingStepRulesReplay, EveryShapeHasItsOwnBody)
     const BodyLimits counted{.seats = 3, .most_rows = 6, .most_chunk_rows = 512, .counted_pieces = 64};
     EXPECT_EQ(plainBodyCount(counted), 3u + 4u);
     for (const auto [rows, body] : {std::pair{1u, 3u}, {2u, 3u}, {64u, 3u}, {65u, 4u}, {128u, 4u}, {129u, 5u}, {512u, 6u}}) EXPECT_EQ(pieceBody(counted, rows), body) << rows << " rows";
+    // A model whose prompt arithmetic is not that of a decode: one row of a prompt has a body of its own, in front of the larger pieces.
+    auto apart = limits;
+    apart.one_row_pieces = 1u;
+    EXPECT_EQ(plainBodyCount(apart), plainBodyCount(limits) + 1u);
+    for (std::uint32_t rows = 1, body = kSeats; rows <= kMost; rows *= 2) EXPECT_EQ(pieceBody(apart, rows), body++) << rows << " rows";
     EXPECT_EQ(rows_of.size(), bodyCount(limits, 0));
     EXPECT_EQ(rows_of.rbegin()->first + 1, bodyCount(limits, 0)) << "no gap";
     EXPECT_EQ(bodyCount(limits, 0), 15u);

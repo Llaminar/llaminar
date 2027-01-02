@@ -57,6 +57,7 @@ struct GPUServingGroupDeclaration
     int drafts = 0;                          ///< Drafts of a request in one step.
     std::optional<PagedKVTierLimits> lower_tier;
     bool records_logits = false;
+    bool cpu_experts = false;                ///< The cards share the experts with CPU shards.
     std::optional<std::size_t> most_bytes;   ///< Bound of the pages; zero asks for the smallest session.
 };
 

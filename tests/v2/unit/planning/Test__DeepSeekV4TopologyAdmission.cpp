@@ -22,6 +22,7 @@
  * complete directory, compare authored and automatic TP and preserve the
  * independently admitted singleton and expert-only alternatives.
  */
+#include "execution/moe/MoEOverlayDecodeCapacity.h"
 #include "planning/SpeculativePlacement.h"
 #include "config/OrchestrationConfigDocument.h"
 #include "config/OrchestrationConfigParser.h"
@@ -38,6 +39,7 @@
 #include "../../mocks/MockModelContext.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
+#include <tuple>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -290,13 +292,13 @@ TEST(DeepSeekV4TopologyAdmission, ServeIsRefusedFromTheResolvedPlanBeforeLoading
         "fp32", "--moe-residency-maintenance", "off", "--expert-tier",
         "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded"};
     const auto with = [&](std::vector<std::string> more) { auto all = cards; all.insert(all.end(), more.begin(), more.end()); return all; };
-    struct Case { std::vector<std::string> arguments; int cuda; int ranks; const char *refusal; };
+    struct Case { std::vector<std::string> arguments; int cuda; int ranks; const char *refusal; bool cpu_experts = false; };
     const std::vector<Case> cases{
         {{"--no-mtp", "--device", "cpu:7"}, 0, 1, ""},
         {{"--no-mtp", "--device", "cuda:0"}, 1, 1, ""},
         {cards, 2, 1, ""},
         {with({"--expert-tier", "capacity=cpu:7,cpu:4;priority=10;scope=node_local;expert_compute=tensor-sharded"}), 2, 2,
-            "2 CUDA cards share the experts with 2 CPU shards"},
+            "", true},
         {{"--no-mtp", "--expert-tier", "accelerator=cuda:0;priority=0", "--expert-tier", "capacity=cpu:7,cpu:4;priority=10"}, 1, 2,
             "2 expert tier(s) in 2 domain(s)"},
     };
@@ -307,16 +309,32 @@ TEST(DeepSeekV4TopologyAdmission, ServeIsRefusedFromTheResolvedPlanBeforeLoading
             {
                 SCOPED_TRACE(testing::Message() << entry.arguments.back() << " parallel " << parallel << " rank " << rank);
                 auto config = parse(entry.arguments);
+                RuntimeConfig runtime;
                 const auto refusal = [&]() -> std::string {
-                    try { return ResolvedRankOrchestration::resolve(config, model, inventory(entry.ranks, entry.cuda), builder, rank).serveRefusal(model); }
+                    try
+                    {
+                        const auto resolved = ResolvedRankOrchestration::resolve(config, model, inventory(entry.ranks, entry.cuda), builder, rank);
+                        runtime = resolved.rankPlan().runtime;
+                        return resolved.serveRefusal(model);
+                    }
                     catch (const std::invalid_argument &error) { return error.what(); }
                 };
                 EXPECT_EQ(refusal(), "") << "only a server is refused";
+                EXPECT_EQ(runtime.overlay_serving_seats, 0) << "without a server there is no session";
                 config.serve_mode = true;
                 config.batch_size = parallel;
                 const auto text = refusal();
                 if (*entry.refusal) EXPECT_NE(text.find(entry.refusal), std::string::npos) << text;
                 else EXPECT_EQ(text, "");
+                if (!entry.cpu_experts) { EXPECT_EQ(runtime.overlay_serving_seats, 0); continue; }
+                // Every rank sizes its decode step for all seats; only the rank of the cards opens the session.
+                EXPECT_EQ(runtime.overlay_serving_seats, parallel);
+                EXPECT_EQ(runtime.gpu_serving_group_seats, rank == 0 ? parallel : 0);
+                EXPECT_EQ(runtime.batch_size, 1);
+                const auto decode = MoEOverlayDecodeCapacity::of(ResolvedRankOrchestration::resolve(config, model, inventory(entry.ranks, entry.cuda), builder, rank).rankPlan(), runtime.mtp);
+                EXPECT_EQ(std::tuple(decode.rows, decode.requests, decode.draft_depth), std::tuple(parallel, parallel, 0));
+                config.batch_size = 9;
+                EXPECT_NE(refusal().find("at most 8 requests together (--parallel 9)"), std::string::npos);
             }
 }
 

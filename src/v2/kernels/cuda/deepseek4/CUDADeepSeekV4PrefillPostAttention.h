@@ -221,7 +221,8 @@ namespace llaminar2::deepseek4::cuda
         /** @brief Bind original address, row, workspace, and loaded-program geometry before capture. */
         /** @brief Prepare fixed local verifier rows, without a counted selector or hosted service. */
         [[nodiscard]] static PackedPrefillPostAttentionProgram prepareExactVerifier(DeviceId device,
-            const PackedPrefillPostAttentionBinding &binding, std::uint64_t workspaceGeneration);
+            const PackedPrefillPostAttentionBinding &binding, std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
 
         [[nodiscard]] static PackedPrefillPostAttentionProgram prepare(DeviceId device,
             const PackedPrefillPostAttentionBinding &binding, std::uint64_t workspaceGeneration,

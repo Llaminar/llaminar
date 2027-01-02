@@ -1,13 +1,14 @@
 /**
  * @file CUDAPrefillCpuHandover.h
- * @brief One cooperative launch that hands a prefill layer's CPU-routed rows to every CPU expert service.
+ * @brief One cooperative launch that hands a layer's CPU-routed rows to every CPU expert service.
  *
  * A continuation root serves two kinds of CPU consumers: remote ranks read a mapped sparse packet, the
  * colocated CPU reads a mapped ticket. Separate publishers needed nine kernels per layer and always sent the
  * ticket at bucket capacity. This program sends live routes and CPU-routed live rows only.
  *
- * The program records no grid control of its own. Its size depends on the initial live row count alone, so
- * the owner of the layer's shared prefill selector sizes it together with the compute grids.
+ * A prefill chunk counts its rows on the device. Then the program records no grid control of its own: its size depends on the
+ * live row count alone, so the owner of the layer's shared prefill selector sizes it together with the compute grids. The
+ * decode rows of a serving session are fixed, so recordPrefillCpuHandover() launches their hand-over at its exact size.
  */
 #pragma once
 
@@ -54,7 +55,7 @@ namespace llaminar2::cuda_moe_packet
         const float *experts = nullptr;
         const float *weights = nullptr;
         const std::int32_t *participants = nullptr; ///< Final [capacity, topK] ledger; negative means a CPU expert.
-        const std::int32_t *liveRows = nullptr;
+        const std::int32_t *liveRows = nullptr; ///< Null: every row is live.
         std::int32_t capacity = 0;
         std::int32_t topK = 0;
         std::int32_t width = 0;
@@ -88,6 +89,13 @@ namespace llaminar2::cuda_moe_packet
      */
     [[nodiscard]] PrefillCpuHandoverProgram preparePrefillCpuHandover(int device_ordinal,
         PrefillCpuHandoverArguments arguments, std::span<const PrefillCpuHandoverLane> lanes);
+
+    /**
+     * @brief Record the launch of a hand-over whose rows are all live, one block for each row.
+     * @param stream The explicit stream of the capture.
+     * @throws std::invalid_argument For a program that counts its rows, or more rows than can be resident. @throws std::runtime_error If the launch fails.
+     */
+    void recordPrefillCpuHandover(const PrefillCpuHandoverProgram &program, void *stream);
 }
 
 #undef LLAMINAR_CPU_HANDOVER_HD

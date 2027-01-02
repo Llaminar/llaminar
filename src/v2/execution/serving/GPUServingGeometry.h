@@ -47,12 +47,14 @@ struct GPUServingGeometry
     std::uint32_t checkpoints = 0;      ///< Saved recurrent states. Such a model reuses a prefix only where one was saved.
 
     std::uint32_t cards = 1;            ///< Cards that compute each body together. Each has a session of this geometry.
+    bool cpu_experts = false;           ///< Bodies wait for experts on CPUs. Then the host launches every body of a window by itself.
     std::uint32_t away_pages = 0;       ///< Pages of suspended requests that the lower tier can always take. Zero: nobody is suspended.
     std::uint32_t staging_pages = 0;    ///< Pages that go to or come from a lower tier at once; zero without one.
 
     [[nodiscard]] serving_step::BodyLimits bodyLimits() const
     {
-        return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts, batched_block_drafts, mixed_block_verify};
+        return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts, batched_block_drafts, mixed_block_verify,
+            cpu_experts ? 1u : 0u}; // Their prefill arithmetic differs from that of a decode, also for one row.
     }
     /** @return Rows of the largest body for several requests. */
     [[nodiscard]] std::uint32_t mostRows() const;

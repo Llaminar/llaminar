@@ -758,6 +758,7 @@ namespace llaminar2
         std::unique_ptr<class GPUServingRegionBank> gpu_serving_region_bank_; ///< Instead of it, for a model that keeps its attention state itself.
         std::shared_ptr<TensorBase> serving_logits_; ///< Rows x vocabulary, for bodies of several rows.
         std::vector<std::shared_ptr<IPagedBodyRecorder>> declared_serving_bodies_; ///< Named by the declared graphs of the predictor.
+        std::vector<ForwardGraphSignature> hosted_serving_bodies_; ///< Retained graphs of the bodies that wait for experts on CPUs, by ServingBody::hosted.
         std::unique_ptr<class IServingWindowDevice> gpu_serving_window_; ///< Holds captures of this runner, see its reset in the destructor.
         /** @return Where a body leaves its logits, or null with a reason. */
         TensorBase *servingBodyLogits(int rows, bool piece, int seats, std::string &error);
@@ -4483,6 +4484,8 @@ namespace llaminar2
          * @details The recurrent state of a hybrid model lies in the bank of all seats.
          */
         std::optional<ServingBody> captureServingBody(const ServingBodyRequest &request, std::string &error) override;
+        /** @copydoc IServingBodySource::launchHostedBody */
+        bool launchHostedBody(const HostedServingLaunch &launch, std::string &error) override;
         /** @copydoc IServingBodySource::admitPromptRows */
         bool admitPromptRows(std::shared_ptr<const PromptEmbeddingRows> rows, void *stream, std::string &error) override;
         /** @copydoc IServingBodySource::pairRows */
@@ -4492,12 +4495,10 @@ namespace llaminar2
         /**
          * @brief Build the window of a session over the cards of @p runners, which compute every layer together.
          * @param exchange Of these cards, in the order of @p runners. It outlives the window.
-         * @param host_poll Optional non-blocking host poll hook interleaved between GPU wait rounds (e.g. hosted CPU expert tickets).
          * @throws std::exception with the reason if a card cannot take part.
          */
         static std::unique_ptr<class IServingWindowDevice> openGPUServingGroup(
-            std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange,
-            std::function<bool(std::string &error)> host_poll = {});
+            std::span<DeviceGraphOrchestrator *const> runners, ILocalTPContext &exchange);
         /** @return Whether this runner is a card of a session over several cards. */
         bool servesInGPUGroup() const noexcept;
 
@@ -12689,6 +12690,27 @@ namespace llaminar2
             const IGPUGraphCapture *sampler,
             void **out_producer_stream,
             std::string *error = nullptr);
+
+        /** @brief Rows of one launch of a retained main-model graph with remote experts. Every row is live. */
+        struct ExpertOverlayForwardRows
+        {
+            MoEOverlayInferenceGraphRole role = MoEOverlayInferenceGraphRole::None; ///< MainDecode or MainPrefill.
+            int requests = 1;
+            int rows_per_request = 1;
+        };
+        /**
+         * @brief Launch a retained main-model graph once, in the graph sequence that the coordinator has open.
+         *
+         * Every card of the continuation calls this for the same rows. The card that owns the ticket publishes it to the expert
+         * ranks at the launch and serves its CPU experts until the last layer has returned.
+         * @param transaction_stream The launch is ordered behind it, and it behind the launch.
+         * @param behind Enqueues work on that stream right after the launch, before the CPU experts are awaited; may be empty.
+         * @return False with the reason if anything was not launched. A failure behind the launch throws, because the cards may wait
+         *         for each other then.
+         */
+        bool replayExpertOverlayForward(
+            const ForwardGraphSignature &signature, const ExpertOverlayForwardRows &rows, void *transaction_stream,
+            const DeviceGraphExecutor::PostParentLaunchHook &behind, std::string *error);
 
         /**
          * @brief Resolve one typed preparation key to its deterministic slot.

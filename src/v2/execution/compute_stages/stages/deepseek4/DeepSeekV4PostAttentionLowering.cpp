@@ -1617,7 +1617,8 @@ namespace
                 .uniformRoutedCodebooks = (!shard_ && !hosted_) ? uniformPostRoutedCodebooks(expert_) : std::nullopt,
                 .routedCodebookMask = (!shard_ && !hosted_) ? postRoutedCodebookMask(expert_) : 0u};
             if (verifier())
-                program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_);
+                // With expert movement a transfer kernel waits beside this grid. A grid over all processors would never start then.
+                program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_, sealCoResidentProcessors());
             else if (postRoundedBytes_)
                 program_ = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(device(), binding,
                     scratch<std::uint16_t>(kPrefillPostRoundedBank, postRoundedBytes_ / sizeof(std::uint16_t)), generation_,

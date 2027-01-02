@@ -98,7 +98,8 @@ void declareSingleGPUServing(DevicePlanConfig &card, const GPUServingGroupDeclar
 
 std::string declareGPUServingGroup(DevicePlanConfig &card, const GPUServingGroupDeclaration &session, int cards)
 {
-    if (!deepseek4::requiresGroupedRoutedPrefillWorkspace(card.deepseek_v4_resolved_routed_prefill_arithmetic))
+    // With CPU experts the rows run through the exact kernels for all encodings, which also leave raw fragments for the CPU cohort.
+    if (!session.cpu_experts && !deepseek4::requiresGroupedRoutedPrefillWorkspace(card.deepseek_v4_resolved_routed_prefill_arithmetic))
         return "the serving bodies of this model need the weight encodings and the GPU generation of its decode dataflow";
     ServingGeometry geometry{.page_tokens = session.block_size,
         .chunk_tokens = session.most_chunk_rows.value_or(kDefaultPrefillGraphMaxBucketSize)};
@@ -110,7 +111,7 @@ std::string declareGPUServingGroup(DevicePlanConfig &card, const GPUServingGroup
     if (std::string error; !geometry.aligned(&error))
         throw std::invalid_argument("Serving on " + std::to_string(cards) + " GPUs is refused: " + error);
     card.gpu_serving_request = GPUServingRequest{.seats = session.seats, .geometry = geometry, .window_steps = kGPUServingWindowSteps,
-        .drafts = session.drafts, .lower_tier = session.lower_tier, .records_logits = session.records_logits, .most_bytes = session.most_bytes};
+        .drafts = session.drafts, .lower_tier = session.lower_tier, .records_logits = session.records_logits, .cpu_experts = session.cpu_experts, .most_bytes = session.most_bytes};
     card.batch_size = 1;
     return {};
 }

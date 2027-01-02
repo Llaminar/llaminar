@@ -12,6 +12,7 @@
 #include "collective/NativeCollectiveQualifiedLimits.h"
 #include "execution/config/ServingPoolMemoryDemand.h"
 #include "planning/OrchestrationCandidateAdmission.h"
+#include "execution/moe/MoEOverlayDecodeCapacity.h"
 #include "execution/mtp/MTPWeightManifest.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "planning/PlanningAdmissionPreparation.h"
@@ -531,13 +532,11 @@ namespace llaminar2
             throw std::logic_error("Automatic GPU overlay admission requires production captured generation");
         const auto &runtime = ranks.front().runtime;
         const auto &mtp = runtime.mtp;
-        const int decode_rows = retainsMTPGraphCapacity(mtp) ? std::max(1, resolveMTPRetainedTargetQueryRows(mtp))
-            : ranks.front().speculative_target_rows;
+        const auto decode = MoEOverlayDecodeCapacity::of(ranks.front(), mtp);
         const auto family = resolveMoEOverlayInferenceGraphFamilyIdentity(loader, loader.architecture(), loader.blockCount(),
             retainsMTPGraphCapacity(mtp) ? MoEOverlayMTPGraphFamilyPolicy::RetainModelSidecars : MoEOverlayMTPGraphFamilyPolicy::MainOnly,
-            1, std::max(decode_rows, std::max(1, runtime.moe_routed_prefill.overlay_segment_rows)),
-            decode_rows, std::max(1, runtime.batch_size),
-            retainsMTPGraphCapacity(mtp) ? resolveMTPRetainedDraftCapacity(mtp) : decode_rows - 1);
+            1, std::max(decode.rows, std::max(1, runtime.moe_routed_prefill.overlay_segment_rows)),
+            decode.rows, decode.requests, decode.draft_depth);
         const auto &manifest = preparation->manifest(0,family.routedLayerCapacity(),family.routedLayerCapacity());
         const auto capacity_policy = resolveMoEOverlayCapacityAdmissionPolicy(
             overlay_plan, config, inventory.world_size, family.routedLayerCapacity(), profile.expert_count);
@@ -604,7 +603,7 @@ namespace llaminar2
                             // runtime admission then gives the remaining device memory to the shared pool.
                             (void)declareGPUServingGroup(card, {.profile = profile, .seats = serving.gpu_serving_group_seats,
                                 .block_size = serving.prefix_cache.block_size, .most_chunk_rows = config.prefill_max_bucket_size,
-                                .drafts = drafts, .lower_tier = lower_tier, .most_bytes = std::size_t{0}}, cards);
+                                .drafts = drafts, .lower_tier = lower_tier, .cpu_experts = serving.overlay_serving_seats > 0, .most_bytes = std::size_t{0}}, cards);
                         };
                     }
                     local.push_back(MoEOverlayLocalCapacityPlanner::plan(inputs.local_capacity));

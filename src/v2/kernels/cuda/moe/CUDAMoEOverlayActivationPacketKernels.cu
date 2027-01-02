@@ -475,7 +475,7 @@ namespace llaminar2::cuda_moe_packet
         }
 
         /**
-         * @brief Publish the remote packets and the colocated ticket of one prefill layer.
+         * @brief Publish the remote packets and the colocated ticket of one layer.
          *
          * The colocated ticket goes first and is released on its own, so its CPU already computes while the
          * remote rows are written. Then the lanes write their metadata. The grid barrier behind it makes each
@@ -505,7 +505,7 @@ namespace llaminar2::cuda_moe_packet
             };
             __shared__ Scratch scratch;
             const auto grid = cooperative_groups::this_grid();
-            const int published = *a.liveRows;
+            const int published = a.liveRows ? *a.liveRows : a.capacity;
             if (published < 0 || published > a.capacity ||
                 gridDim.x != prefillCpuHandoverBlocks(static_cast<unsigned>(published), a.resident))
                 __trap();
@@ -579,7 +579,7 @@ namespace llaminar2::cuda_moe_packet
         const auto &a = arguments;
         const auto &t = a.ticket;
         if (!a.lanes || !a.laneCount || a.laneCount != lanes.size() || a.resident || !a.hidden || !a.experts ||
-            !a.weights || !a.participants || !a.liveRows || a.capacity <= 0 || a.width <= 0 || a.topK <= 0 ||
+            !a.weights || !a.participants || a.capacity <= 0 || a.width <= 0 || a.topK <= 0 ||
             static_cast<unsigned>(a.topK) > kDispatchMetadataBlockThreads || !t.liveRows || !t.placementEpoch ||
             !t.requestEpoch || !t.experts || !t.weights || !t.hidden || !t.publication.valid())
             throw std::invalid_argument("Prefill CPU hand-over requires a complete ticket and its device sources");
@@ -604,6 +604,18 @@ namespace llaminar2::cuda_moe_packet
         arguments.resident = static_cast<unsigned>(processors > 4 ? processors - 2 : processors) *
             static_cast<unsigned>(per_processor);
         return {arguments, reinterpret_cast<const void *>(publishPrefillCpuHandover), kDispatchMetadataBlockThreads};
+    }
+
+    /** @copydoc recordPrefillCpuHandover */
+    void recordPrefillCpuHandover(const PrefillCpuHandoverProgram &program, void *stream)
+    {
+        auto arguments = program.arguments;
+        if (!program.function || arguments.liveRows || !arguments.resident || reinterpret_cast<std::uintptr_t>(stream) <= 2u)
+            throw std::invalid_argument("A fixed CPU hand-over needs its admitted program without a row count and an explicit stream");
+        void *parameters[]{&arguments};
+        const auto blocks = prefillCpuHandoverBlocks(static_cast<unsigned>(arguments.capacity), arguments.resident);
+        const auto status = cudaLaunchCooperativeKernel(program.function, dim3(blocks), dim3(program.threads), parameters, 0u, static_cast<cudaStream_t>(stream));
+        if (status != cudaSuccess) throw std::runtime_error(std::string("CPU hand-over launch: ") + cudaGetErrorString(status));
     }
 }
 

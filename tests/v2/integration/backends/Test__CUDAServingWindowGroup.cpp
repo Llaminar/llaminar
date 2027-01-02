@@ -67,6 +67,24 @@ struct Setup
     IServingLowerTier *tier = nullptr;
     std::chrono::milliseconds limit{10000};
     int layers = kLayers; ///< With drafts the last one belongs to the predictor.
+    bool hosted = false;  ///< The host launches every body, as with experts on CPUs.
+};
+/** @brief Stands for the ranks with CPU experts: checks the order of the calls, and can refuse one. */
+struct RecordedSteps final : IServingHostSteps
+{
+    int windows = 0, bodies = 0, aborts = 0, refused_body = 0;
+    std::uint64_t committed = 0;
+    bool in_window = false, in_body = false;
+    bool open(std::string &) override { EXPECT_FALSE(in_window); ++windows; return in_window = true; }
+    bool begin(std::string &error) override
+    {
+        EXPECT_TRUE(in_window && !in_body);
+        if (++bodies == refused_body) { error = "no placement"; return false; }
+        return in_body = true;
+    }
+    bool end(std::string &) override { EXPECT_TRUE(in_body); in_body = false; return true; }
+    bool close(std::uint64_t tokens, std::string &) override { EXPECT_TRUE(in_window && !in_body); in_window = false; committed += tokens; return true; }
+    void abort() noexcept override { ++aborts; in_window = in_body = false; }
 };
 /** @brief A session on both cards. */
 struct Server
@@ -87,12 +105,14 @@ struct Server
     std::string error;
     bool permits = false;
     long cached = 0;
+    RecordedSteps steps;
 
     explicit Server(const Setup &s)
     {
         geometry = geometryOf(s.seats, s.frames, KVStorageFormat::FP16, s.drafts, s.layers);
         geometry.cards = kCards;
         geometry.records_logits = s.logits;
+        geometry.cpu_experts = s.hosted;
         if (s.tier) { geometry.staging_pages = 3; geometry.away_pages = 200; }
         const auto config = hybrid();
         const GPUServingRecurrentStateBank::Drafts drafts{static_cast<int>(geometry.hidden_width), geometry.most_drafts ? static_cast<int>(geometry.mostRows()) : 0};
@@ -126,6 +146,7 @@ struct Server
                 if (cudaMalloc(&c.trouble, sizeof(*c.trouble)) != cudaSuccess || cudaMemset(c.trouble, 0, sizeof(*c.trouble)) != cudaSuccess) throw std::runtime_error("no memory for a word of the test");
                 c.model->cards = parts[i].exchange;
                 c.model->trouble = c.trouble;
+                c.model->hosted = s.hosted;
                 if (s.checkpoints) c.bank = std::make_unique<GPUServingRecurrentStateBank>(config, static_cast<int>(s.seats), device, context.defaultStream(), c.memory, drafts);
                 c.model->bank = c.bank.get();
             });
@@ -136,6 +157,7 @@ struct Server
         }
         group = std::make_unique<CUDAServingWindowGroup>(geometry, std::move(parts), codecs(),
             CUDAServingWindowGroup::Limits{.abort = [] { return Exchange::get().tp->signalNativeCompletionAbort(); }, .window = s.limit});
+        if (group->bindHostSteps(&steps) != s.hosted) throw std::logic_error("the group does not know whether its bodies need the host");
         session = std::make_unique<GPUServingSession>(*group, 100, s.steps, s.tier);
     }
     ~Server()
@@ -166,7 +188,22 @@ struct Server
             if (e.finish == ServingFinishReason::Error) error = e.error;
         }
     }
-    void finish() { while (session->hasRunnableWork()) step(); }
+    /** @brief Run until all requests have ended. Windows that move no request for a long time are a failure, not a reason to wait. */
+    void finish()
+    {
+        std::size_t known = 0;
+        for (int idle = 0; session->hasRunnableWork(); ++idle)
+        {
+            step();
+            std::size_t now = 0;
+            for (const auto &[id, h] : heard) now += 1 + h.tokens.size() + (h.finish != ServingFinishReason::None);
+            if (std::exchange(known, now) != now) idle = 0;
+            if (idle < 1000) continue;
+            std::string open;
+            for (const auto &[id, h] : heard) if (h.finish == ServingFinishReason::None) open += " " + std::to_string(id) + ":" + std::to_string(h.tokens.size());
+            throw std::runtime_error("1000 windows moved no request; open (request:tokens):" + open);
+        }
+    }
     std::uint32_t freeFrames(int card) { std::uint32_t n = 0; onCard(card, [&] { n = group->card(card).freeFrames(); }); return n; }
 };
 std::vector<ServingBatchRequest> traffic(int count, unsigned seed)
@@ -327,6 +364,112 @@ TEST(CUDAServingWindowGroup, ADifferenceEndsTheSessionBeforeAClientHearsOfIt)
             std::string error;
             EXPECT_FALSE(server.group->run({}, 1, result, error)) << "a sealed session started a window";
         }
+}
+
+/** @test With one step in every window and too few pages for all seats, every request still ends, with the tokens of ample pages. */
+TEST(CUDAServingWindowGroup, WindowsOfOneStepEndUnderPagePressure)
+{
+    const auto requests = traffic(40, 7);
+    Server ample({.seats = 5, .frames = 80});
+    for (const auto &r : requests) ample.submit(r);
+    ample.finish();
+    ASSERT_EQ(ample.error, "");
+    for (const bool hosted : {false, true})
+        for (const auto steps : {6u, 1u})
+        {
+            SCOPED_TRACE(std::string(hosted ? "host" : "loop") + ", steps " + std::to_string(steps));
+            MemoryTier tier(16, false);
+            Server server({.seats = 5, .frames = 22, .steps = steps, .tier = &tier, .hosted = hosted});
+            for (const auto &r : requests) server.submit(r);
+            EXPECT_NO_THROW(server.finish());
+            EXPECT_EQ(server.error, "");
+            for (const auto &r : requests) EXPECT_EQ(server.heard[r.id].tokens, ample.heard[r.id].tokens) << "request " << r.id;
+        }
+}
+
+/** @test Turns that the host launches give the bytes of the captured loop, also for rows from a lower tier, and call the other ranks once for each body. */
+TEST(CUDAServingWindowGroup, TurnsOfTheHostGiveWhatTheLoopGives)
+{
+    auto requests = traffic(40, 7);
+    for (auto &r : requests) { r.record_logits = true; if (r.id % 4 == 0) r.prompt = requests[r.id / 4].prompt; }
+    for (const bool recurrent : {false, true})
+    {
+        const auto checkpoints = recurrent ? std::optional<std::uint32_t>(2) : std::nullopt;
+        Server loop({.seats = 5, .frames = 64, .checkpoints = checkpoints, .logits = true});
+        for (const auto &r : requests) loop.submit(r);
+        loop.finish();
+        ASSERT_EQ(loop.error, "");
+        EXPECT_EQ(loop.steps.windows, 0) << "a loop on the device needs no host";
+        for (const auto steps : {1u, 8u})
+        {
+            SCOPED_TRACE(std::to_string(steps) + " steps in a window" + (recurrent ? ", recurrent" : ""));
+            MemoryTier tier(16, recurrent);
+            Server server({.seats = 5, .frames = 22, .steps = steps, .checkpoints = checkpoints, .logits = true, .tier = &tier, .hosted = true});
+            std::size_t tokens = 0;
+            for (int round = 0; round < 2; ++round) // The second time the prompts are in the tier.
+            {
+                server.heard.clear();
+                server.logits.clear();
+                for (const auto &r : requests) server.submit(r);
+                server.finish();
+                ASSERT_EQ(server.error, "");
+                for (const auto &r : requests)
+                {
+                    EXPECT_EQ(server.heard[r.id].tokens, loop.heard[r.id].tokens) << "request " << r.id;
+                    EXPECT_EQ(server.heard[r.id].finish, loop.heard[r.id].finish);
+                    const auto &a = server.logits[r.id], &b = loop.logits[r.id];
+                    ASSERT_EQ(a.size(), b.size());
+                    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0) << "logits of request " << r.id;
+                    tokens += server.heard[r.id].tokens.size();
+                }
+            }
+            EXPECT_GT(tier.readings, 0u);
+            EXPECT_FALSE(server.steps.in_window);
+            EXPECT_EQ(server.steps.aborts, 0);
+            EXPECT_EQ(server.steps.committed, tokens);
+            for (const auto &card : server.cards) EXPECT_EQ(card.model->launches, server.steps.bodies) << "a copy of staged rows is no work for the host";
+            // An idle session and one that only gives its seats back leave the other ranks alone.
+            const int windows = server.steps.windows;
+            server.step();
+            server.session->end();
+            EXPECT_EQ(server.steps.windows, windows);
+            for (int i = 0; i < kCards; ++i) EXPECT_EQ(server.freeFrames(i), 22u);
+        }
+    }
+}
+
+/** @test The other ranks refuse a body: nobody waits, they hear of the end once, and no client gets a token of that window. */
+TEST(CUDAServingWindowGroup, ARefusedBodyOfTheHostEndsTheSession)
+{
+    Server server({.seats = 3, .frames = 60, .steps = 6, .hosted = true});
+    for (const auto &r : longTraffic(3)) server.submit(r);
+    for (int i = 0; i < 6; ++i) server.step();
+    ASSERT_EQ(server.error, "");
+    std::map<std::uint64_t, std::size_t> before;
+    for (const auto &[id, h] : server.heard) before[id] = h.tokens.size();
+    server.steps.refused_body = server.steps.bodies + 2; // The window is open then.
+    server.step();
+    EXPECT_NE(server.error.find("no placement"), std::string::npos) << server.error;
+    EXPECT_EQ(server.steps.aborts, 1);
+    for (const auto &[id, n] : before) EXPECT_EQ(server.heard[id].tokens.size(), n);
+    ServingWindowResult result;
+    std::string error;
+    EXPECT_FALSE(server.group->run({}, 1, result, error)) << "a sealed session started a window";
+}
+
+/** @test One card does not launch its body while the other waits for it in a sum. The abort word never goes back, so this has a process of its own. */
+TEST(CUDAServingWindowGroup, AMissingLaunchOfOneCardEndsTheSession)
+{
+    Server server({.seats = 3, .frames = 60, .steps = 6, .hosted = true});
+    for (const auto &r : longTraffic(3)) server.submit(r);
+    for (int i = 0; i < 6; ++i) server.step();
+    ASSERT_EQ(server.error, "");
+    server.cards[1].model->fails_at = server.cards[1].model->launches + 2;
+    const auto start = std::chrono::steady_clock::now();
+    server.step();
+    EXPECT_NE(server.error.find("told to fail"), std::string::npos) << server.error;
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2)) << "the other card was not released";
+    EXPECT_EQ(server.steps.aborts, 1);
 }
 
 /** The abort word never goes back, so this has a process of its own. */
