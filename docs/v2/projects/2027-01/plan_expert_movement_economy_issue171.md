@@ -93,14 +93,18 @@ Seconds from the first request to process exit. All tokens identical in all runs
 | Dynamic, horizon 8,192 tokens and 32 transfer slots | 4,352 | 27.4 to 28.9 |
 | Placement from the recording | 0 | 20.9 |
 
-The same many-moves setting is still being run on the stable workload. Its result is not in yet.
+**Stable workload with the same many-moves setting** (single run, 1,744 moves): 86.0 s from first request to exit, against
+100.6 s fixed, 93.0 s with the default and 64.4 s from the recording. Prefill falls with every request: 15.8, 13.8, 13.5, 12.8 s
+(fixed: 18.0, from the recording: 11.0).
+
 
 What this says:
 
 1. **Checking for moves costs about 0.8 ms per token, even when nothing moves.** That run made 84 empty proposals, about one every
    1.5 s.
 2. **Moving itself is expensive in decode.** With many moves decode gets 18 to 25% slower, and it stays slow after more swaps
-   than the best placement needs. So more moves alone do not help, and pacing (step 3) is needed.
+   than the best placement needs. So more moves alone do not help decode, and pacing (step 3) is needed.
+   In long prefill they do help: the gain on the stable workload doubles, from 7% to 15%.
 3. **That policy never settles.** It moves 64 experts in every wave until the end.
 4. **The default moves too little.** By an estimate from the recordings, the best placement needs about 2,070 swaps, and a run makes
    80 to 270. The estimate assumes that the default start holds experts 0 to 191 of each layer. Not verified.
@@ -198,7 +202,7 @@ Needed: many moves slow decode by 18 to 25%.
 
 - Limit the bytes of a wave so that it slows an overlapping step by at most 2% (proposed limit).
 - Build on the existing limit of cycles per wave. No second scheduler.
-- Move more during prefill, where a 32,000-token prompt leaves more time, if the timeline confirms it.
+- Move many experts during long prefill and few during decode. The runs above support this for both.
 
 ### Step 4: several requests
 
