@@ -58,7 +58,7 @@ Checked on 2027-01-02. Both are open.
 - **#148** (`df607e040`) conflicts with `master` in three files. Its faster CPU kernels hardly change the possible gain (see the
   pilot), so nothing waits for it. It does not contain #162. Once it does, it needs step 1a for this placement.
 - **#160** (DeepSeek-V4.1) is a draft. It shares no file with step 1a.
-- Both change `MoEOverlayCapacityResolver.cpp`, so **step 5 waits for both**. Both also change
+- Both change `MoEOverlayCapacityResolver.cpp`, one more reason not to build step 5 here. Both also change
   `ResolvedRankOrchestration.cpp`, which #172 needs for admission.
 
 If one of them merges, merge `master` and repeat only what it affects. After #148 that is one round of arms A, B and C.
@@ -214,16 +214,24 @@ Needed: many moves slow decode by 18 to 25%.
   serving loop on the GPU refuses CPU work. It is issue
   #172, with its own plan and PR, on top of this work. The end-to-end test with several requests belongs there.
 
-### Step 5: layer quotas that follow demand
+### Step 5: layer quotas that follow demand (not built)
 
-- **Estimate first, without a GPU:** use the recordings from step 1 (`~/ds-perf-findings/issue171/priors/base`) and the same GPU bytes. Compare the
-  expected hit rate of even quotas with quotas filled by the most-used experts across all layers. Judge it on texts
-  that were not used for the prior.
-- **Go** only if the hit rate on those texts rises by at least 2 points.
-- Then read the prior before quotas are resolved and pass plain per-layer demand to `MoEOverlayCapacityResolver`.
-  No model names in `execution/moe/`.
-- **Wait for the V4.1 branch and PR #148.** Both change the capacity resolver. This step should also replace the fixed
-  2:1 split of the V4.1 branch, agreed with that session.
+**Decision: no-go.** The rule was to build this only if the share of expert calls answered by the GPUs rises by at least
+2 points on texts that the placement has not seen. Estimated from the step 1 recordings, with the same number of experts
+on the GPUs (192 per layer on average, script `quotas.py`):
+
+| Placement from | Judged on | Even quotas | Quotas by demand | Change |
+|---|---|---|---|---|
+| stable | changing | 80.3% | 81.2% | +1.0 |
+| stable | decode | 68.0% | 68.6% | +0.6 |
+| changing | stable | 94.2% | 95.1% | +0.8 |
+| changing | decode | 92.7% | 93.2% | +0.5 |
+| decode | stable | 79.4% | 78.1% | -1.3 |
+| decode | changing | 86.8% | 86.7% | -0.1 |
+
+The best case is +1.0 point (changes are computed before rounding), and two of six cases get worse. The estimate counts
+calls and does not measure time. It would also have to wait for #148 and #160, which are both open and change the
+capacity resolver.
 
 ### Step 6: final proof
 
@@ -245,7 +253,7 @@ Needed: many moves slow decode by 18 to 25%.
 - **#173 can be merged after step 1a already**, if `master` should run this placement again before the rest is done. The
   remaining steps then continue in a new PR.
 - **#172 stays separate.** It is larger, has its own proof, and must not hold up #171.
-- **Step 5** goes into #173 only if its estimate says "go" and #148 and #160 are merged by then. Otherwise it becomes a follow-up.
+- **Step 5** is not built (see its estimate).
 
 ## 6. Cost and risks
 
