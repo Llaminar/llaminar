@@ -2,14 +2,14 @@
 
 - **Issue:** [#171](https://github.com/Llaminar/llaminar/issues/171)
 - **Model:** DeepSeek-V4-Flash-Vision-Exp, UD-Q8_K_XL, text only. Two H100 NVL and two sockets Xeon Gold 6530
-- **Current `master`:** `e8fa8551d` (2027-01-02, contains #157, #161 and #162). It cannot start this placement (fact 9)
+- **Current `master`:** `e8fa8551d` (2027-01-02, contains #157, #161 and #162). Without step 1a it cannot start this placement (fact 9)
 - **Measured so far on:** `4d2014614`, the last commit before #162, built with AMX
-- **Status:** steps 0 and 1 done. Step 1a written, not built. No engine change merged
+- **Status:** steps 0, 1 and 1a done, step 5 decided (not built). Step 2 in progress. Nothing is merged into `master` yet
 
 | Branch | Worktree | Content |
 |---|---|---|
 | `perf/moe-movement-economy` (PR #173) | `~/llaminar-171` | All of #171: plan, driver, step 1a, steps 2 to 4 |
-| `perf/dsv4-prefill-handover` | `~/llaminar-172`, until it passes its tests | Step 1a, then merged into the branch of #173 |
+| `perf/dsv4-prefill-handover` | none | Step 1a, merged into the branch of #173 |
 | `feat/dsv4-serve-cpu-experts` (own PR) | `~/llaminar-172`, after step 1a | #172, on top of #173 |
 
 ## 1. Goal
@@ -124,10 +124,24 @@ What this says:
 
 ### Step 1a: make `master` run this placement again
 
-**State:** written on `perf/dsv4-prefill-handover`, current `master` merged in, not built or run. By reading the code, every prefill
-graph has 356 kernels on the first GPU and 312 on the second.
+**Done.** This placement starts on `master` without an exception to the limit, and every graph fits. Kernels in the largest
+prefill graph and in decode, from the kernel inventory of a real start:
 
-Without it, DeepSeek-V4 with CPU experts is unusable on `master`.
+| Movement | First GPU, prefill | First GPU, decode | Second GPU, prefill | Second GPU, decode |
+|---|---|---|---|---|
+| off | 356 | 354 | 312 | 224 |
+| dynamic | 359 | 357 | 315 | 227 |
+
+- **Speed, movement off, against `4d2014614`:** `stable` in two interleaved pairs, 99.5 and 99.6 s against 100.2 and 100.4 s.
+  Decode and `changing` in one run each, before the last fix below: 103.4 s (step 1: 103.7 to 104.0) and 91.1 s (step 1: 90.7 to 91.6).
+- **Tokens:** identical in every run. **Spills:** none, the build fails on any spill.
+- **Tests:** 25 image, 27 planning, 8 hand-over and 133 counted kernel replay tests pass.
+- **One fix after the first timing:** the fused kernel released both CPUs only after all data was written, so the local CPU
+  started later. Prefill was 0.9% slower in all three pairs. Now the local ticket is released first, inside the same kernel.
+- **Not covered:** the new graph contractions have no test of their own at graph level. They throw when a layer does not match.
+  The ROCm kernels whose shared code changed were not compiled, because this host has no ROCm.
+
+The rest of this section is the analysis that led to the change.
 
 The limit is 32 + 8 kernel nodes per layer, 376 for 43 layers. Recorded on `4d2014614` with the kernel inventory
 (`LLAMINAR_GPU_GRAPH_KERNEL_INVENTORY`):
@@ -178,10 +192,27 @@ on it is the new reference.
 
 ### Step 2: remove the cost of checking, then price moves with measurements
 
-- **First find where the 0.8 ms per token come from.** The run without moves shows that it is the check or the empty proposal,
-  not a transfer. An empty proposal must cost inference nothing.
+- **Where the 0.8 ms per token come from: the idle transfer service, not the checks.** With movement on, each GPU graph
+  contains a small kernel that waits for transfers. While idle it kept reading two words of host memory per transfer lane.
+  Decode seconds per 1,024 tokens, one run of four requests each:
+
+  | Run | Seconds | Shows |
+  |---|---|---|
+  | Movement off | 23.1 to 23.2 | Reference |
+  | On, 84 empty proposals | 23.9 to 24.0 | The cost |
+  | On, no proposal at all | 23.9 to 24.0 | Checks and proposals are not the cause |
+  | On, no proposal, without the service | 23.1 to 23.3 | The service is the cause |
+  | On, no proposal, its GPU block reserved but the service not running | 23.1 to 23.3 | The reserved block is free |
+  | Off and on with 28 instead of 32 threads | 23.4 to 23.5 and 24.1 | The limit of 64 CPUs is not the main cause |
+
+- **Fix (written, being tested):** the idle service reads one doorbell word and its stop word, and looks at the lanes only
+  after a ring.
 - Stop moving when the placement has settled. Small differences between experts must not cause endless swaps.
 
+- **Count the gain over the work already seen.** Today a gain counts for 256 tokens, although one prompt here has up to
+  32,000. Use the tokens each phase has processed so far, so that moving becomes more willing as work continues.
+- **Report prefill progress per chunk.** Today it is reported once per prompt, so a prompt of 32,000 tokens cannot cause a
+  move for 18 s.
 - Replace "transfer / 12" with the slowdown seen on real steps that overlap a transfer.
   `MoEOverlayInferenceInterferenceProbe` was built for this, with a baseline and a concurrent mode, but I found no
   production code that arms it.
