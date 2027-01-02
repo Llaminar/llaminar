@@ -152,6 +152,10 @@ namespace llaminar2
 
         void setDynamicTokenIds(const int *token_ids, int num_tokens) override;
         void setDynamicDeviceTokenIds(const void *token_ids_device, int num_tokens) override;
+        void setDynamicLiveRowsDevice(const int32_t *live_rows_device) override
+        {
+            live_rows_device_ = live_rows_device;
+        }
 
         // =====================================================================
         // Session Lifecycle (ITensorKernel overrides)
@@ -235,6 +239,7 @@ namespace llaminar2
         int dynamic_token_count_ = 0;
         bool dynamic_params_active_ = false;
         const int *device_token_ids_ = nullptr;
+        const int32_t *live_rows_device_ = nullptr;
         int device_token_count_ = 0;
         bool device_token_ids_active_ = false;
         void *preload_stream_ = nullptr; ///< Stream used for the last setDynamicTokenIds H2D copy

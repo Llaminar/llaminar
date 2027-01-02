@@ -179,7 +179,8 @@ namespace llaminar2
         std::vector<TPAllreduceSidebandWorkspaceBinding> sideband_workspace_bindings,
         std::optional<std::string> precision_override,
         std::optional<NativeAllreduceRequestRows> request_rows,
-        std::optional<ForwardExecutionPhase> phase_override) const
+        std::optional<ForwardExecutionPhase> phase_override,
+        std::optional<NativeCollectiveRows> live_rows_override) const
     {
         if (request_rows && (!config_.tp_ctx || !config_.tp_ctx->isLocal() ||
                              (config_.tp_ctx->backend() != CollectiveBackendType::NCCL &&
@@ -218,12 +219,16 @@ namespace llaminar2
 
             const auto backend = config_.tp_ctx->backend();
             if (!phase_override && config_.tp_ctx->isLocal() &&
-                (backend == CollectiveBackendType::NCCL || backend == CollectiveBackendType::RCCL) &&
-                buffer && buffer->cols() > 0 && count % buffer->cols() == 0)
+                (backend == CollectiveBackendType::NCCL || backend == CollectiveBackendType::RCCL))
             {
-                const auto rows = prefillCollectiveRows(device, static_cast<int>(count / buffer->cols()));
-                if (rows && !params.request_rows)
-                    params.live_rows.emplace(*rows, buffer->cols());
+                if (live_rows_override && !params.request_rows)
+                    params.live_rows = std::move(live_rows_override);
+                else if (buffer && buffer->cols() > 0 && count % buffer->cols() == 0)
+                {
+                    const auto rows = prefillCollectiveRows(device, static_cast<int>(count / buffer->cols()));
+                    if (rows && !params.request_rows)
+                        params.live_rows.emplace(*rows, buffer->cols());
+                }
             }
 
             return std::make_unique<TPAllreduceStage>(params);

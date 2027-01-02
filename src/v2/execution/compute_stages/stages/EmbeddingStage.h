@@ -41,6 +41,7 @@ namespace llaminar2
             const ITensor *embed_table = nullptr;
             const int *token_ids = nullptr;
             const void *token_ids_device = nullptr; ///< Optional GPU INT32 token IDs [num_tokens]
+            const int32_t *live_rows_device = nullptr; ///< Optional device INT32 live row count in [1, num_tokens] for counted bodies
             ITensor *output = nullptr;
 
             // Dimensions
@@ -103,6 +104,7 @@ namespace llaminar2
             if (cached_kernel_ && params_.num_tokens > 0)
             {
                 bindStageStream(cached_kernel_);
+                cached_kernel_->setDynamicLiveRowsDevice(params_.live_rows_device);
                 if (params_.token_ids_device)
                 {
                     cached_kernel_->setDynamicDeviceTokenIds(
@@ -114,6 +116,17 @@ namespace llaminar2
                     cached_kernel_->setDynamicTokenIds(params_.token_ids, params_.num_tokens);
                 }
             }
+        }
+
+        uint64_t graphCaptureVariantSignature() const override
+        {
+            if (!params_.live_rows_device)
+                return 0;
+            uint64_t sig = 14695981039346656037ull;
+            const auto mix = [&](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
+            mix(reinterpret_cast<uintptr_t>(params_.live_rows_device));
+            mix(static_cast<uint64_t>(params_.num_tokens));
+            return sig ? sig : 1u;
         }
 
         void resetSessionState() override

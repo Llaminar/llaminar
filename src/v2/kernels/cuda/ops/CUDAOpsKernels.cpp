@@ -123,6 +123,16 @@ extern "C"
         int vocab_size,
         int vocab_offset,
         cudaStream_t stream);
+    cudaError_t launch_embedding_lookup_counted(
+        const float *embed_data,
+        const int *token_ids,
+        float *output,
+        int capacity,
+        const int *live_rows,
+        int d_model,
+        int vocab_size,
+        int vocab_offset,
+        cudaStream_t stream);
 
     // Embedding lookup - native 16-bit floating tables, FP32 output
     cudaError_t launch_embedding_lookup_fp16_source(
@@ -130,6 +140,16 @@ extern "C"
         const int *token_ids,
         float *output,
         int num_tokens,
+        int d_model,
+        int vocab_size,
+        int vocab_offset,
+        cudaStream_t stream);
+    cudaError_t launch_embedding_lookup_fp16_source_counted(
+        const uint16_t *embed_data,
+        const int *token_ids,
+        float *output,
+        int capacity,
+        const int *live_rows,
         int d_model,
         int vocab_size,
         int vocab_offset,
@@ -143,12 +163,28 @@ extern "C"
         int vocab_size,
         int vocab_offset,
         cudaStream_t stream);
+    cudaError_t launch_embedding_lookup_bf16_source_counted(
+        const uint16_t *embed_data,
+        const int *token_ids,
+        float *output,
+        int capacity,
+        const int *live_rows,
+        int d_model,
+        int vocab_size,
+        int vocab_offset,
+        cudaStream_t stream);
 
     // Embedding lookup - immutable original quantized source blocks
     /** @brief Launch original native source blocks with setup-bound immutable grids. */
     cudaError_t launch_embedding_lookup_native(
         const void *source, const int *token_ids, float *output,
         int num_tokens, int d_model, int vocab_size, int vocab_offset,
+        llaminar2::NativeEmbeddingLayout layout,
+        llaminar2::NativeEmbeddingIQTables tables, cudaStream_t stream);
+    /** @brief Launch original native source blocks reading only the device-counted live prefix. */
+    cudaError_t launch_embedding_lookup_native_counted(
+        const void *source, const int *token_ids, float *output,
+        int capacity, const int *live_rows, int d_model, int vocab_size, int vocab_offset,
         llaminar2::NativeEmbeddingLayout layout,
         llaminar2::NativeEmbeddingIQTables tables, cudaStream_t stream);
 }
@@ -2126,6 +2162,7 @@ namespace llaminar2
         dynamic_token_count_ = 0;
         device_token_ids_active_ = false;
         device_token_ids_ = nullptr;
+        live_rows_device_ = nullptr;
         device_token_count_ = 0;
         preload_stream_ = nullptr;
         // h_token_ids_ buffer is preserved — it's reusable for the next session
@@ -2203,6 +2240,11 @@ namespace llaminar2
         }
         if (validate_gpu_ptrs &&
             !validateCudaPointerForDevice(d_token_ids, dev, "TOKEN_IDS", /*fail_on_query_error=*/true))
+        {
+            return false;
+        }
+        if (live_rows_device_ && validate_gpu_ptrs &&
+            !validateCudaPointerForDevice(live_rows_device_, dev, "LIVE_ROWS", /*fail_on_query_error=*/true))
         {
             return false;
         }
@@ -2296,10 +2338,15 @@ namespace llaminar2
                                               : static_cast<int>(embed_table->rows());
             const int launch_vocab_offset = explicit_vocab_range_ ? vocab_offset_ : 0;
             CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::EMBEDDING_LOOKUP, gpu_stream_);
-            err = launch_embedding_lookup(d_embed, d_token_ids, d_output,
-                                          num_tokens, d_model,
-                                          launch_vocab_size, launch_vocab_offset,
-                                          static_cast<cudaStream_t>(gpu_stream_));
+            err = live_rows_device_
+                      ? launch_embedding_lookup_counted(d_embed, d_token_ids, d_output,
+                                                        num_tokens, live_rows_device_, d_model,
+                                                        launch_vocab_size, launch_vocab_offset,
+                                                        static_cast<cudaStream_t>(gpu_stream_))
+                      : launch_embedding_lookup(d_embed, d_token_ids, d_output,
+                                                num_tokens, d_model,
+                                                launch_vocab_size, launch_vocab_offset,
+                                                static_cast<cudaStream_t>(gpu_stream_));
             if (err != cudaSuccess)
             {
                 fprintf(stderr, "[CUDAEmbeddingKernelT] FP32 kernel launch failed: %s\n",
@@ -2337,15 +2384,30 @@ namespace llaminar2
                                               : static_cast<int>(embed_table->rows());
             const int launch_vocab_offset = explicit_vocab_range_ ? vocab_offset_ : 0;
             CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::EMBEDDING_LOOKUP, gpu_stream_);
-            err = table_type == TensorType::FP16
-                      ? launch_embedding_lookup_fp16_source(
-                            d_embed, d_token_ids, d_output, num_tokens, d_model,
-                            launch_vocab_size, launch_vocab_offset,
-                            static_cast<cudaStream_t>(gpu_stream_))
-                      : launch_embedding_lookup_bf16_source(
-                            d_embed, d_token_ids, d_output, num_tokens, d_model,
-                            launch_vocab_size, launch_vocab_offset,
-                            static_cast<cudaStream_t>(gpu_stream_));
+            if (live_rows_device_)
+            {
+                err = table_type == TensorType::FP16
+                          ? launch_embedding_lookup_fp16_source_counted(
+                                d_embed, d_token_ids, d_output, num_tokens, live_rows_device_, d_model,
+                                launch_vocab_size, launch_vocab_offset,
+                                static_cast<cudaStream_t>(gpu_stream_))
+                          : launch_embedding_lookup_bf16_source_counted(
+                                d_embed, d_token_ids, d_output, num_tokens, live_rows_device_, d_model,
+                                launch_vocab_size, launch_vocab_offset,
+                                static_cast<cudaStream_t>(gpu_stream_));
+            }
+            else
+            {
+                err = table_type == TensorType::FP16
+                          ? launch_embedding_lookup_fp16_source(
+                                d_embed, d_token_ids, d_output, num_tokens, d_model,
+                                launch_vocab_size, launch_vocab_offset,
+                                static_cast<cudaStream_t>(gpu_stream_))
+                          : launch_embedding_lookup_bf16_source(
+                                d_embed, d_token_ids, d_output, num_tokens, d_model,
+                                launch_vocab_size, launch_vocab_offset,
+                                static_cast<cudaStream_t>(gpu_stream_));
+            }
             if (err != cudaSuccess)
             {
                 LOG_ERROR("[CUDAEmbeddingKernelT] Native " << tensorTypeName(table_type)
@@ -2388,10 +2450,15 @@ namespace llaminar2
                 return false;
             }
             const auto &weights = *prepared->weights;
-            err = launch_embedding_lookup_native(weights.device_data, d_token_ids, d_output,
-                num_tokens, d_model, static_cast<int>(weights.vocab_size),
-                static_cast<int>(weights.vocab_offset), weights.layout,
-                weights.iq_tables, static_cast<cudaStream_t>(gpu_stream_));
+            err = live_rows_device_
+                      ? launch_embedding_lookup_native_counted(weights.device_data, d_token_ids, d_output,
+                            num_tokens, live_rows_device_, d_model, static_cast<int>(weights.vocab_size),
+                            static_cast<int>(weights.vocab_offset), weights.layout,
+                            weights.iq_tables, static_cast<cudaStream_t>(gpu_stream_))
+                      : launch_embedding_lookup_native(weights.device_data, d_token_ids, d_output,
+                            num_tokens, d_model, static_cast<int>(weights.vocab_size),
+                            static_cast<int>(weights.vocab_offset), weights.layout,
+                            weights.iq_tables, static_cast<cudaStream_t>(gpu_stream_));
             if (err != cudaSuccess)
             {
                 LOG_ERROR("[CUDAEmbeddingKernelT] Original-source embedding launch failed: "

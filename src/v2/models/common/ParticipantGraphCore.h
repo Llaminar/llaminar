@@ -722,7 +722,8 @@ namespace llaminar2
             std::vector<TPAllreduceSidebandWorkspaceBinding> sideband_workspace_bindings = {},
             std::optional<std::string> precision_override = std::nullopt,
             std::optional<NativeAllreduceRequestRows> request_rows = std::nullopt,
-            std::optional<ForwardExecutionPhase> phase_override = std::nullopt) const;
+            std::optional<ForwardExecutionPhase> phase_override = std::nullopt,
+            std::optional<NativeCollectiveRows> live_rows_override = std::nullopt) const;
 
         std::unique_ptr<IComputeStage> createDisjointOwnerSlotAllreduceStage(
             TensorBase *buffer,

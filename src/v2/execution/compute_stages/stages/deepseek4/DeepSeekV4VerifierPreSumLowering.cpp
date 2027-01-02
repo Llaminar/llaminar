@@ -318,7 +318,9 @@ namespace
             planes_ = {in[0], in[1], in[2], in[3], out[0], out[1]};
             requireRegion(planes_[0] && planes_[1] && planes_[2] && planes_[4] && planes_[5] && (!s.index || planes_[3]),
                 "decode rows need the FP8 planes of every attention projection");
-            requireRegion(s.rows > 0 && s.partial && all.read.extent.rows == s.rows && !all.read.extent.liveRows && all.queryFinish.positions &&
+            requireRegion(s.rows > 0 && s.partial && all.read.extent.rows == s.rows &&
+                all.read.extent.liveRows == reinterpret_cast<const std::int32_t *>(decodeRows_->liveRows) &&
+                all.queryFinish.positions &&
                 all.compressor.has_value() == s.attentionCarry && all.indexer.has_value() == s.index && s.indexerCarry == s.index,
                 "decode rows need exact rows, their position words and the projections of the layer kind");
             const auto of = [](const auto &plane) { return plane ? plane->matrix() : decode_flow::ExactMatrix{}; };

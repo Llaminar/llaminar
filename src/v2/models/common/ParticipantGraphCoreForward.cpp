@@ -1010,10 +1010,17 @@ namespace llaminar2
         embed_output = resolveEmbeddingDestination(hooks, embed_output);
         const BufferId embed_buffer_id = resolveEmbeddingBufferId(hooks);
 
+        const int32_t *const embed_live_rows =
+            device.is_cuda() && input.sequence_lengths_device &&
+                    (input.serving_piece_rows_device || config_.grouped_mtp_verifier)
+                ? input.sequence_lengths_device
+                : nullptr;
+
         EmbeddingStage::Params embed_params;
         embed_params.embed_table = modelEmbeddingTable();
         embed_params.token_ids = input.token_ids;
         embed_params.token_ids_device = input.token_ids_device;
+        embed_params.live_rows_device = embed_live_rows;
         embed_params.output = embed_output;
         embed_params.num_tokens = total_tokens;
         embed_params.d_model = config_.d_model;
@@ -1038,7 +1045,11 @@ namespace llaminar2
             auto allreduce_stage = createTPAllreduceStage(
                 embed_output, allreduce_count, device, -1,
                 /*is_attention=*/false, "embedding_allreduce",
-                embed_buffer_id);
+                embed_buffer_id, {}, std::nullopt, std::nullopt, std::nullopt,
+                embed_live_rows
+                    ? std::optional<NativeCollectiveRows>(
+                          NativeCollectiveRows(DeviceRowRange::deviceCounted(total_tokens, embed_live_rows), config_.d_model))
+                    : std::nullopt);
             if (allreduce_stage)
             {
                 graph.addNode("embedding_allreduce", std::move(allreduce_stage), device);

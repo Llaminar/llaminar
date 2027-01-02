@@ -31,6 +31,26 @@ namespace llaminar2
                        : Work::Original;
         }
 
+        std::optional<DeviceRowRange> deepSeekV4HCLiveRows(
+            const ParticipantGraphCore &core,
+            DeviceId device,
+            int rows,
+            const StageRows &stage_rows,
+            DeepSeekV4PrimitiveStage::Params::HCWork work)
+        {
+            if (work != DeepSeekV4PrimitiveStage::Params::HCWork::NativeCounted)
+                return std::nullopt;
+            if (auto prefill = core.prefillCollectiveRows(device, rows))
+                return prefill;
+            if (stage_rows.liveRows)
+            {
+                if (const auto *native = std::get_if<NativeIntInput>(&stage_rows.liveRows->value);
+                    native && native->owner == device && native->data && native->capacity == 1)
+                    return DeviceRowRange::deviceCounted(rows, native->data);
+            }
+            return std::nullopt;
+        }
+
         FloatBinding dsv4Buffer(ActivationBuffers &buffers, BufferId role)
         {
             const auto id = buffers.idFor(role);
@@ -119,7 +139,7 @@ namespace llaminar2
         const auto stage_rows = core.modelExtensionRows(rows, device);
         using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
         const auto work = attention ? Work::Original : deepSeekV4HCWork(config, device, stage_rows);
-        const auto live = work == Work::NativeCounted ? core.prefillCollectiveRows(device, rows) : std::nullopt;
+        const auto live = deepSeekV4HCLiveRows(core, device, rows, stage_rows, work);
         const std::string mixes = addDeepSeekV4MixGEMM(
             core, graph, mix_prefix + "mixes", site.fn, buffers.current_hidden,
             buffers.idFor(BufferId::HIDDEN_STATE), rows, device, live);
@@ -209,8 +229,7 @@ namespace llaminar2
         const auto stage_rows = compact_terminal ? StageRows{1, std::nullopt}
                                                  : core.modelExtensionRows(rows, device);
         const auto work = deepSeekV4HCWork(config, device, stage_rows);
-        using Work = DeepSeekV4PrimitiveStage::Params::HCWork;
-        const auto live = work == Work::NativeCounted ? core.prefillCollectiveRows(device, rows) : std::nullopt;
+        const auto live = deepSeekV4HCLiveRows(core, device, rows, stage_rows, work);
         // A sharded head is lowered into one ingress whose row body is the same at every width, one included. A whole
         // device keeps the standalone projection and needs its decode-equivalent path.
         const bool sharded = config.tp_config && config.tp_config->worldSize() > 1;

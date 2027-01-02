@@ -617,6 +617,7 @@ namespace llaminar2
              * consults `mtp.enabled` before launching either transaction.
              */
             return servingDecodeRows() ||
+                   grouped_mtp_verifier ||
                    (retainsMTPGraphCapacity(mtp) &&
                     (compute_all_position_logits ||
                      live_mtp_request_batch_condition));

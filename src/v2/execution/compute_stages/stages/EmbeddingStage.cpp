@@ -245,6 +245,7 @@ namespace llaminar2
                          : static_cast<int>(embed_table_base->rows());
         kernel->setVocabRange(params_.vocab_offset, local_vocab_size);
         kernel->setAllowOutOfRangeTokenIds(allowsZeroOutput());
+        kernel->setDynamicLiveRowsDevice(params_.token_batches ? nullptr : params_.live_rows_device);
 
         // Handle batched vs single sequence input
         if (params_.token_batches)

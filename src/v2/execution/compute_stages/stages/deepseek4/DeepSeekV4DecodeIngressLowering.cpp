@@ -280,7 +280,11 @@ namespace
                 if (const auto &t = decl_.priorTape)
                 {
                     const auto *counted = prefill();
-                    require((verifier() ? !t->rows && t->window >= extent().rows
+                    const auto e = extent();
+                    const bool validVerifierTape = verifier() && t->window >= e.rows &&
+                        (e.liveRows ? (t->rows && *t->rows == DeviceRowRange::deviceCounted(e.rows, e.liveRows).captureIdentity())
+                                    : !t->rows);
+                    require((verifier() ? validVerifierTape
                                         : counted && t->rows && *t->rows == counted->rows.captureIdentity()) &&
                         t->root.buffer == BufferId::DSPARK_CONTEXT_CAPTURE && t->root.tensor && !t->root.byteOffset &&
                         t->window > 0 && t->ordinal >= 0 && t->ordinal < t->layers &&
@@ -659,7 +663,7 @@ namespace
                 }
                 if (p->denseGrid) mix(p->denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Ingress));
             }
-            else if (const auto *v = verifier()) mix(v->width);
+            else if (const auto *v = verifier()) { mix(v->width); mix(reinterpret_cast<std::uintptr_t>(v->liveRows)); }
             else mix(reinterpret_cast<std::uintptr_t>(std::get<ExactDecodeRow>(rows_).snapshot().cached_tokens));
             // Authenticate every frozen HC read, head-norm/RoPE/QAT, and optional
             // folded prior-FFN scalar and weight root into the capture variant.
@@ -756,7 +760,7 @@ namespace
         RowExtent extent() const noexcept
         {
             if (const auto *p = prefill()) return {p->rows.physicalRows(), p->rows.countOwner()};
-            if (const auto *v = verifier()) return {v->width, nullptr};
+            if (const auto *v = verifier()) return {v->width, v->liveRows};
             return {1, nullptr};
         }
         /** @return Original device positions for the admitted phase. */
@@ -1085,7 +1089,7 @@ static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows,
             "verifier ingress requires exact CUDA rows and independently owned tentative publication");
     const auto device = p ? p->device : (v ? v->positions.owner : std::get<ExactDecodeRow>(rows).device());
     const auto capacity = p ? p->rows.physicalRows() : (v ? v->width : 1);
-    const auto *count = p ? p->rows.countOwner() : nullptr;
+    const auto *count = p ? p->rows.countOwner() : (v ? v->liveRows : nullptr);
     GraphComposer compose(graph);
     std::vector<GraphNodeRef> members;
     const auto node = [&](const GraphNodeRef &ref) -> const ComputeNode & {
