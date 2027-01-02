@@ -61,22 +61,58 @@ def compilers(own: Path | None = None) -> int:
     return count
 
 
+def throttled_seconds() -> float:
+    """CPU time the quota of this container has withheld so far, added up over its CPUs. Zero without such a quota."""
+    for path, field, unit in ((Path("/sys/fs/cgroup/cpu/cpu.stat"), "throttled_time", 1e9), (Path("/sys/fs/cgroup/cpu.stat"), "throttled_usec", 1e6)):
+        try:
+            return float(dict(line.split() for line in path.read_text().splitlines())[field]) / unit
+        except (OSError, KeyError, ValueError):
+            continue
+    return 0.0
+
+
+def thread_seconds(own: Path) -> dict[tuple[int, int], tuple[str, float]]:
+    """CPU seconds of every thread of the measured binary so far, by process and thread."""
+    found, tick = {}, os.sysconf("SC_CLK_TCK")
+    for process in Path("/proc").iterdir():
+        try:
+            if not process.name.isdigit() or Path(os.readlink(process / "exe")) != own:
+                continue
+            for thread in (process / "task").iterdir():
+                stat = (thread / "stat").read_text()
+                fields = stat[stat.rindex(")") + 2:].split()
+                found[int(process.name), int(thread.name)] = (stat[stat.index("(") + 1:stat.rindex(")")], (int(fields[11]) + int(fields[12])) / tick)
+        except OSError:
+            continue
+    return found
+
+
 class HostLoad(threading.Thread):
-    """Samples compiler processes and the load average once a second."""
+    """Samples compiler processes, the load average and the CPU quota once a second; the CPU time of every own thread every five."""
 
     def __init__(self, own: Path) -> None:
         super().__init__(daemon=True)
         self.own = own
-        self.samples: list[tuple[float, int, float]] = []
+        self.samples: list[tuple[float, int, float, float]] = []
+        self.threads: list[tuple[float, dict]] = []
         self.done = threading.Event()
 
     def run(self) -> None:
         while not self.done.wait(1.0):
-            self.samples.append((time.time(), compilers(self.own), os.getloadavg()[0]))
+            self.samples.append((time.time(), compilers(self.own), os.getloadavg()[0], throttled_seconds()))
+            if len(self.samples) % 5 == 0:
+                self.threads.append((time.time(), thread_seconds(self.own)))
 
     def between(self, begin: float, end: float) -> dict:
         inside = [s for s in self.samples if begin <= s[0] <= end]
-        return {"samples": len(inside), "samples_with_compilers": sum(s[1] > 0 for s in inside),
+        threads = [s for s in self.threads if begin <= s[0] <= end and s[1]]
+        busy = []
+        if len(threads) > 1:
+            (t0, first), (t1, last) = threads[0], threads[-2]  # the last sample may fall into the exit
+            busy = sorted(((cpu - first.get(key, (name, 0.0))[1]) / max(t1 - t0, 1.0), name, *key) for key, (name, cpu) in last.items())[::-1]
+        return {"throttled_cpu_s": round(inside[-1][3] - inside[0][3], 1) if inside else None,
+                "own_cpus": round(sum(b[0] for b in busy), 2), "busiest_threads": [[round(b[0], 2), *b[1:]] for b in busy if b[0] >= 0.02],
+                "samples": len(inside), "samples_with_compilers": sum(s[1] > 0 for s in inside),
                 "most_compilers": max((s[1] for s in inside), default=0), "mean_load": round(statistics.fmean([s[2] for s in inside]), 1) if inside else None}
 
 
