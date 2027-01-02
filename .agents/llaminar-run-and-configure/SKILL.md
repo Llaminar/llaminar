@@ -119,7 +119,7 @@ Dynamic residency maintenance & LLEP:
 |---|---|
 | Histogram cadence & adaptive growth | `--moe-residency-maintenance-window`, `--moe-residency-maintenance-max-window`, `--moe-residency-maintenance-window-growth` |
 | Move payoff lifetime | `--moe-migration-payoff-horizon-tokens` |
-| Preallocated movement capacity | `--moe-migration-transfer-slots` |
+| Preallocated movement capacity (larger default when experts are declared on GPUs and CPUs) | `--moe-migration-transfer-slots` |
 | Background GPU submission concurrency | `--moe-migration-execution-streams` (`1..slots`) |
 | Active cycles per wave | `--moe-migration-cycles-per-wave` (`1..slots`) |
 | Skew & benefit thresholds | `--moe-dynamic-imbalance-threshold-permille`, `--moe-dynamic-min-improvement-permille` |

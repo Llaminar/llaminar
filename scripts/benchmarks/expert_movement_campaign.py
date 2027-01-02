@@ -71,6 +71,15 @@ def throttled_seconds() -> float:
     return 0.0
 
 
+def host_seconds() -> float:
+    """CPU seconds that all processes of this machine have used so far, also those outside this container."""
+    try:
+        fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+    except (OSError, IndexError):
+        return 0.0
+    return sum(int(fields[i]) for i in (0, 1, 2, 5, 6, 7)) / os.sysconf("SC_CLK_TCK")
+
+
 def thread_seconds(own: Path) -> dict[tuple[int, int], tuple[str, float]]:
     """CPU seconds of every thread of the measured binary so far, by process and thread."""
     found, tick = {}, os.sysconf("SC_CLK_TCK")
@@ -88,13 +97,14 @@ def thread_seconds(own: Path) -> dict[tuple[int, int], tuple[str, float]]:
 
 
 class HostLoad(threading.Thread):
-    """Samples compiler processes, the load average and the CPU quota once a second; the CPU time of every own thread every five."""
+    """Samples compiler processes, the load average and the CPU quota once a second; own and total CPU time every five."""
 
     def __init__(self, own: Path) -> None:
         super().__init__(daemon=True)
         self.own = own
         self.samples: list[tuple[float, int, float, float]] = []
         self.threads: list[tuple[float, dict]] = []
+        self.host: list[float] = []  # total CPU seconds of the machine, beside each entry of `threads`
         self.done = threading.Event()
 
     def run(self) -> None:
@@ -102,15 +112,19 @@ class HostLoad(threading.Thread):
             self.samples.append((time.time(), compilers(self.own), os.getloadavg()[0], throttled_seconds()))
             if len(self.samples) % 5 == 0:
                 self.threads.append((time.time(), thread_seconds(self.own)))
+                self.host.append(host_seconds())
 
     def between(self, begin: float, end: float) -> dict:
         inside = [s for s in self.samples if begin <= s[0] <= end]
         threads = [s for s in self.threads if begin <= s[0] <= end and s[1]]
+        rows = [(s[0], sum(cpu for _, cpu in s[1].values()), h) for s, h in zip(self.threads, self.host) if begin <= s[0] <= end and s[1]]
+        foreign = [max(0.0, ((h1 - h0) - (c1 - c0)) / (t1 - t0)) for (t0, c0, h0), (t1, c1, h1) in zip(rows, rows[1:-1])]
         busy = []
         if len(threads) > 1:
             (t0, first), (t1, last) = threads[0], threads[-2]  # the last sample may fall into the exit
             busy = sorted(((cpu - first.get(key, (name, 0.0))[1]) / max(t1 - t0, 1.0), name, *key) for key, (name, cpu) in last.items())[::-1]
         return {"throttled_cpu_s": round(inside[-1][3] - inside[0][3], 1) if inside else None,
+                "foreign_cpus": round(statistics.fmean(foreign), 1) if foreign else None, "most_foreign_cpus": round(max(foreign), 1) if foreign else None,
                 "own_cpus": round(sum(b[0] for b in busy), 2), "busiest_threads": [[round(b[0], 2), *b[1:]] for b in busy if b[0] >= 0.02],
                 "samples": len(inside), "samples_with_compilers": sum(s[1] > 0 for s in inside),
                 "most_compilers": max((s[1] for s in inside), default=0), "mean_load": round(statistics.fmean([s[2] for s in inside]), 1) if inside else None}

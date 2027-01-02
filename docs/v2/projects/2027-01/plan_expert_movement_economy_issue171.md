@@ -271,12 +271,31 @@ capacity resolver.
 
 ### Step 6: final proof
 
-- Three pairs for each of the three workloads, with the repeat rule above and the final binary, on the `master` of that day.
-- **Pass:** all three pairs positive, for each workload we claim. Report the others as not claimed. Six pairs were planned.
-  Three are enough, because in step 1 the three runs of each fixed arm differed by at most 1%.
-- Identical output tokens in every pair, and byte-identical logits after reset and replay.
+Moving is plain `--moe-residency-maintenance dynamic`, as a user gets it. Binary of `a9184a3ef`, which contains `master`
+`1dfb6f407`. Seconds from the first request to process exit, in fresh processes with alternating order.
+
+**Rules, fixed on 2027-01-02 before the first counted run**
+
+- A pair counts when other programs used at most 10 CPUs on average during both runs. Otherwise it is repeated, whoever won.
+- A workload is claimed after three counted pairs won with identical tokens. It ends with its first counted pair lost.
+- The other sessions on this machine pause their builds and tests while a block of pairs runs.
+
+**First attempt, not counted.** Three other sessions compiled and tested on the same 64 CPUs. Every pair, including the lost ones:
+
+| Workload | Fixed | Moving | Won | What disturbed it |
+|---|---|---|---|---|
+| stable | 97.7 | 115.8 | no | 32 compilers beside the moving run |
+| stable | 101.5 | 86.5 | yes | one compiler beside both |
+| stable | 98.2 | 100.2 | no | not recorded; single prompt chunks took 4 s instead of 1.7 s |
+| changing | 92.3 | 96.6 | no | 899 s of CPU time withheld by the quota, usually 65 to 120 s |
+| decode | 127.0 | 118.4 | yes | both runs far above the usual 104 s |
+
+**Also needed**
+
+- Kernel inventory and zero spills of the same binary, on `master` plus our changes.
+- Byte-identical logits after reset and replay.
 - Two-GPU runs without CPU experts are unchanged.
-- Unit tests, `ProductionTestPreflight`, zero spills if a kernel changed, and a ROCm build in CI.
+- Unit tests and `ProductionTestPreflight` tests of everything touched, and a ROCm build in CI.
 
 ## 5. Pull requests
 

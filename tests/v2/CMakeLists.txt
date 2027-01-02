@@ -27060,6 +27060,18 @@ if(HAVE_CUDA OR HAVE_ROCM)
         TIMEOUT 60
         NO_MODELS
     )
+    if(HAVE_CUDA)
+        # A finite pass beside inference once stalled a decode step for up to 190 ms.
+        add_v2_test(V2_Integration_MappedTransferFinitePassGivesWay_CUDA
+            COMMAND $<TARGET_FILE:v2_unit_gpu_expert_transfer>
+                    --gtest_filter=MappedTransferProgressEpochIntegration.CUDAFinitePassGivesWayToInferenceAndResumes
+                    --gtest_brief=1
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;TransferEngine;MoE;ExpertOverlay;ByteExact;Regression"
+            GPU_DEVICES 1 MPI_PROCS 1 NO_MODELS TIMEOUT 30)
+        if(TEST V2_Integration_MappedTransferFinitePassGivesWay_CUDA)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MappedTransferFinitePassGivesWay_CUDA)
+        endif()
+    endif()
     foreach(_maintenance_backend CUDA ROCm)
         if((_maintenance_backend STREQUAL "CUDA" AND NOT HAVE_CUDA) OR
            (_maintenance_backend STREQUAL "ROCm" AND NOT HAVE_ROCM))
