@@ -111,6 +111,10 @@ it so that all nodes keep the same free memory, each rank claims the part on its
 plan of all ranks of a host, with 1.5 GiB per rank for the code and the runtimes that no plan contains, must also fit the memory limit of its control group; ranks with
 separate limits are counted as if they shared one. A node-local memory-mapped table (existing `ImmutableRowStorage::MemoryMapped`) is an
 explicit, separately measured mode, never entered automatically; the NFS volume is not a supported source for it.
+On a local disk it is slow for two reasons, neither of them the disk. One thread reads one row after the other: the 384,000 rows of an 8,000-token prompt took 25.5 s this
+way and 0.7 s with 64 readers. And the table is mapped in 1,024 windows of 64 KiB, which 96% of the rows miss: each then costs an unmapping, which interrupts
+every core of the process. That is 3 us per row in a process with one thread, 15 us beside 31 busy ones, and about 10 us in the server, with all pages in
+the page cache. A standing mapping of the whole table needs 0.06 us. Prompts need 13 to 38 distinct 4 KiB pages per token.
 On this node the full 209 GB table would take the root file system that holds `/scratch` from 72% to about 86%.
 
 **Host memory outside or above the plan.** One rank with two cards and its CPU (`cards=cuda:0,cuda:1` with `cpu:0`) plans the workspace of
@@ -254,6 +258,15 @@ Authority: `encoding/encoding.py` of the model repository. Golden texts: `script
   once per system message. One slot keeps it, and only another system message takes its place.
 - Options: `--prefix-cache-slots` (default 5) and `--no-prefix-cache`. The storage tiers of the other models are refused: they find a prompt by its blocks and
   pass every entry through the host, and here no block can be resumed.
+- **Cost:** 31 MiB per slot and card at 32,704 tokens, so 154 MiB for five. In the plan of `2xCUDA + 2xCPU` that is 224.0 instead of 224.4 experts per layer on
+  the cards. Fewer slots take less. A saved prompt of 8,000 tokens is back after 0.5 ms, its logits read by the host included. Requests without reuse keep
+  their bytes and, within noise, their speed.
+- **Complete model, 31 rounds of three coding tasks, with a request for a title between the rounds:** every answer had the same tokens with and without reuse. In the
+  longest task (14 rounds, last prompt 28,373 tokens) the cards read 28,373 prompt tokens instead of 294,099, and all rounds together took 189 s instead of
+  366 s, of which decode takes about 117 s in both. The n-gram table was mapped from a local disk. The rounds with reuse ran first and read its rows from
+  the disk; the repeats found them in the page cache. So the gain is understated, while every second in both columns is longer than with the table in RAM.
+- A second conversation behind a system message of 5,597 tokens took 1.4 s with its 64 new tokens, and 7.0 s when everything was read. What saving the point costs
+  the first conversation is an estimate (0.25 s), not a measurement.
 - Limits: the slots end with the process, and a format without tools drops old reasoning, which changes the last token of the saved prompt.
 
 ## Reuse
