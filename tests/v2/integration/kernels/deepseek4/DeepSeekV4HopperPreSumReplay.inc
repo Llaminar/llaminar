@@ -1983,7 +1983,7 @@ TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
         };
 
         struct Shape { unsigned count, width; };
-        for (const auto [count, width] : std::array<Shape, 5>{{{16u, 2u}, {24u, 3u}, {32u, 4u}, {48u, 6u}, {64u, 8u}}})
+        for (const auto [count, width] : std::array<Shape, 7>{{{12u, 3u}, {16u, 2u}, {18u, 3u}, {24u, 3u}, {32u, 4u}, {48u, 6u}, {64u, 8u}}})
         {
             SCOPED_TRACE(::testing::Message() << "count=" << count << " width=" << width);
             CUDA_OK(cudaMemset(banksBuf.data, 0, banksBuf.count));
@@ -2000,6 +2000,7 @@ TEST_F(DeepSeekV4CUDAKernels, WideSeatsPreAttentionEqualsSerialRows)
             ASSERT_TRUE(served.instantiate());
 
             const std::vector<std::array<int, seats>> seatStartCases = {
+                {0, 1, 2, 3, 4, 5, 6, 7},                          // Short context: stresses OutputB vs pre-split state & partial-tile OutputB
                 {100, 100, 100, 100, 100, 100, 100, 100},          // Non-sliding raw + CSA !scoring prefix reuse
                 {140, 140, 140, 140, 140, 140, 140, 140},          // Sliding raw shift + aligned compressed
                 {3, 100, 124, 126, 127, 134, 254, 700},            // Mixed non-scoring boundaries (127/128 straddle, mod-4, mod-128!)

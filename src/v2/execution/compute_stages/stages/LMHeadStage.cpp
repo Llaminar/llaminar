@@ -1229,7 +1229,7 @@ namespace llaminar2
                 ? dynamic_cast<cuda::CUDAFloatingPointGemmKernel *>(lm_gemm)
                 : nullptr;
             if (fp_gemm_m1 && fp_gemm_m1->canUseBF16ExactTCLMHead(
-                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor))
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor, lm_activation_offset))
             {
                 gemm_ok = fp_gemm_m1->multiply_bf16_exact_tc_lmhead(
                     hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, lm_activation_offset);
@@ -1420,7 +1420,7 @@ namespace llaminar2
                 ? dynamic_cast<cuda::CUDAFloatingPointGemmKernel *>(lm_gemm)
                 : nullptr;
             if (fp_gemm_ord && fp_gemm_ord->canUseBF16ExactTCLMHead(
-                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor))
+                    hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor, lm_activation_offset))
             {
                 success = fp_gemm_ord->multiply_bf16_exact_tc_lmhead(
                     hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, lm_activation_offset);
@@ -1513,6 +1513,7 @@ namespace llaminar2
         // Selection writes every compact destination, including clamped indices.
         // Inheriting the source request's count here would change that row domain.
         if (materialized) original_rows = DeviceRowRange::fullyActive(lm_m);
+        auto verifier_rows = lm_gemm->beginVerifierDecodeEquivalentScope(original_rows);
 #ifdef HAVE_CUDA
         if (is_gpu && params_.device_id.is_cuda() && params_.serial_equivalent_partition_width == 0)
         {
@@ -1520,9 +1521,10 @@ namespace llaminar2
                 fp_gemm && fp_gemm->canUseBF16ExactTCLMHead(
                     hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, params_.bias_tensor))
             {
-                const DeviceRowRange *row_ptr = original_rows.has_value() ? &(*original_rows) : nullptr;
+                const DeviceRowRange *const prefix_rows = ITensorGemm::VerifierKernelModeScope::prefixForFloating(lm_m);
+                const DeviceRequestRowRanges *const req_rows = ITensorGemm::VerifierKernelModeScope::requestsFor(lm_m);
                 if (!fp_gemm->multiply_bf16_exact_tc_lmhead(
-                        hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, 0, row_ptr, nullptr))
+                        hidden_states, logits, lm_m, params_.vocab_size, params_.d_model, 0, prefix_rows, req_rows))
                 {
                     LOG_ERROR("[LMHeadStage] Batch-invariant 3-limb BF16 TC LM-head failed");
                     return false;
@@ -1562,7 +1564,6 @@ namespace llaminar2
                 }
             }
         }
-        auto verifier_rows = lm_gemm->beginVerifierDecodeEquivalentScope(original_rows);
         std::optional<VerifierProjectionBundleBinding> operation;
         if (materialized && params_.serial_equivalent_partition_width == 0)
             operation = VerifierProjectionBundleBinding::bind(
