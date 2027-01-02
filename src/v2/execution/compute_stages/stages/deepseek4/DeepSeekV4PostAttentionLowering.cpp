@@ -782,14 +782,16 @@ namespace
                         !block.byteOffset && sum.tensor_buffer_id == block.buffer && sum.precision == (packed ? "bf16" : "fp32") &&
                         (!packed || sum.arithmetic_policy == TPAllreduceArithmeticPolicy::NativeCollective) &&
                         sum.count == static_cast<std::size_t>(e.rows) * read_.hidden && !sum.request_rows &&
-                        (prefill() ? (sum.live_rows && sum.live_rows->payload() == payload && p.live_rows &&
+                        ((prefill() || e.liveRows) ? (sum.live_rows && sum.live_rows->payload() == payload && p.live_rows &&
                             sum.live_rows->rows().captureIdentity() == p.live_rows->captureIdentity() &&
                             sum.live_rows->elementsPerRow() == static_cast<std::size_t>(read_.hidden)) : !sum.live_rows);
                 };
                 const bool originalRows = prefill()
                     ? p.phase == MoEOverlayServicePhaseHint::Prefill && p.live_rows &&
                         p.live_rows->captureIdentity() == prefill()->rows.captureIdentity()
-                    : verifier() ? p.phase == MoEOverlayServicePhaseHint::GroupedVerifier && !p.live_rows
+                    : verifier() ? (p.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
+                        (e.liveRows ? (p.live_rows && p.live_rows->captureIdentity() == DeviceRowRange::deviceCounted(e.rows, e.liveRows).captureIdentity())
+                                    : !p.live_rows))
                     : p.phase == MoEOverlayServicePhaseHint::Decode && !p.live_rows && e.rows == 1;
                 requirePost(originalRows && !hosted_ &&
                     p.hidden.tensor == router_.input && p.routing_indices.tensor == router_.output_indices &&
@@ -901,7 +903,7 @@ namespace
                     rows->scratchBytes >= static_cast<std::size_t>(e.rows) * decode_flow::kPostRowScratchBytes &&
                     rows->banksBytes >= (static_cast<std::size_t>(e.rows) + 1u) * sizeof(decode_flow::PostAttentionBank),
                     "DeepSeek-V4 verifier rows as decode rows need the dataflow shape of the layer and their admitted memory");
-                if (static_cast<unsigned>(e.rows) >= backend::PackedDecodePostAttentionRowsProgram::kGroupedMinRows)
+                if (static_cast<unsigned>(e.rows) >= backend::PackedDecodePostAttentionRowsProgram::kGroupedMinRows || rows->liveRows != nullptr)
                 {
                     servingWideTableName_ = "dsv4_post_wide_table_" + std::to_string(e.rows) + "_" + cut.terminal.name();
                     requirements_.buffers.push_back({servingWideTableName_,
@@ -1089,6 +1091,7 @@ namespace
             if (mapped_) h = (h ^ 0x4d41505045444631ull) * 1099511628211ull; // MAPPEDF1: canonical raw fragments
             for (const void *ptr : {static_cast<const void *>(router_.input), static_cast<const void *>(extent().liveRows),
                 static_cast<const void *>(routedRuntime()),
+                decodeRows() ? static_cast<const void *>(decodeRows()->liveRows) : nullptr,
                 hosted_ ? static_cast<const void *>(hosted_->dispatch.ticket_storage.get()) : nullptr,
                 hosted_ ? static_cast<const void *>(hosted_->acquire.canonical_route_ticket_storage.get()) : nullptr})
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
@@ -1249,8 +1252,11 @@ namespace
         /** @return Exact original CUDA row authority. */
         RowExtent extent() const
         {
-            const auto *const p = prefill();
-            return p ? RowExtent{p->rows.physicalRows(), p->rows.captureIdentity().count} : RowExtent{verifier() ? verifier()->rows : 1, nullptr};
+            if (const auto *const p = prefill())
+                return RowExtent{p->rows.physicalRows(), p->rows.captureIdentity().count};
+            if (const auto *const v = verifier())
+                return RowExtent{v->rows, v->decodeRows ? reinterpret_cast<const std::int32_t *>(v->decodeRows->liveRows) : nullptr};
+            return RowExtent{1, nullptr};
         }
 
         /** @brief Authenticate local edge, lineage and root before replacing any original graph stage. */
@@ -1764,7 +1770,7 @@ namespace
                     groupedScratchBytes = backend::PackedDecodePostAttentionRowsProgram::groupedScratchBytes(static_cast<unsigned>(m));
                 }
                 program_ = backend::PackedDecodePostAttentionRowsProgram::prepare(device(), rows, generation_, sealCoResidentProcessors(),
-                    wideTable, wideTableBytes, stream, groupedScratch, groupedScratchBytes);
+                    wideTable, wideTableBytes, stream, groupedScratch, groupedScratchBytes, memory->liveRows);
                 return;
             }
             auto *const flow = declaresFlow() && admitsPostAttentionFlow(published)
@@ -1881,8 +1887,13 @@ std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph
     const auto *b = graph.getNode(projection.name());
     OriginalAttentionProjectionCut cut{.grouped = dynamic_cast<const Primitive *>(a->stage.get()),
         .output = dynamic_cast<const GEMMStage *>(b->stage.get())};
+    const auto *live = cut.grouped && cut.grouped->getParams().rows.liveRows
+        ? std::get_if<NativeIntInput>(&cut.grouped->getParams().rows.liveRows->value)
+        : nullptr;
+    const bool validLive = !cut.grouped || !cut.grouped->getParams().rows.liveRows ||
+        (live && live->owner == device && live->data && live->capacity == 1);
     requirePost(device.is_cuda() && width > 0 && a->device == device && b->device == device && cut.grouped && cut.output &&
-        cut.grouped->getParams().rows.capacity == width && !cut.grouped->getParams().rows.liveRows &&
+        cut.grouped->getParams().rows.capacity == width && validLive &&
         std::holds_alternative<Primitive::GroupedProjection>(cut.grouped->getParams().operation),
         "DeepSeek-V4 verifier output requires the original fixed-width Wo region");
     return std::make_unique<RetainedOutputProjection>(device,

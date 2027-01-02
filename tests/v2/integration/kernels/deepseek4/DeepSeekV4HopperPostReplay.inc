@@ -892,6 +892,109 @@ TEST_F(DeepSeekV4CUDAKernels, PostAttentionGroupedRowsFlowEqualsOneRow)
             count, int(isDraft), warm, cold, warm * 43.0 / 1000.0,
             hdr.numUnique, hdr.numChunks, c1Count);
     }
+
+    // Device-counted live-row replay (Issue #163 Stage 2): capture one capacity=32 grouped
+    // program reading *dLiveRows and replay ragged live counts 24 -> 9 -> 32 -> 12 for both
+    // target (placed runtime) and static-expert draft kernels. Active rows must match 1-row
+    // serial execution at 0 ULP, and inactive tail rows must remain untouched (poisoned).
+    DeviceBuffer<std::uint32_t> dLiveRows(1);
+    for (const bool isDraft : {false, true})
+    {
+        constexpr unsigned capacity = 32u;
+        std::vector<backend::PackedDecodePostAttentionBinding> bindings;
+        for (unsigned row = 0; row < capacity; ++row)
+            bindings.push_back(bind(row, reinterpret_cast<Bank *>(banks.data) + row, isDraft));
+        upload(banks, std::vector<std::uint8_t>(banks.count, 0u));
+        CUDA_OK(cudaStreamSynchronize(stream_));
+        const auto counted = Rows::prepare(device, bindings, generation, llaminar2::NativeCoResidencyReservation::none(),
+            wideTable.data, wideTable.count, stream_, groupedScratch.data, Rows::groupedScratchBytes(capacity), dLiveRows.data);
+        ASSERT_EQ(counted.rows(), capacity);
+        llaminar2::CUDAGraphCapture countedGraph(stream_, ordinal);
+        ASSERT_TRUE(countedGraph.beginCapture());
+        counted.record(stream_, generation);
+        ASSERT_TRUE(countedGraph.endCapture());
+        ASSERT_EQ(countedGraph.computeNodeCount(), 1u);
+        ASSERT_TRUE(countedGraph.instantiate());
+
+        for (const unsigned live : {24u, 9u, 32u, 12u})
+        {
+            SCOPED_TRACE(::testing::Message() << "counted draft=" << isDraft << " live=" << live);
+            upload(dLiveRows, std::vector<std::uint32_t>{live});
+            upload(residual, randomVector(residual.count, 10600 + live + (isDraft ? 500 : 0), 0.7f));
+            upload(wo, randomVector(wo.count, 10700 + live + (isDraft ? 500 : 0), 0.4f));
+            {
+                auto b = randomVector(experts, 10800 + live, 0.35f);
+                for (int e = 0; e < 24; ++e) b[e] += 0.9f - 0.03f * float(e);
+                upload(bias, b);
+                auto positive = randomVector(post.count + comb.count, 10900 + live, 0.2f);
+                for (auto &v : positive) v = std::fabs(v) + 0.05f;
+                upload(post, std::vector<float>(positive.begin(), positive.begin() + post.count));
+                upload(comb, std::vector<float>(positive.begin() + post.count, positive.end()));
+            }
+            std::vector<std::pair<const char *, std::vector<std::uint8_t>>> expected;
+            for (const bool runCounted : {false, true})
+            {
+                upload(runtime, initial);
+                upload(owners, std::vector<int>(topK, -919));
+                for (auto *b : {&trunk, &mixes, &normalized, &ffnPost, &ffnComb, &gateScratch, &upScratch, &shared, &routed, &combined, &scales, &hiddenScales,
+                                &logits, &ids, &weights})
+                    upload(*b, std::vector<float>(b->count, poison));
+                for (auto *b : {&codes, &hiddenCodes}) upload(*b, std::vector<std::int8_t>(b->count, -128));
+                seedDecodePost(visits);
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                if (runCounted) ASSERT_TRUE(countedGraph.launch());
+                else
+                    for (unsigned row = 0; row < live; ++row)
+                    {
+                        llaminar2::CUDAGraphCapture graph(stream_, ordinal);
+                        ASSERT_TRUE(graph.beginCapture());
+                        oneRow[row].record(stream_, generation);
+                        ASSERT_TRUE(graph.endCapture());
+                        ASSERT_TRUE(graph.instantiate());
+                        ASSERT_TRUE(graph.launch());
+                        CUDA_OK(cudaStreamSynchronize(stream_));
+                    }
+                CUDA_OK(cudaStreamSynchronize(stream_));
+                std::vector<std::pair<const char *, std::vector<std::uint8_t>>> words;
+                const auto keep = [&](const char *role, const auto &buffer, std::size_t perRow) {
+                    const auto values = download(buffer);
+                    const auto *const bytes = reinterpret_cast<const std::uint8_t *>(values.data());
+                    words.emplace_back(role, std::vector<std::uint8_t>(bytes, bytes + live * perRow * sizeof(values.front())));
+                };
+                keep("streams", trunk, hc * width);
+                keep("mixer results", mixes, mix);
+                keep("normalized row", normalized, width);
+                keep("stream weights", ffnPost, hc);
+                keep("stream combination", ffnComb, hc * hc);
+                keep("hidden codes", hiddenCodes, width);
+                keep("hidden scales", hiddenScales, width / 32);
+                keep("router logits", logits, experts);
+                keep("expert ids", ids, topK);
+                keep("expert weights", weights, topK);
+                keep("shared gate", gateScratch, f);
+                keep("shared up", upScratch, f);
+                keep("shared output", shared, width);
+                keep("routed output", routed, width);
+                keep("combined output", combined, width);
+                if (!runCounted)
+                {
+                    expected = std::move(words);
+                    continue;
+                }
+                for (std::size_t i = 0; i < words.size(); ++i)
+                {
+                    ASSERT_EQ(words[i].second.size(), expected[i].second.size());
+                    const auto [x, y] = std::mismatch(words[i].second.begin(), words[i].second.end(), expected[i].second.begin());
+                    EXPECT_TRUE(x == words[i].second.end()) << "counted live=" << live << " " << words[i].first << " differs first in byte " << (x - words[i].second.begin());
+                }
+                // Verify inactive rows [live, capacity) stay untouched (poisoned).
+                const auto combHost = download(combined);
+                for (unsigned row = live; row < capacity; ++row)
+                    EXPECT_EQ(combHost[row * width], poison) << "inactive row " << row << " was clobbered";
+                if (HasFatalFailure() || HasNonfatalFailure()) return;
+            }
+        }
+    }
 }
 
 void DeepSeekV4CUDAKernels::replayHopperPost(bool flow)

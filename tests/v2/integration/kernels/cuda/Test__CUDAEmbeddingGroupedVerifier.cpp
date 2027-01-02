@@ -598,6 +598,131 @@ TEST_F(Test__CUDAEmbeddingGroupedVerifier,
         embedding_table.get(), nullptr, 1, d_model, &output, nullptr, 0));
     ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
 }
+
+/**
+ * @brief Counted CUDA embedding replay covers every format, sizes its grid to
+ *        `d_model` (zero idle blocks), matches source dequantization bitwise on
+ *        `[0, live)`, and leaves tail output rows `[live, capacity)` untouched
+ *        even when tail token IDs contain poisoned out-of-range values.
+ */
+TEST_F(Test__CUDAEmbeddingGroupedVerifier, CountedLivePrefixPreservesTailAndMatchesFixedBitwise)
+{
+    ScopedCudaStream stream;
+    ASSERT_TRUE(stream.create());
+    const DeviceId device = DeviceId::cuda(0);
+    constexpr int vocab_size = 67;
+    constexpr int d_model = 512;
+    constexpr int capacity = 32;
+    constexpr float kTailSentinel = -777.25f;
+
+    CudaAllocation device_tokens, device_live;
+    ASSERT_TRUE(device_tokens.allocate(capacity * sizeof(int)));
+    ASSERT_TRUE(device_live.allocate(sizeof(int32_t)));
+
+    uint32_t seed = 31415u;
+    for (const auto &format : embeddingVerifierFormats())
+    {
+        SCOPED_TRACE(format.label);
+        auto embedding_table = format.create({vocab_size, d_model}, seed++);
+        ASSERT_NE(embedding_table, nullptr);
+        std::vector<float> source_reference(static_cast<size_t>(vocab_size) * d_model);
+        embedding_table->to_fp32(source_reference.data());
+
+        std::shared_ptr<PreparedEmbeddingHandle> prepared;
+        if (format.prepared_native_quantized)
+        {
+            const auto source_layout = NativeEmbeddingLayout::forSource(
+                embedding_table->native_type(), vocab_size, d_model);
+            auto upload_staging = TransferEngine::instance().allocatePinnedHostBuffer(
+                source_layout.byte_size, device);
+            prepared = KernelFactory::prepareEmbeddingHandleLocal(
+                embedding_table.get(), d_model, device, upload_staging.get(), 0, vocab_size);
+            ASSERT_NE(prepared, nullptr);
+        }
+        else
+        {
+            ASSERT_TRUE(embedding_table->ensureOnDevice(device, stream.get()));
+        }
+
+        CUDAEmbeddingKernelT kernel(0);
+        kernel.setGPUStream(stream.get());
+        kernel.setVocabRange(0, vocab_size);
+        if (prepared)
+            kernel.setPreparedEmbeddingHandle(prepared.get());
+
+        DeviceWorkspaceManager workspace(device, 4096);
+        ASSERT_TRUE(workspace.allocate(kernel.getWorkspaceRequirements(capacity, vocab_size, d_model)));
+        kernel.bindWorkspace(&workspace);
+
+        FP32Tensor output({static_cast<size_t>(capacity), static_cast<size_t>(d_model)});
+        ASSERT_TRUE(output.allocateOnDevice(device, stream.get()));
+
+        kernel.setDynamicDeviceTokenIds(device_tokens.get(), capacity);
+        kernel.setDynamicLiveRowsDevice(static_cast<const int32_t *>(device_live.get()));
+
+        CapturedEmbeddingGraph captured;
+        {
+            GraphCaptureGuard capture_guard;
+            ASSERT_EQ(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal), cudaSuccess);
+            const bool ok = kernel.apply_tensor(
+                embedding_table.get(), nullptr, capacity, d_model, &output, nullptr, 0);
+            ASSERT_EQ(cudaStreamEndCapture(stream.get(), &captured.graph), cudaSuccess);
+            ASSERT_TRUE(ok);
+        }
+
+        // Prove striped column-wide launch sizing: 1 node, gridDim.x == ceil(d_model / 256), bounded row stripes (never capacity-scaled).
+        std::size_t nodes = 0;
+        ASSERT_EQ(cudaGraphGetNodes(captured.graph, nullptr, &nodes), cudaSuccess);
+        ASSERT_EQ(nodes, 1u);
+        cudaGraphNode_t node{};
+        ASSERT_EQ(cudaGraphGetNodes(captured.graph, &node, &nodes), cudaSuccess);
+        cudaKernelNodeParams launch{};
+        ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &launch), cudaSuccess);
+        EXPECT_EQ(launch.gridDim.x, static_cast<unsigned>((d_model + 255) / 256));
+        EXPECT_EQ(launch.gridDim.y, 8u);
+        EXPECT_EQ(launch.gridDim.z, 1u);
+        EXPECT_EQ(launch.blockDim.x, 256u);
+
+        ASSERT_EQ(cudaGraphInstantiate(&captured.executable, captured.graph, nullptr, nullptr, 0), cudaSuccess);
+
+        const std::vector<float> sentinel_rows(static_cast<size_t>(capacity) * d_model, kTailSentinel);
+        std::vector<float> actual(sentinel_rows.size());
+        for (const int32_t live : {16, 1, 9, 32, 7})
+        {
+            std::array<int, capacity> host_tokens{};
+            for (int row = 0; row < capacity; ++row)
+                host_tokens[static_cast<size_t>(row)] =
+                    row < live ? ((row * 13 + live * 5) % vocab_size) : (row % 2 == 0 ? -999999 : 9999999);
+            ASSERT_EQ(cudaMemcpyAsync(device_tokens.get(), host_tokens.data(),
+                                      host_tokens.size() * sizeof(int), cudaMemcpyHostToDevice, stream.get()),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(device_live.get(), &live, sizeof(live), cudaMemcpyHostToDevice, stream.get()),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(output.gpu_data_ptr(), sentinel_rows.data(),
+                                      sentinel_rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream.get()),
+                      cudaSuccess);
+            ASSERT_EQ(cudaGraphLaunch(captured.executable, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(actual.data(), output.gpu_data_ptr(),
+                                      actual.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.get()),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+            std::vector<float> expected_prefix(static_cast<size_t>(live) * d_model);
+            for (int row = 0; row < live; ++row)
+            {
+                const int tok = host_tokens[static_cast<size_t>(row)];
+                std::memcpy(expected_prefix.data() + static_cast<size_t>(row) * d_model,
+                            source_reference.data() + static_cast<size_t>(tok) * d_model,
+                            static_cast<size_t>(d_model) * sizeof(float));
+            }
+            std::vector<float> actual_prefix(actual.begin(), actual.begin() + static_cast<std::ptrdiff_t>(live) * d_model);
+            expectByteExact(actual_prefix, expected_prefix,
+                            std::string(format.label) + " counted live=" + std::to_string(live));
+            for (size_t idx = static_cast<size_t>(live) * d_model; idx < actual.size(); ++idx)
+                ASSERT_EQ(actual[idx], kTailSentinel) << format.label << " tail overwritten at " << idx;
+        }
+    }
+}
 #else
 TEST(Test__CUDAEmbeddingGroupedVerifier, CUDAUnavailable)
 {

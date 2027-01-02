@@ -39,8 +39,8 @@ cudaError_t recordPromptLogits(const WindowBinding &binding, float *of_seats, cu
 cudaError_t collectCheckpoint(const WindowBinding &binding, std::uint32_t seat, std::uint8_t *image, std::uint32_t *tokens, cudaStream_t stream);
 /** @brief The same for its recurrent state. */
 cudaError_t collectState(const WindowBinding &binding, std::uint32_t seat, std::uint8_t *image, cudaStream_t stream);
-/** @brief Diagnostic: keep the logits of the rows that decide an output. Runs behind the sampler of a body with @p rows outputs. */
-cudaError_t recordLogitRecord(const WindowBinding &binding, const LogitRecord &record, const float *logits, const std::uint32_t *fed, int rows, cudaStream_t stream);
+/** @brief Diagnostic: keep the logits of the rows that decide an output. Runs behind the sampler of a body with @p rows outputs (or live window->rows when @p counted). */
+cudaError_t recordLogitRecord(const WindowBinding &binding, const LogitRecord &record, const float *logits, const std::uint32_t *fed, int rows, cudaStream_t stream, bool counted = false);
 /** @brief Apply the commands and open the window. Runs once, before the loop. */
 cudaError_t recordOpenWindow(const WindowBinding &binding, cudaStream_t stream);
 /** @brief Plan or continue a step, name its body, and copy the shared pages that the step will write. */
@@ -55,9 +55,11 @@ cudaError_t recordProposedBody(const WindowBinding &binding, cudaStream_t stream
 cudaError_t recordAgreedBody(const WindowBinding &binding, cudaStream_t stream);
 /**
  * @brief Record the first kernel of a body: its tokens, positions and attention work from the window.
- * @param rows Rows the body is captured for. @param piece Whether they belong to one request.
+ * @param rows Rows the body is captured for (capacity when @p piece or @p counted is true).
+ * @param piece Whether they belong to one prompt chunk.
+ * @param counted Whether a decode body reads its live row count from @c window.rows on device.
  */
-cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream);
+cudaError_t recordBodyInput(const WindowBinding &binding, const BodyInput &input, int rows, bool piece, const float *logits, cudaStream_t stream, bool counted = false);
 /** @brief Take the tokens of the body and commit the step after its last one. */
 cudaError_t recordAfterBody(const WindowBinding &binding, cudaStream_t stream);
 /** @brief The same with a predictor: also keep what counts of a body, and the state of a seat then includes its hidden row. */

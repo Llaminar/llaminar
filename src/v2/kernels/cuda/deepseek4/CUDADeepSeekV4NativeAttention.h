@@ -163,7 +163,8 @@ namespace llaminar2::deepseek4::cuda
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(), PreAttentionRowsKind kind = PreAttentionRowsKind::Verifier,
             const PreAttentionSeats *seats = nullptr, unsigned width = 1,
             void *wideTableDevice = nullptr, std::size_t wideTableBytes = 0u, void *stream = nullptr,
-            const std::uint8_t *reqFirst = nullptr, const std::uint8_t *reqWidth = nullptr);
+            const std::uint8_t *reqFirst = nullptr, const std::uint8_t *reqWidth = nullptr,
+            const std::uint32_t *liveRows = nullptr);
         void record(void *stream, std::uint64_t workspaceGeneration) const;
     private:
         struct Impl;

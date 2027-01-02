@@ -940,5 +940,121 @@ TEST(CUDADeepSeekV4DSparkCountedSuffixContract, ServingVerifierSaveAndUndoRestor
         }
         ++seed;
     }
+
+    // Counted live-row VerifierSaveProgram replay (Issue #163 Stage 2): capture one
+    // capacity=6 save graph reading *dLiveRows and per-row reqFirst/rowSeats, then replay
+    // ragged live counts (5 rows mixed, then 3 rows mixed, then 6 rows) with poisoned tail slots.
+    DeviceArray<std::uint8_t> reqFirst(maximumRows);
+    DeviceArray<std::uint32_t> dLiveRows(1);
+    const auto saveCounted = deepseek4::cuda::VerifierSaveProgram::prepare(device, deviceTable, specs.size(), positions.data(),
+        maximumRows, rowSeats.data(), seats, 1u, reqFirst.data(), dLiveRows.data());
+    const auto saveCountedGraph = captureSave(saveCounted);
+
+    struct MixedReq { std::uint32_t seat, position, width, accepted; };
+    const std::vector<std::vector<MixedReq>> countedRounds{
+        {{4u, 15u, 3u, 1u}, {1u, 31u, 2u, 0u}}, // live = 5 (mixed 3 + 2)
+        {{2u, 7u, 1u, 0u}, {0u, 254u, 2u, 0u}}, // live = 3 (mixed 1 + 2)
+        {{5u, 10u, 4u, 2u}, {3u, 20u, 2u, 1u}}, // live = 6 (mixed 4 + 2)
+    };
+    for (const auto &reqs : countedRounds)
+    {
+        std::uint32_t live = 0u, maxW = 0u;
+        for (const auto &r : reqs) { live += r.width; maxW = std::max(maxW, r.width); }
+        SCOPED_TRACE(::testing::Message() << "counted live=" << live << " seed=" << seed);
+        for (std::size_t l = 0; l < layers.size(); ++l)
+        {
+            auto &b = layers[l];
+            for (std::size_t i = 0; i < b.ring.size(); ++i) b.ring[i] = static_cast<std::uint8_t>((seed * 59u + l * 23u + i * 5u) & 0xffu);
+            b.dRing->upload(b.ring, stream);
+            for (std::size_t i = 0; i < b.attKV.size(); ++i)
+            {
+                b.attKV[i] = static_cast<float>((seed * 19u + l * 13u + i) % 1024u) - 512.f;
+                b.attScore[i] = static_cast<float>((seed * 31u + l * 7u + i) % 1024u) - 512.f;
+            }
+            if (b.dAttKV) { b.dAttKV->upload(b.attKV, stream); b.dAttScore->upload(b.attScore, stream); }
+            for (std::size_t i = 0; i < b.idxKV.size(); ++i)
+            {
+                b.idxKV[i] = static_cast<float>((seed * 37u + l * 11u + i) % 512u) - 256.f;
+                b.idxScore[i] = static_cast<float>((seed * 43u + l * 3u + i) % 512u) - 256.f;
+            }
+            if (b.dIdxKV) { b.dIdxKV->upload(b.idxKV, stream); b.dIdxScore->upload(b.idxScore, stream); }
+        }
+        std::vector<std::int32_t> pos(maximumRows, -999);
+        std::vector<std::uint32_t> who(maximumRows, 99u);
+        std::vector<std::uint8_t> first(maximumRows, 255u);
+        std::vector<serving_step::Window> w(1);
+        std::memset(static_cast<void *>(w.data()), 0, sizeof(w[0]));
+        w[0].settled = static_cast<std::uint32_t>(reqs.size());
+        w[0].settle_width = 0u;
+        w[0].settle_max_width = maxW;
+        std::uint32_t cursor = 0u;
+        for (std::uint32_t i = 0u; i < reqs.size(); ++i)
+        {
+            const auto &r = reqs[i];
+            w[0].settle_seat[i] = r.seat;
+            w[0].settle_first[i] = cursor;
+            w[0].settle_end[i] = cursor + r.width;
+            w[0].settle_row[i] = cursor + r.accepted;
+            for (std::uint32_t d = 0u; d < r.width; ++d)
+            {
+                pos[cursor + d] = static_cast<std::int32_t>(r.position + d);
+                who[cursor + d] = r.seat;
+                first[cursor + d] = static_cast<std::uint8_t>(cursor);
+            }
+            cursor += r.width;
+        }
+        positions.upload(pos, stream);
+        rowSeats.upload(who, stream);
+        reqFirst.upload(first, stream);
+        dLiveRows.upload(std::vector<std::uint32_t>{live}, stream);
+        turn.upload(w, stream);
+
+        // 1. Captured counted save reads *dLiveRows and never touches poisoned tail slots [live, 6).
+        ASSERT_TRUE(saveCountedGraph->launch());
+
+        // 2. Simulate forward writing every live row and build expected post-undo state.
+        std::array<LayerBuffers, 3> expected{};
+        for (std::size_t l = 0; l < layers.size(); ++l)
+        {
+            expected[l].ring = layers[l].ring;
+            expected[l].attKV = layers[l].attKV;
+            expected[l].attScore = layers[l].attScore;
+            expected[l].idxKV = layers[l].idxKV;
+            expected[l].idxScore = layers[l].idxScore;
+            expected[l].desc = layers[l].desc;
+            for (std::uint32_t i = 0; i < reqs.size(); ++i)
+            {
+                const auto &r = reqs[i];
+                for (std::uint32_t d = 0; d < r.width; ++d)
+                {
+                    const std::uint32_t tag = seed * 1000u + static_cast<std::uint32_t>(l) * 100u + i * 10u + d + 1u;
+                    writeSlot(layers[l], r.seat, r.position + d, tag);
+                    if (d <= r.accepted) writeSlot(expected[l], r.seat, r.position + d, tag);
+                }
+            }
+            layers[l].dRing->upload(layers[l].ring, stream);
+            if (layers[l].dAttKV) { layers[l].dAttKV->upload(layers[l].attKV, stream); layers[l].dAttScore->upload(layers[l].attScore, stream); }
+            if (layers[l].dIdxKV) { layers[l].dIdxKV->upload(layers[l].idxKV, stream); layers[l].dIdxScore->upload(layers[l].idxScore, stream); }
+        }
+
+        // 3. Undo restores only rejected rows across mixed widths.
+        ASSERT_TRUE(undoGraph.launch());
+        for (std::size_t l = 0; l < layers.size(); ++l)
+        {
+            std::vector<std::uint8_t> gotRing(layers[l].ring.size());
+            layers[l].dRing->download(gotRing, stream);
+            std::vector<float> gotAttKV(layers[l].attKV.size()), gotAttScore(layers[l].attScore.size());
+            std::vector<float> gotIdxKV(layers[l].idxKV.size()), gotIdxScore(layers[l].idxScore.size());
+            if (layers[l].dAttKV) { layers[l].dAttKV->download(gotAttKV, stream); layers[l].dAttScore->download(gotAttScore, stream); }
+            if (layers[l].dIdxKV) { layers[l].dIdxKV->download(gotIdxKV, stream); layers[l].dIdxScore->download(gotIdxScore, stream); }
+            check(cudaStreamSynchronize(stream));
+            EXPECT_EQ(gotRing, expected[l].ring) << "layer " << l;
+            EXPECT_EQ(gotAttKV, expected[l].attKV) << "layer " << l;
+            EXPECT_EQ(gotAttScore, expected[l].attScore) << "layer " << l;
+            EXPECT_EQ(gotIdxKV, expected[l].idxKV) << "layer " << l;
+            EXPECT_EQ(gotIdxScore, expected[l].idxScore) << "layer " << l;
+        }
+        ++seed;
+    }
 }
 } // namespace llaminar2::test

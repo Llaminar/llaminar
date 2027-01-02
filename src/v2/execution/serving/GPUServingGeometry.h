@@ -36,6 +36,7 @@ struct GPUServingGeometry
     std::uint32_t block_drafts = 0;     ///< Non-zero for a block drafter (DSpark): its fixed draft block rows; all drafts of one request run together.
     std::uint32_t batched_block_drafts = 0; ///< Non-zero when the block drafter batches up to seats requests in one graph.
     std::uint32_t mixed_block_verify = 0;   ///< Non-zero when heterogeneous request widths pack into total-row bodies 1..most_body_rows.
+    std::uint32_t counted_decode_min = 0;   ///< As in serving_step::BodyLimits: 0 = exact per-row decode; >=2 = counted wide decode body.
     std::uint32_t confidence_scheduled = 0; ///< Non-zero when DSpark confidence logits schedule per-request verified depths after drafting (Issue #135).
     std::uint32_t cost_target_base_us = 0;  ///< Runtime-calibrated target fixed cost (us); 0 triggers startup calibration.
     std::uint32_t cost_target_row_us = 0;   ///< Runtime-calibrated target per-row cost up to knee (us); 0 triggers startup calibration.
@@ -52,7 +53,7 @@ struct GPUServingGeometry
 
     [[nodiscard]] serving_step::BodyLimits bodyLimits() const
     {
-        return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts, batched_block_drafts, mixed_block_verify};
+        return {seats, most_body_rows, most_chunk_rows, counted_pieces, block_drafts, batched_block_drafts, mixed_block_verify, counted_decode_min};
     }
     /** @return Rows of the largest body for several requests. */
     [[nodiscard]] std::uint32_t mostRows() const;

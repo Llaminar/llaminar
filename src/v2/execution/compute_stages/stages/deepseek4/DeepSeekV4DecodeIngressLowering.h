@@ -50,8 +50,9 @@ namespace llaminar2::deepseek4
     /** @brief Original position bank and exact width owned by a retained verifier child. */
     struct ExactVerifierIngressRows
     {
-        int width; ///< Fixed live extent of this retained child.
+        int width; ///< Fixed capacity (or live extent when liveRows is null) of this retained child.
         NativeIntInput positions; ///< Exact original positional operand and owner.
+        const std::int32_t *liveRows = nullptr; ///< Optional device live-row count word for counted serving decode bodies.
     };
 
     /** @brief Distinct live authorities for one common set of original graph roles. */

@@ -44,6 +44,7 @@ namespace llaminar2::deepseek4
         bool exactPreSum = false; ///< True for single-device exact VerifierPreSumProgram::prepareServing (all codebooks, no TP2 decode flow).
         const std::uint8_t *reqFirst = nullptr; ///< Optional per-row first index of its request (mixed-width verification).
         const std::uint8_t *reqWidth = nullptr; ///< Optional per-row width of its request (mixed-width verification).
+        const std::uint32_t *liveRows = nullptr; ///< Optional device live-row count word for counted wide serving bodies (Issue #163 Stage 2).
     };
 
     /** @brief The cold stages between the previous layer's FFN and this layer's attention sum, by role. */

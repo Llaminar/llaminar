@@ -30,11 +30,11 @@ namespace llaminar2::deepseek4::cuda
 {
 /** @brief Maximum transformer stages supported by the single-launch DSpark drafter. */
 inline constexpr std::size_t kDSparkMegaMaxStages = 8u;
-/** @brief Maximum concurrent serving requests drafted together by one launch. */
-inline constexpr int kDSparkMegaMaxRequests = 8;
+/** @brief Maximum concurrent serving requests drafted together by one launch (floor(kMaxBodyRows / kDSparkMegaMaxBlockRows)). */
+inline constexpr int kDSparkMegaMaxRequests = 12;
 /** @brief Maximum block size (anchor + noise tokens per seat). */
 inline constexpr int kDSparkMegaMaxBlockRows = 5;
-/** @brief Maximum total physical rows per launch (8 seats x 5 block rows). */
+/** @brief Maximum total physical rows per launch (12 seats x 5 block rows). */
 inline constexpr int kDSparkMegaMaxTotalRows = kDSparkMegaMaxRequests * kDSparkMegaMaxBlockRows;
 
 /** @brief Immutable per-layer device weight and ring descriptors bound at cold graph preparation. */

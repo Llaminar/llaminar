@@ -2005,4 +2005,149 @@ TEST(Test__ServingStepRulesReplay, AsymmetricLowLoadConcaveCrossingInPlanConfide
     EXPECT_EQ(s.sched_best[1], 5u);
     for (std::uint32_t i = 2u; i < 6u; ++i) EXPECT_EQ(s.sched_best[i], 0u);
 }
+
+/** @test Counted decode bodies collapse rows >= counted_decode_min into 1 body with exact bijection across mixed, plain, and uniform modes (Issue #163 Stage 2). */
+TEST(Test__ServingStepRulesReplay, CountedDecodeBodiesCollapseWideRowsAndPreserveBijection)
+{
+    // 1) Mixed block verify: P=8, k=5, most_body_rows=48, counted_decode_min=9.
+    //    48 decode bodies + 5 pieces (53 model bodies) collapse to 8 exact + 1 counted + 5 pieces = 14 model bodies.
+    {
+        const BodyLimits exact_lim{8u, 48u, 512u, 32u, 5u, 1u, 1u, 0u};
+        const BodyLimits counted_lim{8u, 48u, 512u, 32u, 5u, 1u, 1u, 9u};
+        EXPECT_EQ(modelBodyCount(exact_lim, 5u), 53u);
+        EXPECT_EQ(modelBodyCount(counted_lim, 5u), 14u);
+        EXPECT_EQ(bodyCount(exact_lim, 5u), 2u * 53u + 8u);
+        EXPECT_EQ(bodyCount(counted_lim, 5u), 2u * 14u + 8u);
+
+        State s{};
+        s.seat_count = 8u;
+        s.most_body_rows = 48u;
+        s.most_chunk_rows = 512u;
+        s.counted_pieces = 32u;
+        s.most_drafts = 5u;
+        s.block_drafts = 5u;
+        s.batched_block_drafts = 1u;
+        s.mixed_block_verify = 1u;
+        s.counted_decode_min = 9u;
+        for (std::uint32_t r = 1u; r <= 8u; ++r) EXPECT_EQ(mixedDecodeBody(s, r), r - 1u);
+        EXPECT_EQ(pieceBody(counted_lim, 32u), 8u);
+        EXPECT_EQ(pieceBody(counted_lim, 512u), 12u);
+        for (std::uint32_t r = 9u; r <= 48u; ++r) EXPECT_EQ(mixedDecodeBody(s, r), 13u);
+    }
+
+    // 2) Mixed block verify with seats=2, k=5, most_body_rows=12, counted_decode_min=9:
+    //    plain exact: 1..2 (bodies 0..1), pieces: 2..6 (plainBodyCount=7), mixed exact: 3..8 (bodies 7..12), counted: 9..12 (body 13).
+    {
+        const BodyLimits lim{2u, 12u, 512u, 32u, 5u, 1u, 1u, 9u};
+        EXPECT_EQ(modelBodyCount(lim, 5u), 14u);
+        State s{};
+        s.seat_count = 2u; s.most_body_rows = 12u; s.most_chunk_rows = 512u; s.counted_pieces = 32u;
+        s.most_drafts = 5u; s.block_drafts = 5u; s.batched_block_drafts = 1u; s.mixed_block_verify = 1u; s.counted_decode_min = 9u;
+        EXPECT_EQ(mixedDecodeBody(s, 1u), 0u);
+        EXPECT_EQ(mixedDecodeBody(s, 2u), 1u);
+        EXPECT_EQ(mixedDecodeBody(s, 3u), 7u);
+        EXPECT_EQ(mixedDecodeBody(s, 8u), 12u);
+        for (std::uint32_t r = 9u; r <= 12u; ++r) EXPECT_EQ(mixedDecodeBody(s, r), 13u);
+    }
+
+    // 3) Mixed block verify with seats=16, k=2, most_body_rows=48, counted_decode_min=9:
+    //    plain exact capped at 8 (bodies 0..7), pieces 8..12, ONE counted mixed body 13 covering ALL 9..48 (no duplicate plain counted body).
+    {
+        const BodyLimits lim{16u, 48u, 512u, 32u, 5u, 1u, 1u, 9u};
+        EXPECT_EQ(plainDecodeBodyCount(lim), 8u);
+        EXPECT_EQ(modelBodyCount(lim, 2u), 14u);
+        State s{};
+        s.seat_count = 16u; s.most_body_rows = 48u; s.most_chunk_rows = 512u; s.counted_pieces = 32u;
+        s.most_drafts = 2u; s.block_drafts = 5u; s.batched_block_drafts = 1u; s.mixed_block_verify = 1u; s.counted_decode_min = 9u;
+        for (std::uint32_t r = 1u; r <= 8u; ++r) EXPECT_EQ(mixedDecodeBody(s, r), r - 1u);
+        for (std::uint32_t r = 9u; r <= 48u; ++r) EXPECT_EQ(mixedDecodeBody(s, r), 13u);
+    }
+
+    // 4) Mixed block verify below threshold (seats=1, k=5, most_body_rows=6, counted_decode_min=9): no counted body added.
+    {
+        const BodyLimits lim{1u, 6u, 512u, 32u, 5u, 1u, 1u, 9u};
+        EXPECT_EQ(modelBodyCount(lim, 5u), 11u); // 1 plain + 5 pieces + 5 mixed (2..6)
+    }
+
+    // 5) Plain no-MTP decode (seats=64, drafts=0, most_body_rows=64, counted_decode_min=9):
+    //    64 plain decode bodies collapse to 8 exact + 1 counted = 9, plus 5 pieces = 14 model bodies.
+    {
+        const BodyLimits exact_lim{64u, 64u, 512u, 32u, 0u, 0u, 0u, 0u};
+        const BodyLimits counted_lim{64u, 64u, 512u, 32u, 0u, 0u, 0u, 9u};
+        EXPECT_EQ(modelBodyCount(exact_lim, 0u), 69u);
+        EXPECT_EQ(modelBodyCount(counted_lim, 0u), 14u);
+        State s{};
+        s.seat_count = 64u; s.most_body_rows = 64u; s.most_chunk_rows = 512u; s.counted_pieces = 32u; s.counted_decode_min = 9u;
+        for (std::uint32_t r = 1u; r <= 8u; ++r) EXPECT_EQ(decodeBody(s, r, 0u), r - 1u);
+        for (std::uint32_t r = 9u; r <= 64u; ++r) EXPECT_EQ(decodeBody(s, r, 0u), 8u);
+        EXPECT_EQ(pieceBody(counted_lim, 32u), 9u);
+    }
+
+    // 6) Uniform-width speculative decode (seats=16, drafts=1, most_body_rows=32, counted_decode_min=9):
+    //    w=1: 8 exact + 1 counted (bodies 0..8); pieces 9..13 (plainBodyCount=14); w=2: 4 exact + 1 counted (bodies 14..18).
+    {
+        const BodyLimits lim{16u, 32u, 512u, 32u, 0u, 0u, 0u, 9u};
+        EXPECT_EQ(modelBodyCount(lim, 1u), 19u);
+        State s{};
+        s.seat_count = 16u; s.most_body_rows = 32u; s.most_chunk_rows = 512u; s.counted_pieces = 32u;
+        s.most_drafts = 1u; s.counted_decode_min = 9u;
+        for (std::uint32_t r = 1u; r <= 4u; ++r) EXPECT_EQ(decodeBody(s, r, 1u), 14u + r - 1u);
+        for (std::uint32_t r = 5u; r <= 16u; ++r) EXPECT_EQ(decodeBody(s, r, 1u), 18u);
+    }
+
+    // 7) Multi-step serving replay produces identical tokens and finishes with counted_decode_min=4 vs 0.
+    const auto runReplay = [](std::uint32_t counted_min) {
+        ToySession session(12u, 64u);
+        session.state.most_body_rows = 12u;
+        session.state.counted_decode_min = counted_min;
+        for (std::uint32_t i = 0u; i < 12u; ++i)
+        {
+            std::vector<std::int32_t> prompt(3u + (i % 5u));
+            for (std::size_t j = 0; j < prompt.size(); ++j) prompt[j] = static_cast<std::int32_t>((i * 17u + j * 11u) % 97u);
+            EXPECT_EQ(session.start(i + 1u, {prompt, 6u + (i % 4u), {}}, ~0u), i);
+        }
+        std::vector<std::vector<std::int32_t>> outputs(12u);
+        bool saw_counted_body = false;
+        const std::uint32_t counted_id = counted_min ? (counted_min - 1u) : ~0u;
+        for (int guard = 0; guard < 200; ++guard)
+        {
+            bool any = false;
+            for (std::uint32_t i = 0u; i < 12u; ++i) any |= session.state.seats[i].lives();
+            if (!any) break;
+            Window w{};
+            openWindow(w, 8u);
+            while (w.healthy && !w.complete)
+            {
+                next(session.state, w);
+                if (!w.healthy || w.complete) break;
+                if (w.decoding && w.body == counted_id && w.rows >= counted_min) saw_counted_body = true;
+                std::vector<std::int32_t> sampled(w.rows, 0);
+                if (w.decoding)
+                {
+                    for (std::uint32_t r = 0u; r < w.rows; ++r)
+                        sampled[r] = static_cast<std::int32_t>((w.seat[r] * 13u + w.position[r] * 7u + 5u) % 97u);
+                }
+                else
+                {
+                    sampled[0] = static_cast<std::int32_t>((w.seat[0] * 13u + (w.position[0] + w.rows - 1u) * 7u + 5u) % 97u);
+                }
+                after(session.state, w, sampled.data());
+            }
+            EXPECT_EQ(w.healthy, 1);
+            for (std::uint32_t i = 0u; i < 12u; ++i)
+            {
+                if (session.state.seats[i].phase == Phase::Finished)
+                {
+                    const auto &r = session.state.seats[i];
+                    for (std::uint32_t p = r.prompt_tokens; p < r.tokens; ++p)
+                        outputs[i].push_back(tokenAt(session.state, i, p));
+                    EXPECT_TRUE(release(session.state, i, r.id));
+                }
+            }
+        }
+        if (counted_min) EXPECT_TRUE(saw_counted_body);
+        return outputs;
+    };
+    EXPECT_EQ(runReplay(4u), runReplay(0u));
+}
 } // namespace

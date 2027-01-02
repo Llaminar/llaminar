@@ -88,35 +88,49 @@ namespace llaminar2::deepseek4::cuda
         backend::invalidDeviceState();
 #endif
     }
-    /** @brief Single-wave wide serving body (9..40 rows) on CSA layers. */
+    /** @brief Single-wave wide serving body (up to 64 rows, optionally device-counted via @p liveRows) on CSA layers. */
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionWideRowsFlowSeatsCSA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
         const __grid_constant__ decode_flow::PreAttentionWeights exact, const __grid_constant__ PreAttentionWideRowTable table,
-        decode_flow::PreAttentionBank *banks, unsigned rows)
+        decode_flow::PreAttentionBank *banks, unsigned rows, const std::uint32_t *liveRows)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if (liveRows)
+        {
+            const unsigned live = *liveRows;
+            if (!live || live > rows) __trap();
+            rows = live;
+        }
         extern __shared__ __align__(16) std::uint8_t storage[];
         visitGrid<GridRegion::PreSum>(a.visit, 1);
         pre_attention_rows::execute<true, false, true, true>(before, a, after, exact, table, banks, rows, storage);
 #else
+        (void)liveRows;
         backend::invalidDeviceState();
 #endif
     }
-    /** @brief Single-wave wide serving body (9..40 rows) on Window/HCA layers. */
+    /** @brief Single-wave wide serving body (up to 64 rows, optionally device-counted via @p liveRows) on Window/HCA layers. */
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionWideRowsFlowSeatsWindowOrHCA(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
         const __grid_constant__ decode_flow::PreAttentionWeights exact, const __grid_constant__ PreAttentionWideRowTable table,
-        decode_flow::PreAttentionBank *banks, unsigned rows)
+        decode_flow::PreAttentionBank *banks, unsigned rows, const std::uint32_t *liveRows)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if (liveRows)
+        {
+            const unsigned live = *liveRows;
+            if (!live || live > rows) __trap();
+            rows = live;
+        }
         extern __shared__ __align__(16) std::uint8_t storage[];
         visitGrid<GridRegion::PreSum>(a.visit, 1);
         pre_attention_rows::execute<false, false, true, true>(before, a, after, exact, table, banks, rows, storage);
 #else
+        (void)liveRows;
         backend::invalidDeviceState();
 #endif
     }
-    /** @brief Single-wave batched DSpark draft blocks across concurrent requests (up to 40 rows). */
+    /** @brief Single-wave batched DSpark draft blocks across concurrent requests (up to 64 rows). */
     extern "C" __global__ __launch_bounds__(decode_flow::kThreads, decode_flow::kResidents) void deepSeekV4PreAttentionWideRowsFlowDraftSeats(
         const __grid_constant__ DecodeIngressArgs before, const __grid_constant__ ResidentSparseDecode a, const __grid_constant__ DecodeOutputArgs after,
         const __grid_constant__ decode_flow::PreAttentionWeights exact, const __grid_constant__ PreAttentionWideRowTable table,
@@ -144,16 +158,18 @@ namespace llaminar2::deepseek4::cuda
         PreAttentionRowTable table;
         PreAttentionWideRowTable wideTable{};
         bool wide = false;
+        bool draftSeats = false;
         decode_flow::PreAttentionBank *banks;
         unsigned rows, blocks;
         std::uint64_t generation;
         std::vector<NativeAttentionProgram> sealed; ///< Keep what the rows borrowed alive.
+        const std::uint32_t *liveRows = nullptr;    ///< Optional device live-row count word (wide serving bodies only).
     };
 
     NativeAttentionRowsGrid NativeAttentionRowsGrid::prepare(DeviceId device, std::span<const NativeAttentionProgram> rows,
         decode_flow::PreAttentionRowMemory memory, std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve, PreAttentionRowsKind kind,
         const PreAttentionSeats *seats, unsigned width, void *wideTableDevice, std::size_t wideTableBytes, void *stream,
-        const std::uint8_t *reqFirst, const std::uint8_t *reqWidth)
+        const std::uint8_t *reqFirst, const std::uint8_t *reqWidth, const std::uint32_t *liveRows)
     {
         const auto require = [](bool ok, const char *what) {
             if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 pre-attention rows: ") + what);
@@ -162,7 +178,8 @@ namespace llaminar2::deepseek4::cuda
         const bool draftSeats = kind == PreAttentionRowsKind::DraftSeats;
         const bool heterog = reqFirst != nullptr || reqWidth != nullptr;
         require((reqFirst != nullptr) == (reqWidth != nullptr), "heterogeneous pre-attention rows need both reqFirst and reqWidth");
-        const bool wide = count > decode_flow::PreAttentionRowsSchedule::kMaxRows || draftSeats || heterog;
+        const bool wide = count > decode_flow::PreAttentionRowsSchedule::kMaxRows || draftSeats || heterog || liveRows != nullptr;
+        require(!liveRows || kind == PreAttentionRowsKind::Seats, "device-counted pre-attention rows support serving seats only");
         require(count && count <= (wide ? kPreAttentionWideMaxRows : decode_flow::PreAttentionRowsSchedule::kMaxRows),
             "no rows or more rows than the schedule has");
         require(!wide || (kind == PreAttentionRowsKind::Seats || draftSeats),
@@ -279,12 +296,13 @@ namespace llaminar2::deepseek4::cuda
                        : draft ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowDraftBlock) : first.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowCSA)
                              : reinterpret_cast<const void *>(&deepSeekV4PreAttentionRowsFlowWindowOrHCA));
         const auto sharedBytes = wide ? kWideRowsSharedBytes : kRowsSharedBytes;
+        require(!liveRows || serving, "device-counted liveRows is supported for wide serving bodies only");
         const auto admitted = Native::prepare(device, function, backend::kThreads, sharedBytes, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
         const auto roles = decode_flow::PreAttentionSchedule::of(first.liveOutputBlocks, first.indexed ? 64u : 0u);
         require(admitted.maximumGrid() >= first.liveOutputBlocks && roles.query >= 32u, "the device does not keep a block resident for every job");
         return NativeAttentionRowsGrid(std::make_shared<const Impl>(Impl{admitted, base.ingress,
             ResidentSparseDecode{first.attention, first.raw, first.indexed.value_or(CompetitiveShortlist{}), first.rows.groups, first.admittedContext, first.visit},
-            base.output, first.exact, table, wideTable, wide, first.flow, count, first.liveOutputBlocks, workspaceGeneration, {rows.begin(), rows.end()}}));
+            base.output, first.exact, table, wideTable, wide, draftSeats, first.flow, count, first.liveOutputBlocks, workspaceGeneration, {rows.begin(), rows.end()}, liveRows}));
     }
 
     void NativeAttentionRowsGrid::record(void *stream, std::uint64_t workspaceGeneration) const
@@ -305,8 +323,17 @@ namespace llaminar2::deepseek4::cuda
             auto wideTable = impl_->wideTable;
             if (!(selected ? pre_attention_flow::admitsRows<true, true>(before, sparse, after, roles, rows) : pre_attention_flow::admitsRows<false, true>(before, sparse, after, roles, rows)))
                 throw std::logic_error("DeepSeek-V4 wide pre-attention rows would be launched with arguments that the dataflow does not compute");
-            void *params[]{&before, &sparse, &after, &exact, &wideTable, &banks, &rows};
-            Native::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
+            if (impl_->draftSeats)
+            {
+                void *params[]{&before, &sparse, &after, &exact, &wideTable, &banks, &rows};
+                Native::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
+            }
+            else
+            {
+                auto *liveRows = impl_->liveRows;
+                void *params[]{&before, &sparse, &after, &exact, &wideTable, &banks, &rows, &liveRows};
+                Native::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
+            }
             return;
         }
         auto table = impl_->table;

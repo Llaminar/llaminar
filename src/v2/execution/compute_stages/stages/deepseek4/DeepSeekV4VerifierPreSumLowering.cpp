@@ -96,7 +96,7 @@ namespace
             auto out = ingress_->getWorkspaceRequirements(1, 1, 1);
             out.merge(output_->getWorkspaceRequirements(1, 1, 1));
             if (decodeRows_ && !decodeRows_->exactPreSum && decodeRows_->seats &&
-                (width_ > static_cast<int>(decode_flow::PreAttentionRowsSchedule::kMaxRows) || decodeRows_->reqFirst != nullptr))
+                (width_ > static_cast<int>(decode_flow::PreAttentionRowsSchedule::kMaxRows) || decodeRows_->reqFirst != nullptr || decodeRows_->liveRows != nullptr))
             {
                 out.buffers.push_back({wideTableName(),
                     static_cast<std::size_t>(width_) * cuda::NativeAttentionRowsGrid::kWideTableRowBytes, 256u, true,
@@ -162,7 +162,7 @@ namespace
                 else rows_->record(execution.nativeStream(), generation_);
                 // The first grid of a row has completed the streams of the previous layer. DSpark observes them here.
                 if (tape_) cuda::recordVerifierRowsTape(tapeStreams_, tape_->retainedRows, tapeHC_, tapeHidden_, tape_->bank, tape_->layers,
-                    tape_->ordinal, execution.nativeStream());
+                    tape_->ordinal, execution.nativeStream(), decodeRows_ ? decodeRows_->liveRows : nullptr);
             }
             else program_->record(execution.nativeStream(), generation_);
             ingress_->publishOutputs(execution);
@@ -190,6 +190,7 @@ namespace
                 mix(decodeRows_->exactPreSum ? 2ull : 0ull);
                 mix(reinterpret_cast<std::uintptr_t>(decodeRows_->reqFirst));
                 mix(reinterpret_cast<std::uintptr_t>(decodeRows_->reqWidth));
+                mix(reinterpret_cast<std::uintptr_t>(decodeRows_->liveRows));
                 mix(decodeRows_->registry != nullptr ? 1ull : 0ull);
             }
             mix(reinterpret_cast<std::uintptr_t>(attentionSum_.endpoints));
@@ -238,6 +239,7 @@ namespace
         void prepareExactServingPreSum(const DeepSeekV4CUDAVerifierDecodeRows &s, NativeCoResidencyReservation reserve, void *stream)
         {
             requireRegion(decodeRows_->seats.has_value() && s.ring == nullptr, "exact serving pre-sum requires per-seat banks");
+            requireRegion(!decodeRows_->liveRows, "exact serving pre-sum does not support device-counted live rows");
             const auto &seats = *decodeRows_->seats;
             const auto &all = ingress_->operands(stream);
             replacedBase_ = decodeRows_->replaced->gpu_data_ptr();
@@ -316,7 +318,9 @@ namespace
             planes_ = {in[0], in[1], in[2], in[3], out[0], out[1]};
             requireRegion(planes_[0] && planes_[1] && planes_[2] && planes_[4] && planes_[5] && (!s.index || planes_[3]),
                 "decode rows need the FP8 planes of every attention projection");
-            requireRegion(s.rows > 0 && s.partial && all.read.extent.rows == s.rows && !all.read.extent.liveRows && all.queryFinish.positions &&
+            requireRegion(s.rows > 0 && s.partial && all.read.extent.rows == s.rows &&
+                all.read.extent.liveRows == reinterpret_cast<const std::int32_t *>(decodeRows_->liveRows) &&
+                all.queryFinish.positions &&
                 all.compressor.has_value() == s.attentionCarry && all.indexer.has_value() == s.index && s.indexerCarry == s.index,
                 "decode rows need exact rows, their position words and the projections of the layer kind");
             const auto of = [](const auto &plane) { return plane ? plane->matrix() : decode_flow::ExactMatrix{}; };
@@ -384,7 +388,7 @@ namespace
             {
                 void *wideTable = nullptr;
                 std::size_t wideTableBytes = 0u;
-                if (static_cast<std::size_t>(s.rows) > decode_flow::PreAttentionRowsSchedule::kMaxRows || decodeRows_->reqFirst != nullptr)
+                if (static_cast<std::size_t>(s.rows) > decode_flow::PreAttentionRowsSchedule::kMaxRows || decodeRows_->reqFirst != nullptr || decodeRows_->liveRows != nullptr)
                 {
                     wideTable = workspace_->getBuffer(wideTableName());
                     wideTableBytes = static_cast<std::size_t>(s.rows) * cuda::NativeAttentionRowsGrid::kWideTableRowBytes;
@@ -392,7 +396,7 @@ namespace
                 seatRows_.push_back(cuda::NativeAttentionRowsGrid::prepare(device(),
                     rows, storage.rows, generation_, reserve,
                     cuda::PreAttentionRowsKind::Seats, &*decodeRows_->seats, decodeRows_->seatWidth,
-                    wideTable, wideTableBytes, stream, decodeRows_->reqFirst, decodeRows_->reqWidth));
+                    wideTable, wideTableBytes, stream, decodeRows_->reqFirst, decodeRows_->reqWidth, decodeRows_->liveRows));
                 if (decodeRows_->registry)
                 {
                     auto undo = rows[0].committedAttentionState();
@@ -420,7 +424,7 @@ namespace
                     if (decodeRows_->layer == 0u)
                         save_.emplace(cuda::VerifierSaveProgram::prepare(device(), table, decodeRows_->tableBytes / sizeof(VerifierUndoLayer), all.queryFinish.positions,
                             static_cast<unsigned>(s.rows), decodeRows_->seats->seat, decodeRows_->seatCount,
-                            decodeRows_->reqFirst ? 1u : decodeRows_->seatWidth, decodeRows_->reqFirst));
+                            decodeRows_->reqFirst ? 1u : decodeRows_->seatWidth, decodeRows_->reqFirst, decodeRows_->liveRows));
                 }
             }
             else

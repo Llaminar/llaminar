@@ -41,7 +41,8 @@ struct PagedBodyBinding
     const std::uint32_t *seats = nullptr;            ///< Seat of each request (or of each row when row_req_first is set), for recurrent state.
     const std::uint8_t *row_req_first = nullptr;     ///< Optional per-row first index of its request (mixed-width block verification).
     const std::uint8_t *row_req_width = nullptr;     ///< Optional per-row width of its request (mixed-width block verification).
-    int rows = 0;                                    ///< Exact rows of the body.
+    const std::int32_t *live_rows = nullptr;         ///< Optional device live-row count word for a counted decode body (null = exact @c rows).
+    int rows = 0;                                    ///< Exact rows of the body (or capacity when @c live_rows is set).
     int width = 1;                                   ///< Rows of each request in a decode body. More than one: they are drafts, and the recurrent state waits.
     bool attends = true;                             ///< False: the body only writes KV rows.
     bool predictor = false;                          ///< The layers are those of the predictor, not of the model.
@@ -84,7 +85,7 @@ private:
 /** @return A recorder for a graph that only declares its memory. It has the geometry of a body and records nothing. */
 [[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(std::vector<paged_attention::Layer> layers, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false);
 /** @brief The same for a model that keeps its attention state itself. @param model Its sections and regions; the addresses need not be memory. */
-[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false, bool mixed = false);
+[[nodiscard]] std::unique_ptr<IPagedBodyRecorder> declarePagedBody(PagedModelState model, int rows, bool piece, int width = 1, bool attends = true, bool predictor = false, bool mixed = false, bool counted = false);
 
 #if defined(HAVE_CUDA)
 /** @throws std::invalid_argument for a binding that the CUDA page kernels cannot run. */

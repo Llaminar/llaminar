@@ -96,6 +96,8 @@ std::string GPUServingGeometry::refusal() const
     if (counted_pieces & (counted_pieces - 1u)) return "the smallest prompt body must be a power of two";
     if (counted_pieces > most_chunk_rows) return "this model needs prompt chunks of at least " + std::to_string(counted_pieces) + " tokens (--prefill-max-bucket-size)";
     if (most_body_rows <= most_drafts || most_body_rows > serving_step::kMaxBodyRows) return "a body for several requests has room for one request with all its drafts, and at most " + std::to_string(serving_step::kMaxBodyRows) + " rows";
+    if (counted_decode_min && (counted_decode_min < 2u || counted_decode_min > serving_step::kMaxBodyRows)) return "counted decode bodies begin at 2 to " + std::to_string(serving_step::kMaxBodyRows) + " rows";
+    if (counted_decode_min && most_drafts && !block_drafts) return "counted decode bodies are not supported with inline predictors";
     if (most_drafts > serving_step::kMaxDrafts) return "a GPU drafts at most " + std::to_string(serving_step::kMaxDrafts) + " tokens in a step";
     static_assert(serving_step::kMaxBodyRows == static_cast<std::uint32_t>(paged_attention::DecodeWork::kMaxRows));
     // The hidden row behind a prefix is saved with its recurrent state.

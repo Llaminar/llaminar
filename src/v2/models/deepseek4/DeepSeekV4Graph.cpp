@@ -357,9 +357,13 @@ ParticipantForwardHooks DeepSeekV4Graph::makeForwardHooks()
                 if (it == layer_frontiers_.end())
                     throw std::invalid_argument("DeepSeek-V4 verifier head lost its original dense TP layer");
                 const auto &fold = it->second.combine_node;
-                deepseek4::lowerTerminalHeadIngress(graph, device, DeviceRowRange::fullyActive(input.seq_len),
+                const auto verifierRows = input.sequence_lengths_device
+                    ? DeviceRowRange::deviceCounted(input.seq_len, input.sequence_lengths_device)
+                    : DeviceRowRange::fullyActive(input.seq_len);
+                deepseek4::lowerTerminalHeadIngress(graph, device, verifierRows,
                     composer.ref(upstream), fold.empty() ? GraphNodeRef{} : composer.ref(fold),
-                    composer.ref(kDeepSeekV4HeadNorm), layerTape(last_layer));
+                    composer.ref(kDeepSeekV4HeadNorm),
+                    layerTape(last_layer, input.sequence_lengths_device ? &verifierRows : nullptr));
                 return head;
             }
             const auto stageRows = core_.modelExtensionRows(input.seq_len, device);
@@ -950,7 +954,11 @@ ComputeGraph DeepSeekV4Graph::buildCUDAServingBody(const ForwardInput &input, Fo
     rows.seq_len = rows.real_seq_len = body->rows;
     rows.bucket_seq_len = piece ? body->rows : 0;
     if (piece) rows.sequence_lengths_device = rows.serving_piece_rows_device = &body->piece->rows;
-    else rows.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+    else
+    {
+        rows.execution_role = ForwardExecutionRole::GroupedMTPVerifier;
+        if (body->live_rows) rows.sequence_lengths_device = body->live_rows;
+    }
     rows.position_offset = rows.token_offset = 0;
     rows.paged_body = nullptr;
     return buildForwardGraph(rows, output);
@@ -971,7 +979,9 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
          (input.bucket_seq_len > 0 && input.bucket_seq_len != input.seq_len) ||
          (input.real_seq_len > 0 && input.real_seq_len != input.seq_len) ||
          input.position_policy != ForwardPositionPolicy::ExplicitRows ||
-         input.sequence_lengths || input.sequence_lengths_device || input.device != verifier->geometry().device ||
+         input.sequence_lengths ||
+         (input.sequence_lengths_device && (!serving_body_ || input.sequence_lengths_device != serving_body_->live_rows)) ||
+         input.device != verifier->geometry().device ||
          (input.device.is_cuda() ? (!input.token_ids_device || !input.position_ids_device || !input.device_state_publication_stream || input.token_ids || input.position_ids)
                                  : (!input.token_ids || !input.position_ids || input.device_state_publication_stream)) ||
          !input.kv_cache != static_cast<bool>(serving_body_) || input.rehydrate_prefix_runtime_on_device))
@@ -1492,7 +1502,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (const auto &verifier = core_.config().deepseek_v4_verifier)
     {
         const auto *owned = kv_cache ? dynamic_cast<const DeepSeekV4AuxiliaryState *>(kv_cache->auxiliaryState()) : nullptr;
-        if (stage_rows.liveRows || !core_.arena() || !core_.preparedWeightStore() || verifier->geometry().device != device ||
+        const auto *countedOwner = stage_rows.liveRows ? std::get_if<NativeIntInput>(&stage_rows.liveRows->value) : nullptr;
+        const bool validCountedServing = serving_body_ && serving_body_->live_rows && countedOwner &&
+            countedOwner->owner == device && countedOwner->capacity == 1 && countedOwner->data == serving_body_->live_rows;
+        if ((stage_rows.liveRows && !validCountedServing) || !core_.arena() || !core_.preparedWeightStore() || verifier->geometry().device != device ||
             (!serving_body_ && (!owned || owned->device() != device || owned->archiveGeometry().contextTokens != verifier->bankLayout().contextLimit() ||
             owned->archiveGeometry().layers.size() != verifier->bankLayout().layers())))
             throw std::invalid_argument("DeepSeek-V4 verifier lost the original cache, arena or exact-row owner");
@@ -1508,12 +1521,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         const auto decodeRowsStorage = verifierDecodeRows()
             ? verifierDecodeRows()
             : (serving_body_ && device.is_cuda() ? std::optional{deepseek4::indexerStorage(countedRoutedArithmetic())} : std::nullopt);
+        const std::int32_t *const liveRows = validCountedServing ? serving_body_->live_rows : nullptr;
         const auto projected = deepseek4::appendDeepSeekV4VerifierAttentionLayer(graph, *core_.arena(), *verifier, m, layer_idx,
             original->participantLayer, *original, w, *core_.preparedWeightStore(), rows, {device, positions_data, 1},
             {device, positions_data, static_cast<std::size_t>(rows)},
             {id(BufferId::NORMALIZED), id(BufferId::DSV4_QR), id(BufferId::DSV4_Q), id(BufferId::K_PROJ),
              id(BufferId::DSV4_IDX_Q), id(BufferId::DSV4_IDX_W), id(BufferId::DSV4_ATTN), id(BufferId::DSV4_OA),
-             id(BufferId::ATTN_PROJ)}, normalized, decodeRowsStorage);
+             id(BufferId::ATTN_PROJ)}, normalized, decodeRowsStorage, liveRows);
         auto attended = projected.output;
         if (device.is_cuda())
         {
@@ -1527,10 +1541,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             auto &recorded = layer_frontiers_[layer_idx];
             attended = prefix + "wo_b_sum";
             GraphComposer composer(graph);
-            (void)composer.add({.name = attended, .stage = core_.createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ),
-                    static_cast<std::size_t>(rows) * m.hidden(), device, layer_idx, true, attended,
-                    buffers.idFor(BufferId::ATTN_PROJ), {},
-                    device.is_cpu() ? std::optional<std::string>{} : std::optional<std::string>{"fp32"}),
+            auto sumStage = core_.createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ),
+                static_cast<std::size_t>(rows) * m.hidden(), device, layer_idx, true, attended,
+                buffers.idFor(BufferId::ATTN_PROJ), {},
+                device.is_cpu() ? std::optional<std::string>{} : std::optional<std::string>{"fp32"},
+                std::nullopt, std::nullopt,
+                liveRows ? std::optional<NativeCollectiveRows>(
+                               NativeCollectiveRows(DeviceRowRange::deviceCounted(rows, liveRows), m.hidden()))
+                         : std::nullopt);
+            (void)composer.add({.name = attended, .stage = std::move(sumStage),
                 .device = device, .data_deps = {composer.ref(projected.output)}});
             recorded.projection_sum_node = attended;
             recorded.q_norm_rope_node = deepseek4::deepSeekV4VerifierProjectionPrefix(original->layer) + "q_rotary";
@@ -2096,6 +2115,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                 firstRows->seatCount = serving_body_->model->seats;
                 firstRows->reqFirst = serving_body_->row_req_first;
                 firstRows->reqWidth = serving_body_->row_req_width;
+                firstRows->liveRows = reinterpret_cast<const std::uint32_t *>(serving_body_->live_rows);
             }
             else if (local == 0)
                 for (const auto id : {BufferId::DSV4_RAW_RING, BufferId::DSV4_COMP_RING_KV, BufferId::DSV4_COMP_RING_SCORE, BufferId::DSV4_IDX_RING_KV,
@@ -2104,7 +2124,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             if (hopperFlow)
             {
                 const auto scratch = workspace.postScratch(), banks = workspace.postBanks();
-                secondRows = deepseek4::VerifierPostDecodeRows{root, scratch.byteOffset, scratch.bytes, banks.byteOffset, banks.bytes};
+                secondRows = deepseek4::VerifierPostDecodeRows{root, scratch.byteOffset, scratch.bytes, banks.byteOffset, banks.bytes,
+                    serving_body_ ? reinterpret_cast<const std::uint32_t *>(serving_body_->live_rows) : nullptr};
             }
         }
         if (firstRows && !firstRows->exactPreSum && !layer_frontiers_.at(layer.layer).local_fragments_node.size())
@@ -2131,10 +2152,15 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             // The complete trunk of a sharded layer exists only after its FFN sum.
             // The next ingress, or the head, folds it and observes it for DSpark.
             if (layer.layer > 0)
+            {
+                const auto liveRange = input.sequence_lengths_device
+                    ? std::optional<DeviceRowRange>(DeviceRowRange::deviceCounted(input.seq_len, input.sequence_lengths_device))
+                    : std::nullopt;
                 deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                     composer.ref(recorded.q_norm_rope_node),
                     mapped ? composer.ref(layer_frontiers_.at(layer.layer - 1).combine_node) : GraphNodeRef{},
-                    layerTape(layer.layer - 1));
+                    layerTape(layer.layer - 1, liveRange ? &*liveRange : nullptr));
+            }
             joinFirstHalf();
             deepseek4::PostAttentionFrontier frontiers{
                 .attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
@@ -2145,13 +2171,19 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
                     composer.ref(recorded.ordered_return_node), composer.ref(recorded.combine_node)};
             deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len, frontiers, {}, secondRows);
             if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
-                lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, DeviceRowRange::fullyActive(input.seq_len));
+                lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix,
+                    input.sequence_lengths_device
+                        ? DeviceRowRange::deviceCounted(input.seq_len, input.sequence_lengths_device)
+                        : DeviceRowRange::fullyActive(input.seq_len));
             return;
         }
         joinFirstHalf();
+        const auto liveRange = input.sequence_lengths_device
+            ? std::optional<DeviceRowRange>(DeviceRowRange::deviceCounted(input.seq_len, input.sequence_lengths_device))
+            : std::nullopt;
         deepseek4::lowerExactVerifierPostAttention(graph, layer.device, input.seq_len,
             {{}, composer.ref(projection), composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal)},
-            layerTape(layer.layer));
+            layerTape(layer.layer, liveRange ? &*liveRange : nullptr));
         return;
     }
     if (hasDenseAttentionTP() && layer.device.is_cuda())

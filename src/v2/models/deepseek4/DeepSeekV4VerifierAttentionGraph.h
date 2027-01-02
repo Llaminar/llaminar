@@ -72,7 +72,8 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     const DeepSeekV4AuxiliaryState::ReadLayer &original, const DeepSeekV4LayerWeights<const WeightBinding *> &weights,
     PreparedWeightStore &store, int rows, NativeIntInput frontier, NativeIntInput positions,
     const DeepSeekV4VerifierAttentionRoots &roots, const std::string &normalizedReady,
-    std::optional<IndexerStorage> decodeRows = std::nullopt)
+    std::optional<IndexerStorage> decodeRows = std::nullopt,
+    const std::int32_t *liveRows = nullptr)
 {
     using Ops = DeepSeekV4PrimitiveStage;
     const auto device = workspace.geometry().device;
@@ -129,7 +130,8 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     };
     const auto primitive = [&](const char *name, Ops::Operation operation, const std::string &dep) {
         const auto node = prefix + name;
-        graph.addNode(node, std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, std::nullopt},
+        const auto live = liveRows ? std::optional<IntInput>{NativeIntInput{device, liveRows, 1}} : std::nullopt;
+        graph.addNode(node, std::make_unique<Ops>(Ops::Params{.device_id = device, .rows = {rows, live},
             .operation = std::move(operation)}), device);
         graph.addDependency(node, dep);
         return node;
@@ -191,7 +193,7 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         }
         // Keep pack, compression and sparse consumers outside the projection cut.
         // Region retirement redirects those edges to the one native producer.
-        lowerAttentionIngress(graph, ExactVerifierIngressRows{rows, positions}, std::move(region));
+        lowerAttentionIngress(graph, ExactVerifierIngressRows{rows, positions, liveRows}, std::move(region));
         if (pending.attentionProjection) *pending.attentionProjection = {queryReady, queryReady};
         if (pending.indexerProjection) *pending.indexerProjection = {queryReady, queryReady};
     }

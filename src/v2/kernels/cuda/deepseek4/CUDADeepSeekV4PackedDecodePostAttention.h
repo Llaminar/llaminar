@@ -156,7 +156,8 @@ namespace llaminar2::deepseek4::cuda
             std::span<const PackedDecodePostAttentionBinding> rows,
             std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none(),
             void *wideTableDevice = nullptr, std::size_t wideTableBytes = 0u, void *stream = nullptr,
-            void *groupedScratchDevice = nullptr, std::size_t groupedScratchBytes = 0u);
+            void *groupedScratchDevice = nullptr, std::size_t groupedScratchBytes = 0u,
+            const std::uint32_t *liveRows = nullptr);
         /** @brief Record exactly one native cooperative compute definition for all rows. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         [[nodiscard]] unsigned rows() const noexcept;

@@ -755,6 +755,14 @@ std::uint32_t servingCountedPieces(const ModelMemoryProfile &profile, const Devi
     if (profile.flash_next && cfg.device.is_cuda() && cfg.cuda_qfn_persistent_megakernels) return 32u;
     return 0u;
 }
+/** @return BodyLimits::counted_decode_min for this model/device (Issue #163 Stage 2). */
+std::uint32_t servingCountedDecodeMin(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
+{
+    if (profile.deepseek_v4 && cfg.device.is_cuda() && cfg.total_shards > 1 &&
+        deepseek4::requiresGroupedRoutedPrefillWorkspace(cfg.deepseek_v4_resolved_routed_prefill_arithmetic))
+        return deepseek4::decode_flow::PreAttentionRowsSchedule::kMaxRows + 1u;
+    return 0u;
+}
 /** @return Whether a GPU serving session uses mixed-width DSpark block verification bodies. */
 bool servingMixedBlockVerify(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
 {
@@ -766,7 +774,8 @@ std::uint32_t servingMostBodyRows(const ModelMemoryProfile &profile, const Devic
 {
     const auto &request = *cfg.gpu_serving_request;
     return computeServingBodyRows(profile, static_cast<std::uint32_t>(std::max(1, request.seats)),
-        static_cast<std::uint32_t>(std::max(0, request.drafts)), servingMixedBlockVerify(profile, cfg));
+        static_cast<std::uint32_t>(std::max(0, request.drafts)), servingMixedBlockVerify(profile, cfg),
+        std::nullopt, servingCountedDecodeMin(profile, cfg));
 }
 /** @return Rows of the largest body of a GPU serving session for several requests. */
 std::uint32_t servingBodyRows(const ModelMemoryProfile &profile, const DevicePlanConfig &cfg)
@@ -1861,7 +1870,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     ? static_cast<std::uint32_t>(cfg.dspark_cuda->weights().manifest().proposalLimit()) : 0u;
                 const std::uint32_t is_dspark_block = (block_drafts && cfg.dspark_cuda->weights().manifest().method() != DrafterMethod::LearnedNextN) ? 1u : 0u;
                 return 2u * count(serving_step::BodyLimits{static_cast<std::uint32_t>(request.seats), servingMostBodyRows(profile, cfg),
-                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block},
+                    static_cast<std::uint32_t>(request.geometry.chunk_tokens), servingCountedPieces(profile, cfg), block_drafts, is_dspark_block, is_dspark_block,
+                    servingCountedDecodeMin(profile, cfg)},
                     static_cast<std::uint32_t>(request.drafts));
             };
             const std::size_t executable_count = cfg.gpu_serving_request
@@ -3984,6 +3994,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         session.hidden_width = request.drafts ? static_cast<std::uint32_t>(profile.flash_next ? profile.flash_next->residual_width : profile.d_model) : 0u;
         session.state_spans += request.drafts != 0;
         session.counted_pieces = servingCountedPieces(profile, cfg);
+        session.counted_decode_min = servingCountedDecodeMin(profile, cfg);
         if (gpu_serving_own_state)
         {
             session.state_spans = static_cast<std::uint32_t>(gpu_serving_own_state->regions.size());

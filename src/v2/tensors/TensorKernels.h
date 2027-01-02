@@ -3778,6 +3778,16 @@ namespace llaminar2
         }
 
         /**
+         * @brief Bind an optional device-resident live-row count word (`1..num_tokens`) for counted GPU captures.
+         * When non-null, GPU embedding kernels embed only rows `[0, *live_rows_device)` with a live-work grid
+         * and never read `token_ids_device[live..num_tokens-1]`.
+         */
+        virtual void setDynamicLiveRowsDevice(const int32_t *live_rows_device)
+        {
+            (void)live_rows_device;
+        }
+
+        /**
          * @brief Set local vocab range for vocab-parallel embedding shards.
          *
          * Local TP runs multiple devices inside one MPI rank, so MPI rank cannot
