@@ -14,7 +14,11 @@
 #include "backends/BackendManager.h"
 #include "backends/HostMemoryCapacity.h"
 #include "config/OrchestrationConfigParser.h"
+#include "kernels/common/FloatingPointVerifierLaunch.h"
+#include "loaders/ModelLoader.h"
+#include "tensors/TensorFactory.h"
 #include "utils/DebugEnv.h"
+#include "utils/MPIContext.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/NUMATopology.h"
 #include "utils/TestOrchestrationHelper.h"
@@ -217,6 +221,109 @@ TEST(CUDADeepSeekV41Slice, OtherChunksGiveTheSameBytes)
         ASSERT_TRUE(in) << "PrefillsAndDecodes has not run";
         EXPECT_EQ(std::memcmp(rows.data(), expected.data(), rows.size() * 4), 0) << c.id << " with chunks of " << work.chunk;
     }
+}
+
+/**
+ * @brief Every way to a prompt row gives its bytes: alone, as the end of a bounded prefill, and behind an earlier prompt.
+ * @details Chunks of a single token are the full recompute, because every layer then computes every row. The tiny model proves the same for the
+ * grids, but its vocabulary is too small for the tensor-core head of the released one.
+ */
+TEST(CUDADeepSeekV41Slice, EveryWayToARowGivesItsBytes)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    constexpr int kRows = 700;
+    const auto tokens = work.longPrompt(kRows);
+    const auto runner = makeRunner(work.model, 2048, prefillGraphBucketSizes(work.chunk));
+    const auto head = [&](int length) { return std::vector<std::int32_t>(tokens.begin(), tokens.begin() + length); };
+    std::vector<std::vector<float>> expected;
+    prefill(*runner, head(1));
+    expected.push_back(logitsOf(*runner, work.vocab));
+    for (int row = 1; row < kRows; ++row)
+    {
+        Access::rows(*runner, tokens.data() + row, 1);
+        expected.push_back(logitsOf(*runner, work.vocab));
+    }
+    std::size_t compared = 0;
+    const auto same = [&](const float *actual, int row, const std::string &what) {
+        ++compared;
+        EXPECT_EQ(std::memcmp(actual, expected[static_cast<std::size_t>(row)].data(), static_cast<std::size_t>(work.vocab) * sizeof(float)), 0) << what << ", row " << row << " differs";
+    };
+    // Long prompts first, and some twice: a later one must not see the state of an earlier one. Layer 9 computes at most 128 rows.
+    for (const int length : {kRows, 513, 512, 511, 300, 257, 129, 128, 127, 33, 2, 1, kRows, 300, 1})
+    {
+        prefill(*runner, head(length));
+        same(logitsOf(*runner, work.vocab).data(), length - 1, "a prompt of " + std::to_string(length));
+    }
+    for (const int first : {1, 127, 300})
+    {
+        prefill(*runner, head(first));
+        Access::rows(*runner, tokens.data() + first, kRows - first);
+        same(logitsOf(*runner, work.vocab).data(), kRows - 1, "a prompt behind " + std::to_string(first) + " rows");
+    }
+    std::cout << compared << " rows compared" << std::endl;
+}
+
+/**
+ * @brief A row has the same logits alone and beside others in one call of the vocabulary head, and they are those of the engine.
+ * @details A request never gives the head several rows on a card, so this calls the tensor-core head of the released vocabulary itself.
+ */
+TEST(CUDADeepSeekV41Slice, HeadGivesARowItsBytesBesideOthers)
+{
+    const Workload work;
+    if (work.cases.empty()) GTEST_SKIP() << "no slice of the released weights was named";
+    constexpr int kRows = 40;
+    const int width = deepseek41::ReleaseGeometry::hidden;
+    const auto rowBytes = static_cast<std::size_t>(work.vocab) * sizeof(float);
+    std::vector<float> inputs;
+    std::vector<std::vector<float>> expected;
+    {
+        DeepSeekV41LaunchTrace trace(work.layers);
+        const auto runner = makeRunner(work.model, 2048, {64});
+        const auto tokens = work.longPrompt(kRows + 4);
+        prefill(*runner, {tokens.begin(), tokens.begin() + 2});
+        feed(*runner, tokens[2]);
+        for (int row = 0; row < kRows; ++row)
+        {
+            feed(*runner, tokens[static_cast<std::size_t>(row) + 3]);
+            expected.push_back(logitsOf(*runner, work.vocab));
+            const auto &input = trace.of("deepseek41_head_grid/head_input", false);
+            ASSERT_EQ(input.host.size(), static_cast<std::size_t>(width));
+            inputs.resize(inputs.size() + static_cast<std::size_t>(width));
+            ASSERT_EQ(cudaMemcpy(inputs.data() + inputs.size() - width, input.device, static_cast<std::size_t>(width) * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+        }
+    }
+    const MPIContext mpi(0, 1, MPI_COMM_NULL);
+    TensorFactory factory(mpi);
+    ModelLoader loader(&factory);
+    ASSERT_TRUE(loader.loadModel(work.model));
+    const auto weight = loader.loadTensor("output.weight");
+    ASSERT_TRUE(weight && weight->native_type() == TensorType::BF16);
+    ASSERT_EQ(weight->size_bytes(), static_cast<std::size_t>(work.vocab) * static_cast<std::size_t>(width) * 2);
+    struct Device
+    {
+        void *data = nullptr;
+        explicit Device(std::size_t bytes) { if (cudaMalloc(&data, bytes) != cudaSuccess) throw std::runtime_error("no memory on the card"); }
+        ~Device() { cudaFree(data); }
+    } weights(weight->size_bytes()), rows(inputs.size() * sizeof(float)), out(kRows * rowBytes);
+    ASSERT_EQ(cudaMemcpy(weights.data, weight->raw_data(), weight->size_bytes(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(rows.data, inputs.data(), inputs.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    cudaStream_t stream;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    std::vector<float> logits(static_cast<std::size_t>(work.vocab));
+    for (const int together : {1, 2, 7, 8, 31, 32, 33, kRows})
+        for (int first = 0; first + together <= kRows; first += together)
+        {
+            ASSERT_TRUE(cudaFp32xBf16_exact_3limb_tc_lmhead(static_cast<const float *>(rows.data) + static_cast<std::ptrdiff_t>(first) * width, weights.data, static_cast<float *>(out.data),
+                                                            together, work.vocab, width, 0, stream));
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            for (int row = 0; row < together; ++row)
+            {
+                ASSERT_EQ(cudaMemcpy(logits.data(), static_cast<const float *>(out.data) + static_cast<std::ptrdiff_t>(row) * work.vocab, rowBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+                ASSERT_EQ(std::memcmp(logits.data(), expected[static_cast<std::size_t>(first + row)].data(), rowBytes), 0) << together << " rows in one call, row " << first + row;
+            }
+        }
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 /** @brief The ordinary generation loop: greedy output follows the logits, and a seed fixes a sampled output. */

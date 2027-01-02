@@ -189,6 +189,13 @@ row. At 32K tokens this leaves 679,510 of 1,310,720 layer-rows (**52%**), and th
   and the parts are added in a fixed order. Rows per chunk change no byte. A decode step computes the dense products with FP32 instructions,
   which take 13-32% less time per grid for one row. **A BF16 dense row of decode may therefore differ from prefill, by less than 1e-6 of its
   largest value per product.** Routed experts, scores, FP32 and Q8_0 weights give equal bytes in both.
+- **The vocabulary head comes from the shared code.** Since #161 a BF16 head with at least 16,384 outputs uses the tensor cores, in prefill and in decode. This
+  changed the logits of V4.1, and nothing before them: with the old head the first 10 layers still give the earlier bytes. Against FP64, over 26
+  rows with the same inputs, the largest error of a logit went from 2.4e-6 to 3.8e-4 and the root mean square error from 3.4e-7 to 5.2e-5, about 150
+  times more, at logits up to 16. Over 8 rows the KL between both heads is 1e-9 to 2e-9, far below the noise of equivalent reference runs, and the top token
+  was the same. The byte rules hold with it on the real weights: chunks of 64 to 2,048 rows, bounded prefill against single rows, continued
+  prompts, repetition in another order, one card and two cards, 20 to 224 experts per layer on the cards, `observe` and `off`, and a row alone or
+  beside 39 others in one head call. The tiny model never reaches this head, so only the tests with a slice of the real weights cover it.
 - Exact score ties occur (all heads rectified to zero). Order: higher score, then lower position.
 - Q8_0 matrices round activations to Q8. The dense projections and the shared expert use the dense rule of the CPU engines (codes from
   `127 / max`), the routed experts the expert contract. The two give different codes, so a kernel must not mix them.
