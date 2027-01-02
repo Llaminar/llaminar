@@ -30013,6 +30013,7 @@ if(HAVE_CUDA)
     endif()
     foreach(_case IN ITEMS EveryRequestGivesWhatItGivesAlone SharedPrefixesAndDraftsGiveTheSame SuspendedRequestsGiveTheSame
             ADifferenceEndsTheSessionBeforeAClientHearsOfIt WindowsOfOneStepEndUnderPagePressure TurnsOfTheHostGiveWhatTheLoopGives ARefusedBodyOfTheHostEndsTheSession
+            AWindowThatDoesNotOpenOnAllRanksEndsTheSession AWindowThatDoesNotCloseOnAllRanksEndsTheSession
             AMissingLaunchOfOneCardEndsTheSession AWindowThatTakesTooLongIsStopped)
         add_v2_test(V2_Integration_CUDAServingWindowGroup_${_case}
             COMMAND $<TARGET_FILE:v2_integration_cuda_serving_window_group> --gtest_filter=*.${_case}

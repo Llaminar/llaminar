@@ -276,7 +276,8 @@ bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::s
         if (needs)
         {
             if (!d.host) return fail("nobody serves its CPU experts");
-            if (!opened && !(opened = d.host->open(why))) return fail(why);
+            // open() can fail after the other ranks have heard of the window, so a failure here ends it there as well.
+            if (!std::exchange(opened, true) && !d.host->open(why)) return fail(why);
             if (!d.host->begin(why)) return fail(why);
         }
         try
@@ -300,7 +301,9 @@ bool CUDAServingWindowGroup::Impl::runHosted(ServingWindowResult &result, std::s
         d.host->abort();
         return false;
     }
-    return d.host->close(committed, why) || d.seal(error, "a serving window with CPU experts could not end on all ranks: " + why);
+    if (d.host->close(committed, why)) return true;
+    d.host->abort();
+    return d.seal(error, "a serving window with CPU experts could not end on all ranks: " + why);
 }
 bool CUDAServingWindowGroup::Impl::finishAll(ServingWindowResult &result, std::string &error)
 {

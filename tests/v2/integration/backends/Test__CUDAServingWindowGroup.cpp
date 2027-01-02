@@ -69,13 +69,20 @@ struct Setup
     int layers = kLayers; ///< With drafts the last one belongs to the predictor.
     bool hosted = false;  ///< The host launches every body, as with experts on CPUs.
 };
-/** @brief Stands for the ranks with CPU experts: checks the order of the calls, and can refuse one. */
+/** @brief Stands for the ranks with CPU experts: checks the order of the calls, and can refuse each of them after the others heard of it. */
 struct RecordedSteps final : IServingHostSteps
 {
     int windows = 0, bodies = 0, aborts = 0, refused_body = 0;
     std::uint64_t committed = 0;
-    bool in_window = false, in_body = false;
-    bool open(std::string &) override { EXPECT_FALSE(in_window); ++windows; return in_window = true; }
+    bool in_window = false, in_body = false, refuses_open = false, refuses_close = false;
+    bool open(std::string &error) override
+    {
+        EXPECT_FALSE(in_window);
+        ++windows;
+        in_window = true;
+        if (refuses_open) error = "no window";
+        return !refuses_open;
+    }
     bool begin(std::string &error) override
     {
         EXPECT_TRUE(in_window && !in_body);
@@ -83,7 +90,14 @@ struct RecordedSteps final : IServingHostSteps
         return in_body = true;
     }
     bool end(std::string &) override { EXPECT_TRUE(in_body); in_body = false; return true; }
-    bool close(std::uint64_t tokens, std::string &) override { EXPECT_TRUE(in_window && !in_body); in_window = false; committed += tokens; return true; }
+    bool close(std::uint64_t tokens, std::string &error) override
+    {
+        EXPECT_TRUE(in_window && !in_body);
+        if (refuses_close) { error = "no end"; return false; }
+        in_window = false;
+        committed += tokens;
+        return true;
+    }
     void abort() noexcept override { ++aborts; in_window = in_body = false; }
 };
 /** @brief A session on both cards. */
@@ -456,6 +470,28 @@ TEST(CUDAServingWindowGroup, ARefusedBodyOfTheHostEndsTheSession)
     std::string error;
     EXPECT_FALSE(server.group->run({}, 1, result, error)) << "a sealed session started a window";
 }
+
+/** @test The window cannot open or close on the other ranks: they hear of the end once, the session ends, and no client gets its tokens. */
+void expectTheSessionToEnd(bool at_open)
+{
+    Server server({.seats = 3, .frames = 60, .steps = 6, .hosted = true});
+    for (const auto &r : longTraffic(3)) server.submit(r);
+    for (int i = 0; i < 6; ++i) server.step();
+    ASSERT_EQ(server.error, "");
+    std::map<std::uint64_t, std::size_t> before;
+    for (const auto &[id, h] : server.heard) before[id] = h.tokens.size();
+    (at_open ? server.steps.refuses_open : server.steps.refuses_close) = true;
+    server.step();
+    EXPECT_NE(server.error.find(at_open ? "no window" : "no end"), std::string::npos) << server.error;
+    EXPECT_EQ(server.steps.aborts, 1);
+    EXPECT_FALSE(server.steps.in_window) << "the other ranks still wait for a body";
+    for (const auto &[id, n] : before) EXPECT_EQ(server.heard[id].tokens.size(), n);
+    ServingWindowResult result;
+    std::string error;
+    EXPECT_FALSE(server.group->run({}, 1, result, error)) << "a sealed session started a window";
+}
+TEST(CUDAServingWindowGroup, AWindowThatDoesNotOpenOnAllRanksEndsTheSession) { expectTheSessionToEnd(true); }
+TEST(CUDAServingWindowGroup, AWindowThatDoesNotCloseOnAllRanksEndsTheSession) { expectTheSessionToEnd(false); }
 
 /** @test One card does not launch its body while the other waits for it in a sum. The abort word never goes back, so this has a process of its own. */
 TEST(CUDAServingWindowGroup, AMissingLaunchOfOneCardEndsTheSession)
