@@ -715,6 +715,59 @@ TEST(ModelGraphDecouplingBaseline, BidirectionalModelDecouplingSourcePolicy)
                 << "Orchestrator must not dynamic_cast to Qwen35MoEGraph: " << entry.path().string();
         }
     }
+
+    // 5. Core BufferId and ComputeStageType headers must contain zero model-family identifiers (#167).
+    {
+        for (const fs::path &rel : {
+                 fs::path("memory/BufferId.h"),
+                 fs::path("execution/compute_stages/IComputeStage.h"),
+                 fs::path("execution/compute_stages/ComputeStageBase.cpp")})
+        {
+            const fs::path file = src_v2 / rel;
+            ASSERT_TRUE(fs::exists(file)) << file.string();
+            const std::string lower = toLower(readText(file));
+            for (const char *forbidden : {"qwen4exp", "qfn", "deepseek", "dsv4", "dspark", "nemochonk"})
+            {
+                EXPECT_EQ(lower.find(forbidden), std::string::npos)
+                    << file.string() << " must not contain model-family identifier '" << forbidden << "'";
+            }
+        }
+    }
+
+    // 6. Core GraphTypes and ModelMemoryProfile headers/sources must have zero concrete model includes (#167).
+    {
+        for (const fs::path &rel : {
+                 fs::path("models/GraphTypes.h"),
+                 fs::path("models/GraphTypes.cpp"),
+                 fs::path("planning/ModelMemoryProfile.h"),
+                 fs::path("planning/ModelMemoryProfile.cpp")})
+        {
+            const fs::path file = src_v2 / rel;
+            ASSERT_TRUE(fs::exists(file)) << file.string();
+            std::ifstream in(file);
+            std::string line;
+            int line_no = 0;
+            while (std::getline(in, line))
+            {
+                ++line_no;
+                const std::string lower = toLower(line);
+                if (lower.find("#include") == std::string::npos)
+                    continue;
+                for (const char *forbidden : {"qwen4exp/", "deepseek4/", "nemochonk/"})
+                {
+                    EXPECT_EQ(lower.find(forbidden), std::string::npos)
+                        << file.string() << ":" << line_no
+                        << " must not include concrete model header matching '" << forbidden << "'";
+                }
+                if (rel.filename().string().rfind("GraphTypes.", 0) == 0)
+                {
+                    EXPECT_EQ(lower.find("modelmemoryprofile.h"), std::string::npos)
+                        << file.string() << ":" << line_no
+                        << " must not reintroduce models/ <-> planning/ ModelMemoryProfile.h include cycle";
+                }
+            }
+        }
+    }
 }
 
 } // namespace llaminar2::test
