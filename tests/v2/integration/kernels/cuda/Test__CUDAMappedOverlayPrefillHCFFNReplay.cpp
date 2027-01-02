@@ -34,6 +34,7 @@
 #include "backends/cuda/CUDAGraphCapture.h"
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/cuda/moe/CUDAMoEOverlayActivationPacketKernels.h"
+#include "kernels/cuda/moe/CUDAPrefillCpuHandover.h"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
 #include "kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
@@ -44,6 +45,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -279,6 +281,83 @@ namespace
         }
         return kernel_nodes;
     }
+
+#if CUDART_VERSION >= 13000
+    /** @brief Count production kernel nodes including the child graphs that hold a control and its work.
+     * The engine's per-layer budget counts the same nodes, so a separate protocol kernel cannot hide here. */
+    std::size_t countHandoverKernels(cudaGraph_t graph)
+    {
+        std::size_t count = 0, kernels = 0;
+        requireCUDA(cudaGraphGetNodes(graph, nullptr, &count), "hand-over node count");
+        std::vector<cudaGraphNode_t> nodes(count);
+        if (count) requireCUDA(cudaGraphGetNodes(graph, nodes.data(), &count), "hand-over nodes");
+        for (const auto node : nodes)
+        {
+            cudaGraphNodeType type{};
+            requireCUDA(cudaGraphNodeGetType(node, &type), "hand-over node type");
+            kernels += type == cudaGraphNodeTypeKernel;
+            if (type != cudaGraphNodeTypeGraph) continue;
+            cudaGraph_t child{};
+            requireCUDA(cudaGraphChildGraphNodeGetGraph(node, &child), "hand-over child");
+            kernels += countHandoverKernels(child);
+        }
+        return kernels;
+    }
+
+    /**
+     * @brief Replace the work leaf of one recorded control/work pair by a launch-shape probe.
+     * @param graph Capture holding exactly this pair; the production selector and its handle stay intact.
+     * @param shape Six device words receiving the submitted grid and block dimensions.
+     * @return Cooperative residency of the production kernel, two processors being reserved as in production.
+     */
+    unsigned installHandoverGridProbe(cudaGraph_t graph, int ordinal, unsigned *shape)
+    {
+        std::size_t count = 1;
+        cudaGraphNode_t site{}, selector{}, leaf{};
+        requireCUDA(cudaGraphGetNodes(graph, &site, &count), "grid probe site");
+        cudaGraph_t chain{};
+        requireCUDA(cudaGraphChildGraphNodeGetGraph(site, &chain), "grid probe chain");
+        requireCUDA(cudaGraphGetRootNodes(chain, &selector, &count), "grid probe selector");
+        requireCUDA(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &count), "grid probe leaf");
+        cudaKernelNodeParams work{};
+        cudaKernelNodeAttrValue cooperative{};
+        requireCUDA(cudaGraphKernelNodeGetParams(leaf, &work), "grid probe work");
+        requireCUDA(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative), "grid probe role");
+        if (count != 1 || !cooperative.cooperative || work.blockDim.x != 256u)
+            throw std::runtime_error("The hand-over work node is not the expected cooperative leaf");
+        int occupancy = 0;
+        requireCUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, work.func, 256, work.sharedMemBytes), "grid probe residency");
+        void *args[]{&shape};
+        work.func = llaminar2::deepseek4::cuda::test_detail::submittedGridProbeEntry();
+        work.kernelParams = args;
+        work.sharedMemBytes = 0;
+        requireCUDA(cudaGraphKernelNodeSetParams(leaf, &work), "install grid probe");
+        const int sms = cudaHardwareMetadata().at(ordinal).sm_count;
+        return static_cast<unsigned>(occupancy * (sms > 4 ? sms - 2 : sms));
+    }
+
+    /** @brief One protocol record that host and GPU share, as the colocated CPU service does in production. */
+    template<class T>
+    struct MappedRecord
+    {
+        T *host = nullptr, *device = nullptr;
+        MappedRecord()
+        {
+            void *memory = nullptr;
+            requireCUDA(cudaHostAlloc(&memory, sizeof(T), cudaHostAllocMapped), "mapped record");
+            host = new (memory) T{};
+            void *alias = nullptr;
+            requireCUDA(cudaHostGetDevicePointer(&alias, memory, 0), "mapped record alias");
+            device = static_cast<T *>(alias);
+        }
+        ~MappedRecord() { (void)cudaFreeHost(host); }
+        MappedRecord(const MappedRecord &) = delete;
+        MappedRecord &operator=(const MappedRecord &) = delete;
+    };
+
+    std::uint64_t loadProtocolWord(std::uint64_t &word) { return std::atomic_ref(word).load(std::memory_order_acquire); }
+    void storeProtocolWord(std::uint64_t &word, std::uint64_t value) { std::atomic_ref(word).store(value, std::memory_order_release); }
+#endif
 
     constexpr float kPrefillFixedScale = 4096.0f;
     constexpr float kPrefillFixedInvScale = 1.0f / 4096.0f;
@@ -1035,57 +1114,22 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         ASSERT_TRUE(transfer.endCapture());
         ASSERT_TRUE(transfer.instantiate());
         ASSERT_EQ(transfer.loweredLiveLaunchSiteCount(), 2u);
-        // A separate capture witnesses both actual submissions. Keep the
-        // production selectors, argument handles, protocol nodes and edges;
-        // never include these probes in the byte-equivalence graph above.
-        CUDAGraphCapture witness(s.stream, ordinal);
-        ASSERT_TRUE(witness.beginCapture());
+        EXPECT_EQ(countHandoverKernels(transfer.graph()), 4u) << "one control and one work node on each side";
+        // Separate captures witness both actual submissions. Keep the production
+        // selectors and argument handles; never include these probes in the
+        // byte-equivalence graph above.
+        CUDAGraphCapture sparseWitness(s.stream, ordinal), rootWitness(s.stream, ordinal);
+        ASSERT_TRUE(sparseWitness.beginCapture());
         ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&publish, ordinal, s.stream));
+        ASSERT_TRUE(sparseWitness.endCapture());
+        ASSERT_TRUE(rootWitness.beginCapture());
         ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
-        ASSERT_TRUE(witness.endCapture());
+        ASSERT_TRUE(rootWitness.endCapture());
         DeviceArray<unsigned> sparseShape(6), rootShape(6);
-        std::size_t n = 0;
-        requireCUDA(cudaGraphGetNodes(witness.graph(), nullptr, &n), "count witness nodes");
-        std::vector<cudaGraphNode_t> nodes(n);
-        requireCUDA(cudaGraphGetNodes(witness.graph(), nodes.data(), &n), "list witness nodes");
-        int resident = 0;
-        bool publisher = false;
-        for (const auto node : nodes)
-        {
-            cudaGraphNodeType type{};
-            requireCUDA(cudaGraphNodeGetType(node, &type), "witness node type");
-            if (type != cudaGraphNodeTypeGraph) continue;
-            cudaGraph_t chain{};
-            cudaGraphNode_t selector{}, leaf{};
-            requireCUDA(cudaGraphChildGraphNodeGetGraph(node, &chain), "witness chain");
-            n = 1;
-            requireCUDA(cudaGraphGetRootNodes(chain, &selector, &n), "witness selector");
-            ASSERT_EQ(n, 1u);
-            requireCUDA(cudaGraphNodeGetDependentNodes(selector, &leaf, nullptr, &n), "witness leaf");
-            ASSERT_EQ(n, 1u);
-            cudaKernelNodeParams work{};
-            cudaKernelNodeAttrValue cooperative{};
-            requireCUDA(cudaGraphKernelNodeGetParams(leaf, &work), "witness work");
-            requireCUDA(cudaGraphKernelNodeGetAttribute(leaf, cudaKernelNodeAttributeCooperative, &cooperative), "witness role");
-            ASSERT_EQ(work.blockDim.x, 256u);
-            if (cooperative.cooperative)
-            {
-                ASSERT_EQ(resident, 0);
-                int occupancy = 0;
-                requireCUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, work.func, 256, work.sharedMemBytes), "return residency");
-                const int sms = cudaHardwareMetadata().at(ordinal).sm_count;
-                resident = occupancy * (sms > 4 ? sms - 2 : sms);
-            }
-            else { ASSERT_FALSE(publisher); publisher = true; }
-            void *args[]{cooperative.cooperative ? &rootShape.ptr : &sparseShape.ptr};
-            work.func = llaminar2::deepseek4::cuda::test_detail::submittedGridProbeEntry();
-            work.kernelParams = args;
-            work.sharedMemBytes = 0;
-            requireCUDA(cudaGraphKernelNodeSetParams(leaf, &work), "install shape witness");
-        }
-        ASSERT_TRUE(publisher);
-        ASSERT_GT(resident, 0);
-        ASSERT_TRUE(witness.instantiate());
+        const unsigned sparseResident = std::min(256u, installHandoverGridProbe(sparseWitness.graph(), ordinal, sparseShape.ptr));
+        const unsigned resident = installHandoverGridProbe(rootWitness.graph(), ordinal, rootShape.ptr);
+        ASSERT_TRUE(sparseWitness.instantiate());
+        ASSERT_TRUE(rootWitness.instantiate());
         const auto placement = h_parts;
         const std::vector<float> dirty(h_peer_fp32.size(), -142.f);
         std::uint64_t epoch = 2;
@@ -1138,20 +1182,21 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0)
                 << "raw slot, external slot or inactive tail changed at active=" << active;
 
-            // The witness replaces the acquire/release leaf too. Restore the
-            // acknowledged epoch before allowing the next production replay.
+            // Without GPU-owned slots the sending control releases an epoch that no
+            // probe acknowledges. Restore the lane before the next production replay.
             const auto prior = d_peer_ctrl.downloadOne(s.stream);
             sparseShape.zero(s.stream);
             rootShape.zero(s.stream);
-            ASSERT_TRUE(witness.launch());
+            ASSERT_TRUE(sparseWitness.launch());
+            ASSERT_TRUE(rootWitness.launch());
             requireCUDA(cudaStreamSynchronize(s.stream), "cohort grid witness");
             const unsigned owned = std::count_if(h_parts.begin(), h_parts.begin() + active_slots, [](int id) { return id >= 0; });
             const auto shape = [](unsigned blocks) {
                 return blocks ? std::vector<unsigned>{blocks, 1, 1, 256, 1, 1} : std::vector<unsigned>(6);
             };
-            EXPECT_EQ(sparseShape.download(s.stream), shape(std::min(owned, 256u)));
+            EXPECT_EQ(sparseShape.download(s.stream), shape(std::min(owned, sparseResident)));
             const unsigned payloadTiles = owned * ((kH + 255u) / 256u);
-            EXPECT_EQ(rootShape.download(s.stream), shape(std::min(static_cast<unsigned>(resident), std::max(1u, payloadTiles))));
+            EXPECT_EQ(rootShape.download(s.stream), shape(std::min(resident, std::max(1u, payloadTiles))));
             d_peer_ctrl.uploadOne(prior, s.stream);
         }
 
@@ -1173,7 +1218,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
             ASSERT_EQ(countCapturedKernelNodes(decode.graph), total_slots <= 32u ? 2u : 4u);
             std::size_t count = 0;
             requireCUDA(cudaGraphGetNodes(decode.graph, nullptr, &count), "count fixed nodes");
-            nodes.resize(count);
+            std::vector<cudaGraphNode_t> nodes(count);
             requireCUDA(cudaGraphGetNodes(decode.graph, nodes.data(), &count), "list fixed nodes");
             unsigned cooperatives = 0;
             for (auto node : nodes)
@@ -3033,3 +3078,515 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, ContinuationCohortPrefoldedAndDi
                           static_cast<std::size_t>(kH) * sizeof(float)), 0)
         << "Serial M=1 vs Grouped M=8 row-0 byte equivalence violated!";
 }
+
+#if CUDART_VERSION >= 13000
+/**
+ * @test The raw cohort return of DeepSeek-V4 prefill takes the local CPU tickets inline.
+ *
+ * One capture replays full, one-row, empty, partial, skewed, CPU-only, GPU-only and aborted batches in
+ * large-to-small order. Every launch is submitted before the CPU publishes, as in a retained parent, so a
+ * control that does not wait would sum stale CPU slots. A private capture replaces only the work leaf and
+ * proves the submitted grid. The control and the work node are the only kernels of the inbound hand-over.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortInlineTicketReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+    constexpr int kTopK = 6;
+    enum class Cpu { Publish, Abort };
+    struct Step { const char *label; int live; int (*owner)(int slot, int slots); Cpu cpu; };
+
+    // The second shape has one narrow tile per slot, so the CPU rows, not the GPU tiles, set some grids.
+    for (const auto [M, kH] : {std::pair{1, 2560}, std::pair{65, 67}, std::pair{257, 2560}})
+    {
+        SCOPED_TRACE("rows=" + std::to_string(M) + " width=" + std::to_string(kH));
+        const std::size_t slots = std::size_t(M) * kTopK, width = kH;
+        const auto mixed = [](int slot, int) { return slot % 3 == 2 ? -1 : slot & 1; };
+        const auto cpuOnly = [](int, int) { return -1; };
+        const auto gpuOnly = [](int slot, int) { return slot & 1; };
+        const auto lastGpu = [](int slot, int count) { return slot + 1 == count ? 1 : -1; };
+        const Step steps[]{
+            {"full", M, mixed, Cpu::Publish}, {"one row", 1, mixed, Cpu::Publish}, {"empty", 0, mixed, Cpu::Publish},
+            {"partial", std::min(M, 7), mixed, Cpu::Publish}, {"skewed", M, lastGpu, Cpu::Publish},
+            {"CPU only", M, cpuOnly, Cpu::Publish}, {"GPU only", M, gpuOnly, Cpu::Publish},
+            {"aborted", M, mixed, Cpu::Abort}, {"after abort", M, mixed, Cpu::Publish}};
+
+        std::vector<float> root(slots * width), peer(slots * width);
+        for (std::size_t i = 0; i < root.size(); ++i)
+        {
+            root[i] = 0.015625f * static_cast<float>(static_cast<int>(((i * 2654435761u) >> 9) & 127u) - 64);
+            peer[i] = 0.125f * static_cast<float>(1u + i % 7u);
+        }
+        DeviceArray<float> dRoot(root.size()), dPeer(peer.size()), dRows(root.size());
+        DeviceArray<std::int32_t> dOwners(slots), dLive(1), dStatus(1), dOriginal(slots), dCompact(slots);
+        DeviceArray<std::uint64_t> dTags(slots);
+        DeviceArray<MoENodeLocalRoutePeerDeviceBinding> dPeers(1);
+        MappedRecord<MoENodeLocalRouteLaneControl> lane;
+        MappedRecord<MoEOverlayCanonicalRouteTicketControl> payload, completion;
+        dPeer.upload(peer, s.stream);
+        lane.host->producer_participant = 1;
+        lane.host->root_participant = 0;
+        lane.host->route_capacity = static_cast<std::uint32_t>(slots);
+        lane.host->d_model = static_cast<std::uint32_t>(kH);
+        for (auto *ticket : {payload.host, completion.host})
+        {
+            ticket->workspace_generation = 1;
+            ticket->layer_idx = 0;
+            ticket->route_capacity = static_cast<std::int32_t>(slots);
+            ticket->d_model = kH;
+        }
+        dPeers.uploadOne({.control = lane.device, .slot_epochs = dTags.ptr, .route_payload = dPeer.ptr,
+            .mapped_route_payload = dPeer.ptr, .producer_participant = 1,
+            .route_capacity = static_cast<std::uint32_t>(slots), .d_model = static_cast<std::uint32_t>(kH)}, s.stream);
+
+        r2::MappedOverlayReturnFoldGateInvocation inv{};
+        inv.row_capacity = M;
+        inv.top_k = kTopK;
+        inv.d_model = kH;
+        inv.live_rows = dLive.ptr;
+        inv.has_route_fold = true;
+        inv.cohort_slot_sums = dRoot.ptr;
+        inv.route_consume = {.peers = dPeers.ptr, .peer_count = 1, .root_canonical_route_contributions = dRoot.ptr,
+            .domain_assignment = {.participant_ids = dOwners.ptr, .capacity = static_cast<std::uint32_t>(slots)},
+            .external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank,
+            .validation_status = dStatus.ptr, .root_participant = 0, .physical_rows = static_cast<std::uint32_t>(M),
+            .top_k = kTopK, .d_model = static_cast<std::uint32_t>(kH),
+            .ownership = MoENodeLocalRouteOwnership::ContinuationCohort};
+        inv.canonical_ticket_count = 2;
+        inv.canonical_tickets[0] = {.control = completion.device, .route_capacity = slots, .d_model = kH,
+            .payload = MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion};
+        inv.canonical_tickets[1] = {.control = payload.device, .original_route_slots = dOriginal.ptr,
+            .compact_route_slots = dCompact.ptr, .compact_preweighted_contributions_fp32 = dRows.ptr,
+            .canonical_route_contributions_fp32 = dRoot.ptr, .route_capacity = slots, .d_model = kH};
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, 1));
+        // A fixed width has no control to await the CPU, and a ticket may only fill this cohort's own bank.
+        auto refused = inv;
+        refused.live_rows = nullptr;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, refused, 1));
+        refused = inv;
+        refused.canonical_tickets[1].canonical_route_contributions_fp32 = dPeer.ptr;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, refused, 1));
+        refused = inv;
+        refused.canonical_tickets[0].route_capacity = slots + 1;
+        EXPECT_FALSE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, refused, 1));
+
+        CUDAGraphCapture transfer(s.stream, ordinal), witness(s.stream, ordinal);
+        for (auto *capture : {&transfer, &witness})
+        {
+            ASSERT_TRUE(capture->beginCapture());
+            ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+            ASSERT_TRUE(capture->endCapture());
+        }
+        EXPECT_EQ(countHandoverKernels(transfer.graph()), 2u) << "inbound hand-over of one prefill layer";
+        DeviceArray<unsigned> shape(6);
+        const unsigned resident = installHandoverGridProbe(witness.graph(), ordinal, shape.ptr);
+        ASSERT_TRUE(transfer.instantiate());
+        ASSERT_TRUE(witness.instantiate());
+
+        std::uint64_t epoch = 0;
+        for (const auto &step : steps)
+        {
+            SCOPED_TRACE(step.label);
+            ++epoch;
+            const int active = step.live * kTopK;
+            // Stale positive owners beyond the live prefix must stay untouched.
+            std::vector<std::int32_t> owners(slots, 1), original(slots, -1), compact(slots, -1);
+            std::vector<std::uint64_t> tags(slots, 0);
+            std::vector<float> rows(root.size(), 321.5f);
+            auto expected = root;
+            unsigned owned = 0, routes = 0;
+            for (int slot = 0; slot < active; ++slot)
+                routes += (owners[slot] = step.owner(slot, active)) < 0;
+            const unsigned published = step.cpu == Cpu::Publish ? routes : 0u;
+            for (int slot = 0, entry = 0; slot < active; ++slot)
+            {
+                const auto base = std::size_t(slot) * width;
+                if (owners[slot] >= 0)
+                {
+                    ++owned;
+                    tags[slot] = epoch;
+                    for (std::size_t c = 0; c < width; ++c) expected[base + c] = root[base + c] + peer[base + c];
+                    continue;
+                }
+                if (!published) continue; // An aborted ticket leaves the bank as it was.
+                // Reverse the compact order: the ticket names a slot, it does not imply one.
+                const auto source = published - 1u - static_cast<unsigned>(entry);
+                original[entry] = slot;
+                compact[entry++] = static_cast<std::int32_t>(source);
+                for (std::size_t c = 0; c < width; ++c)
+                    expected[base + c] = rows[source * width + c] = -0.25f * static_cast<float>(1u + (slot + c + epoch) % 11u);
+            }
+            dOwners.upload(owners, s.stream);
+            dOriginal.upload(original, s.stream);
+            dCompact.upload(compact, s.stream);
+            dTags.upload(tags, s.stream);
+            dRows.upload(rows, s.stream);
+            dRoot.upload(root, s.stream);
+            dLive.uploadOne(step.live, s.stream);
+            requireCUDA(cudaStreamSynchronize(s.stream), "inputs of one cohort batch");
+            storeProtocolWord(lane.host->produced_epoch, epoch);
+
+            ASSERT_TRUE(transfer.launch());
+            EXPECT_EQ(cudaStreamQuery(s.stream), cudaErrorNotReady) << "the control must wait for the CPU";
+            for (auto *ticket : {completion.host, payload.host})
+            {
+                const bool aborted = step.cpu == Cpu::Abort;
+                ticket->live_entry_count = ticket == payload.host ? published : 0u;
+                ticket->residency_epoch = aborted ? 0u : epoch;
+                ticket->publication_status = static_cast<std::int32_t>(aborted
+                    ? MoEOverlayCanonicalRouteTicketStatus::Aborted : MoEOverlayCanonicalRouteTicketStatus::Success);
+                storeProtocolWord(ticket->published_sequence, epoch);
+            }
+            requireCUDA(cudaStreamSynchronize(s.stream), "cohort return");
+            EXPECT_EQ(loadProtocolWord(payload.host->consumed_sequence), epoch);
+            EXPECT_EQ(loadProtocolWord(completion.host->consumed_sequence), epoch);
+            EXPECT_EQ(loadProtocolWord(lane.host->consumed_epoch), epoch);
+            EXPECT_EQ(dStatus.downloadOne(s.stream), static_cast<int>(MoENodeLocalRouteExchangeCode::Success));
+            const auto actual = dRoot.download(s.stream);
+            ASSERT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
+
+            // Offer the same publication to the private capture, whose work leaf acknowledges nothing.
+            for (auto *ticket : {completion.host, payload.host}) storeProtocolWord(ticket->consumed_sequence, epoch - 1);
+            shape.zero(s.stream);
+            ASSERT_TRUE(witness.launch());
+            requireCUDA(cudaStreamSynchronize(s.stream), "cohort return grid");
+            const unsigned tiles = owned * ((static_cast<unsigned>(kH) + 255u) / 256u);
+            EXPECT_EQ(shape.download(s.stream), (std::vector<unsigned>{
+                std::min(resident, std::max({1u, tiles, published})), 1, 1, 256, 1, 1}));
+            for (auto *ticket : {completion.host, payload.host}) storeProtocolWord(ticket->consumed_sequence, epoch);
+        }
+    }
+}
+
+/**
+ * @brief Replay the second GPU's hand-over of one prefill layer.
+ * @param M Row capacity of the bucket.
+ *
+ * The control must wait until the root has consumed the prior epoch. Batches without GPU-owned slots submit
+ * no payload, yet still release, or the root would wait forever. An aborted lane publishes nothing, carries
+ * the abort epoch on both ends, and the same capture works again after the lane was reset.
+ */
+static void replayCountedCohortPeerEpoch(int M)
+{
+    SCOPED_TRACE("capacity=" + std::to_string(M));
+    const int ordinal = selectVisibleCUDA0();
+    ScopedCUDAStream s;
+    constexpr int kTopK = 6;
+    constexpr std::size_t width = 67;
+    const auto slots = static_cast<std::uint32_t>(M * kTopK);
+    DeviceArray<float> dSource(slots * width), dMapped(slots * width);
+    DeviceArray<std::int32_t> dOwners(slots), dLive(1);
+    DeviceArray<std::uint64_t> dTags(slots);
+    MappedRecord<MoENodeLocalRouteLaneControl> lane;
+    lane.host->producer_participant = 1;
+    lane.host->root_participant = 0;
+    lane.host->route_capacity = slots;
+    lane.host->d_model = width;
+    std::vector<float> source(slots * width);
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = 0.125f * static_cast<float>(1u + i % 13u);
+    dSource.upload(source, s.stream);
+    const MoENodeLocalRoutePublishLaunch publish{
+        .lane = {.control = lane.device, .slot_epochs = dTags.ptr, .route_payload = dMapped.ptr,
+            .mapped_route_payload = dMapped.ptr, .producer_participant = 1, .route_capacity = slots, .d_model = width},
+        .canonical_route_contributions = dSource.ptr,
+        .domain_assignment = {.participant_ids = dOwners.ptr, .capacity = slots}, .live_route_slots = slots,
+        .ownership = MoENodeLocalRouteOwnership::ContinuationCohort, .counted_rows = dLive.ptr, .counted_top_k = kTopK};
+    CUDAGraphCapture capture(s.stream, ordinal);
+    ASSERT_TRUE(capture.beginCapture());
+    ASSERT_TRUE(cudaMoEOverlayPublishNodeLocalCanonicalRoutes(&publish, ordinal, s.stream));
+    ASSERT_TRUE(capture.endCapture());
+    EXPECT_EQ(countHandoverKernels(capture.graph()), 2u) << "second GPU's hand-over of one prefill layer";
+    ASSERT_TRUE(capture.instantiate());
+
+    enum class Owner { Gpu, Mixed, Last, Cpu };
+    struct Step { const char *label; int live; Owner owner; bool aborted; };
+    std::uint64_t released = 0;
+    for (const auto &step : {Step{"full", M, Owner::Gpu, false}, Step{"one row", 1, Owner::Mixed, false},
+            Step{"empty", 0, Owner::Gpu, false}, Step{"CPU only", M, Owner::Cpu, false}, Step{"skewed", M, Owner::Last, false},
+            Step{"partial", std::min(M, 7), Owner::Mixed, false}, Step{"aborted", M, Owner::Gpu, true}, Step{"after reset", M, Owner::Mixed, false}})
+    {
+        SCOPED_TRACE(step.label);
+        const int active = step.live * kTopK;
+        const std::vector<float> dirty(slots * width, -142.f);
+        const std::vector<std::uint64_t> staleTags(slots, 0);
+        std::vector<std::int32_t> owners(slots, 1); // Stale owners beyond the live prefix must send nothing.
+        auto wire = dirty;
+        auto tags = staleTags;
+        for (int slot = 0; slot < active; ++slot)
+        {
+            const bool gpu = step.owner == Owner::Gpu || (step.owner == Owner::Mixed && slot % 3 != 2) ||
+                (step.owner == Owner::Last && slot + 1 == active);
+            owners[slot] = gpu ? slot & 1 : -1;
+            if (!gpu || step.aborted) continue;
+            tags[slot] = released + 1;
+            std::copy_n(source.begin() + slot * width, width, wire.begin() + slot * width);
+        }
+        dOwners.upload(owners, s.stream);
+        dMapped.upload(dirty, s.stream);
+        dTags.upload(staleTags, s.stream);
+        dLive.uploadOne(step.live, s.stream);
+        requireCUDA(cudaStreamSynchronize(s.stream), "inputs of one peer publication");
+        lane.host->state = static_cast<std::uint32_t>(
+            step.aborted ? MoENodeLocalRouteExchangeState::Aborted : MoENodeLocalRouteExchangeState::Ready);
+        lane.host->code = static_cast<std::uint32_t>(
+            step.aborted ? MoENodeLocalRouteExchangeCode::PeerAborted : MoENodeLocalRouteExchangeCode::Success);
+        storeProtocolWord(lane.host->produced_epoch, released);
+        // The root still reads the prior epoch: nothing may be overwritten before it lets go.
+        const bool waits = released && !step.aborted;
+        storeProtocolWord(lane.host->consumed_epoch, waits ? released - 1 : released);
+
+        ASSERT_TRUE(capture.launch());
+        if (waits)
+        {
+            EXPECT_EQ(cudaStreamQuery(s.stream), cudaErrorNotReady) << "the prior epoch is still in use";
+            EXPECT_EQ(loadProtocolWord(lane.host->produced_epoch), released);
+            storeProtocolWord(lane.host->consumed_epoch, released);
+        }
+        requireCUDA(cudaStreamSynchronize(s.stream), "peer publication");
+        if (step.aborted)
+        {
+            EXPECT_EQ(loadProtocolWord(lane.host->produced_epoch), kMoENodeLocalRouteExchangeAbortEpoch);
+            EXPECT_EQ(loadProtocolWord(lane.host->consumed_epoch), kMoENodeLocalRouteExchangeAbortEpoch);
+        }
+        else
+            EXPECT_EQ(loadProtocolWord(lane.host->produced_epoch), ++released);
+        EXPECT_EQ(dTags.download(s.stream), tags);
+        const auto actual = dMapped.download(s.stream);
+        ASSERT_EQ(std::memcmp(wire.data(), actual.data(), wire.size() * sizeof(float)), 0);
+    }
+}
+
+/** @test The second GPU's hand-over is one control and one work node, and owes one epoch in every layer. */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, CountedCohortPeerEpochReplay)
+{
+    for (const int capacity : {1, 65}) ASSERT_NO_FATAL_FAILURE(replayCountedCohortPeerEpoch(capacity));
+}
+
+/**
+ * @test One outbound launch hands the CPUs exactly the bytes of the separate publishers.
+ *
+ * Two remote lanes share one activation matrix; a third CPU participant is colocated. The reference is the
+ * production metadata and union kernel pair, run on a second set of packets, grants and controls. In a one-row
+ * bucket each lane has its own compact row, and the reference is the fused one-row publisher. The ticket
+ * is checked against the router tables: routes of all live rows, hidden rows only where a route leaves the
+ * GPUs. Bytes outside that set keep a poison value, so neither capacity nor unneeded rows cross the bus.
+ * A malformed route aborts the lanes but still releases every consumer.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, PrefillCpuHandoverMatchesSeparatePublishers)
+{
+    namespace handover = llaminar2::cuda_moe_packet;
+    const int ordinal = selectVisibleCUDA0();
+    ScopedCUDAStream s;
+    constexpr int kTopK = 6, kExperts = 16, kLanes = 2, kLocalCpu = 1;
+    constexpr std::uint32_t kStage = 1; // Behind admission: the grant below is already active.
+    constexpr float kPoison = -142.f;
+    enum class Routes { Mixed, GpuOnly, LocalOnly, RemoteOnly, LastRemote, Malformed };
+    struct Step { const char *label; int live; Routes routes; };
+
+    for (const auto [M, kH] : {std::pair{1, 4096}, std::pair{1, 67}, std::pair{2, 4096}, std::pair{65, 67}, std::pair{513, 512}})
+    {
+        SCOPED_TRACE("rows=" + std::to_string(M) + " width=" + std::to_string(kH));
+        const std::size_t slots = std::size_t(M) * kTopK, width = kH, cells = std::size_t(M) * width;
+        const bool oneRow = M == 1;
+        std::vector<float> hidden(cells);
+        for (std::size_t i = 0; i < cells; ++i) hidden[i] = 0.03125f * static_cast<float>(1u + i % 251u);
+        DeviceArray<float> dHidden(cells), dExperts(slots), dWeights(slots);
+        DeviceArray<std::int32_t> dLive(1), dOwners(slots), dPlacement(kExperts);
+        DeviceArray<std::uint32_t> dBankEpoch(1);
+        DeviceArray<DeviceMoEOverlayEpochTicket> dTicket(1);
+        DeviceArray<DeviceMoEOverlayEpochStatus> dStatus(1);
+        // Experts 0..3 live on the GPUs, 4..7 on the colocated CPU, the rest on the two remote participants.
+        std::vector<std::int32_t> placement(kExperts, 0);
+        for (int e = 4; e < kExperts; ++e) placement[e] = e < 8 ? kLocalCpu : 2 + (e & 1);
+        dHidden.upload(hidden, s.stream);
+        dPlacement.upload(placement, s.stream);
+        dBankEpoch.uploadOne(41u, s.stream);
+        const DeviceMoEOverlayEpochTicket ticket{.epoch = 41u, .selector = deviceMoEOverlayEpochSelector(3u, 1u)};
+        dTicket.uploadOne(ticket, s.stream);
+        dStatus.zero(s.stream);
+        const MoEOverlayRoutePlacementDeviceBinding binding{.banks = {{dPlacement.ptr, dBankEpoch.ptr}, {dPlacement.ptr, dBankEpoch.ptr}},
+            .ticket = dTicket.ptr, .status = dStatus.ptr, .expert_count = kExperts};
+
+        struct Packets
+        {
+            DeviceArray<MoEOverlayActivationEpochControl> controls{kLanes};
+            DeviceArray<MoEOverlayActivationDeviceEpochGrant> grants{kLanes};
+            DeviceArray<std::int32_t> rowIds, offsets, experts, original, compact;
+            DeviceArray<float> weights, hidden;
+            DeviceArray<std::uint64_t> signals{kLanes};
+            Packets(std::size_t rows, std::size_t slots, std::size_t cells)
+                : rowIds(kLanes * rows), offsets(kLanes * (rows + 1)), experts(kLanes * slots), original(kLanes * slots),
+                  compact(kLanes * slots), weights(kLanes * slots), hidden(cells) {}
+        };
+        const std::size_t packetCells = oneRow ? kLanes * cells : cells;
+        Packets reference(M, slots, packetCells), fused(M, slots, packetCells);
+        const auto lanesOf = [&](Packets &p) {
+            std::vector<handover::PrefillCpuHandoverLane> lanes(kLanes);
+            for (int lane = 0; lane < kLanes; ++lane)
+            {
+                lanes[lane].pack = {.hidden_rows_fp32 = dHidden.ptr, .route_expert_ids_fp32 = dExperts.ptr,
+                    .route_weights = dWeights.ptr, .placement = binding, .active_row_count_device = dLive.ptr,
+                    .packet = {.row_ids = p.rowIds.ptr + lane * M, .entry_offsets = p.offsets.ptr + lane * (M + 1),
+                        .expert_ids = p.experts.ptr + lane * slots, .route_weights = p.weights.ptr + lane * slots,
+                        .original_route_slots = p.original.ptr + lane * slots, .compact_route_slots = p.compact.ptr + lane * slots,
+                        .hidden_rows_fp32 = p.hidden.ptr + (oneRow ? lane * cells : 0u), .row_capacity = std::size_t(M), .entry_capacity = slots,
+                        .d_model = kH, .top_k = kTopK},
+                    .hidden_payload_layout = oneRow ? MoEOverlayActivationHiddenPayloadLayout::CompactRows
+                                                    : MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows,
+                    .control = p.controls.ptr + lane, .grant = p.grants.ptr + lane, .target_participant_id = 2 + lane,
+                    .physical_rows = M, .stage_ordinal = kStage, .model_layer_index = 7};
+                if (!lane && !oneRow)
+                {
+                    lanes[lane].pack.shared_row_controls = p.controls.ptr;
+                    lanes[lane].pack.shared_row_target_count = kLanes;
+                    lanes[lane].pack.shared_row_writer = true;
+                }
+                lanes[lane].publication = {.signal = p.signals.ptr + lane, .value = 9u + lane};
+            }
+            return lanes;
+        };
+        const auto referenceLanes = lanesOf(reference), fusedLanes = lanesOf(fused);
+        DeviceArray<handover::PrefillCpuHandoverLane> dLanes(kLanes);
+        dLanes.upload(fusedLanes, s.stream);
+        DeviceArray<std::int32_t> ticketRows(1);
+        DeviceArray<std::uint64_t> ticketEpoch(1), ticketSignal(1);
+        DeviceArray<float> ticketExperts(slots), ticketWeights(slots), ticketHidden(cells);
+        const handover::PrefillCpuHandoverArguments arguments{.lanes = dLanes.ptr, .laneCount = kLanes,
+            .ticket = {.liveRows = ticketRows.ptr, .placementEpoch = ticketEpoch.ptr, .requestEpoch = &dTicket.ptr->epoch,
+                .experts = ticketExperts.ptr, .weights = ticketWeights.ptr, .hidden = ticketHidden.ptr,
+                .publication = {.signal = ticketSignal.ptr, .value = 1u}},
+            .hidden = dHidden.ptr, .experts = dExperts.ptr, .weights = dWeights.ptr, .participants = dOwners.ptr,
+            .liveRows = dLive.ptr, .capacity = M, .topK = kTopK, .width = kH};
+        auto refused = fusedLanes;
+        refused[1].pack.active_row_count_device = nullptr;
+        EXPECT_THROW((void)handover::preparePrefillCpuHandover(ordinal, arguments, refused), std::invalid_argument);
+        if (oneRow)
+        {
+            refused = fusedLanes;
+            refused[1].pack.prefill_wire_policy = MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch;
+            EXPECT_THROW((void)handover::preparePrefillCpuHandover(ordinal, arguments, refused), std::invalid_argument)
+                << "these lanes read one shared row that a compact lane does not write";
+        }
+        const auto program = handover::preparePrefillCpuHandover(ordinal, arguments, fusedLanes);
+        ASSERT_GT(program.arguments.resident, 0u);
+
+        for (const auto &step : {Step{"full", M, Routes::Mixed}, Step{"one row", 1, Routes::Mixed}, Step{"empty", 0, Routes::Mixed},
+                Step{"partial", std::min(M, 17), Routes::Mixed}, Step{"no CPU route", M, Routes::GpuOnly},
+                Step{"local only", M, Routes::LocalOnly}, Step{"remote only", M, Routes::RemoteOnly}, Step{"skewed", M, Routes::LastRemote},
+                Step{"malformed", M, Routes::Malformed}, Step{"after abort", M, Routes::Mixed}})
+        {
+            SCOPED_TRACE(step.label);
+            const int active = step.live * kTopK;
+            std::vector<float> experts(slots, 9.f), weights(slots, 0.5f); // Stale routes behind the live prefix.
+            std::vector<std::int32_t> owners(slots, -1);
+            for (int slot = 0; slot < active; ++slot)
+            {
+                const int row = slot / kTopK;
+                int expert = 0;
+                switch (step.routes)
+                {
+                case Routes::Malformed:
+                case Routes::Mixed: expert = row % 4 == 3 ? slot % 4 : (slot * 7 + row) % kExperts; break; // Every fourth row stays on the GPUs.
+                case Routes::GpuOnly: expert = slot % 4; break;
+                case Routes::LocalOnly: expert = 4 + slot % 4; break;
+                case Routes::RemoteOnly: expert = 8 + slot % 8; break;
+                case Routes::LastRemote: expert = slot + 1 == active ? 8 : slot % 4; break;
+                }
+                experts[slot] = static_cast<float>(expert);
+                weights[slot] = 0.0625f * static_cast<float>(1 + slot % 9);
+                owners[slot] = expert < 4 ? slot & 1 : -1;
+            }
+            if (step.routes == Routes::Malformed) experts[active - 1] = static_cast<float>(kExperts); // No such expert.
+            dExperts.upload(experts, s.stream);
+            dWeights.upload(weights, s.stream);
+            dOwners.upload(owners, s.stream);
+            dLive.uploadOne(step.live, s.stream);
+
+            std::vector<MoEOverlayActivationEpochControl> controls(kLanes);
+            std::vector<MoEOverlayActivationDeviceEpochGrant> grants(kLanes);
+            for (int lane = 0; lane < kLanes; ++lane)
+            {
+                controls[lane].channel.return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+                controls[lane].channel.cohort_target = -1;
+                controls[lane].channel.target_participant_id = 2 + lane;
+                auto &g = grants[lane];
+                g.digest = {11u + lane, 13u + lane};
+                g.generation = 1u;
+                g.placement_epoch = 41u;
+                g.stage_count = 3u;
+                g.physical_rows = M;
+                g.last_published_stage = static_cast<std::int32_t>(kStage) - 1;
+                g.last_consumed_stage = -1;
+                g.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Continuation);
+                g.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+                g.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+                g.graph_role = MoEOverlayInferenceGraphRole::MainPrefill;
+                g.channel_cohort_target = -1;
+                g.channel_return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+            }
+            for (auto *p : {&reference, &fused})
+            {
+                p->controls.upload(controls, s.stream);
+                p->grants.upload(grants, s.stream);
+                for (auto *ids : {&p->rowIds, &p->offsets, &p->experts, &p->original, &p->compact})
+                    ids->upload(std::vector<std::int32_t>(ids->count, -7), s.stream);
+                p->weights.upload(std::vector<float>(p->weights.count, kPoison), s.stream);
+                p->hidden.upload(std::vector<float>(packetCells, kPoison), s.stream);
+                p->signals.zero(s.stream);
+            }
+            for (auto *values : {&ticketExperts, &ticketWeights, &ticketHidden})
+                values->upload(std::vector<float>(values->count, kPoison), s.stream);
+            ticketRows.uploadOne(-7, s.stream);
+            ticketEpoch.zero(s.stream);
+            ticketSignal.zero(s.stream);
+
+            for (const auto &lane : referenceLanes)
+            {
+                const MoEOverlayActivationSingleRowDispatchPackLaunch single{.packet = lane.pack, .publication = lane.publication};
+                ASSERT_TRUE(oneRow ? cudaMoEOverlayActivationPackSingleRowDispatch(&single, ordinal, s.stream)
+                                   : cudaMoEOverlayActivationPackDispatch(&lane.pack, ordinal, s.stream));
+            }
+            auto sealed = program.arguments;
+            void *kernelArguments[]{&sealed};
+            requireCUDA(cudaLaunchCooperativeKernel(program.function,
+                dim3(handover::prefillCpuHandoverBlocks(static_cast<unsigned>(step.live), sealed.resident)), dim3(program.threads),
+                kernelArguments, 0, s.stream), "prefill CPU hand-over");
+            requireCUDA(cudaStreamSynchronize(s.stream), "prefill CPU hand-over completion");
+
+            EXPECT_EQ(fused.rowIds.download(s.stream), reference.rowIds.download(s.stream));
+            auto wantOffsets = reference.offsets.download(s.stream);
+            // The metadata scan clears the first offset before it finds the bad route. Nobody reads an aborted packet.
+            if (oneRow && step.routes == Routes::Malformed)
+                for (int lane = 0; lane < kLanes; ++lane) wantOffsets[lane * (M + 1)] = 0;
+            EXPECT_EQ(fused.offsets.download(s.stream), wantOffsets);
+            EXPECT_EQ(fused.experts.download(s.stream), reference.experts.download(s.stream));
+            EXPECT_EQ(fused.original.download(s.stream), reference.original.download(s.stream));
+            EXPECT_EQ(fused.compact.download(s.stream), reference.compact.download(s.stream));
+            EXPECT_EQ(fused.weights.download(s.stream), reference.weights.download(s.stream));
+            EXPECT_EQ(fused.hidden.download(s.stream), reference.hidden.download(s.stream));
+            const auto sameBytes = [](const auto &x, const auto &y) { return std::memcmp(x.data(), y.data(), x.size() * sizeof(x[0])) == 0; };
+            const auto state = fused.grants.download(s.stream);
+            EXPECT_TRUE(sameBytes(state, reference.grants.download(s.stream))) << "grant";
+            EXPECT_TRUE(sameBytes(fused.controls.download(s.stream), reference.controls.download(s.stream))) << "descriptor or status";
+            EXPECT_EQ(state[0].state, static_cast<std::uint32_t>(step.routes == Routes::Malformed
+                ? MoEOverlayActivationEndpointState::Aborted : MoEOverlayActivationEndpointState::Active));
+            EXPECT_EQ(fused.signals.download(s.stream), (std::vector<std::uint64_t>{9u, 10u})) << "every lane must be released";
+
+            auto wantExperts = std::vector<float>(slots, kPoison), wantWeights = wantExperts;
+            std::vector<float> wantHidden(cells, kPoison);
+            std::copy_n(experts.begin(), active, wantExperts.begin());
+            std::copy_n(weights.begin(), active, wantWeights.begin());
+            for (int row = 0; row < step.live; ++row)
+                if (std::any_of(owners.begin() + row * kTopK, owners.begin() + (row + 1) * kTopK, [](int owner) { return owner < 0; }))
+                    std::copy_n(hidden.begin() + row * width, width, wantHidden.begin() + row * width);
+            EXPECT_EQ(ticketRows.downloadOne(s.stream), step.live);
+            EXPECT_EQ(ticketEpoch.downloadOne(s.stream), 41u);
+            EXPECT_EQ(ticketSignal.downloadOne(s.stream), 1u);
+            EXPECT_EQ(ticketExperts.download(s.stream), wantExperts);
+            EXPECT_EQ(ticketWeights.download(s.stream), wantWeights);
+            EXPECT_EQ(ticketHidden.download(s.stream), wantHidden);
+        }
+    }
+}
+#endif

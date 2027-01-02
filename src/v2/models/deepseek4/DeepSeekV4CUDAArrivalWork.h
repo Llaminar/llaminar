@@ -66,8 +66,9 @@ namespace llaminar2::deepseek4
     [[nodiscard]] constexpr std::size_t preSumCUDAArrivalSites(CUDAArrivalPhase phase) noexcept
     { return phase == CUDAArrivalPhase::CountedPrefill ? 1u : 0u; }
 
-    /** @brief Exactly one counted slot-transfer definition per mapped layer
-     * on each GPU: root return and peer publication are mutually exclusive. */
+    /** @brief A mapped layer adds the counted slot transfer, which is the return on the root and the
+     * publication on its peer, and on the root the outbound hand-over to the CPU experts. One quote
+     * serves the whole cohort, so it covers the root; a peer records one definition less per layer. */
     enum class CUDARouteTransfer { DeviceOnly, MappedCohort };
 
     /**
@@ -93,7 +94,7 @@ namespace llaminar2::deepseek4
         // publication is either the head ingress or a headless trunk write.
         const auto endpoints = 1u + std::size_t(embedding);
         const auto perLayer = preSumCUDAArrivalSites(phase) + postCUDAArrivalSites(phase) +
-            std::size_t(transfer == CUDARouteTransfer::MappedCohort);
+            (transfer == CUDARouteTransfer::MappedCohort ? 2u : 0u);
         if (layers > (std::numeric_limits<std::size_t>::max() - endpoints) / perLayer)
             throw std::overflow_error("DeepSeek-V4 dense TP arrival-site count overflows size_t");
         return layers * perLayer + endpoints;

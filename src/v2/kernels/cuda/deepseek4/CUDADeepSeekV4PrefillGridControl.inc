@@ -7,6 +7,7 @@
  * intermediate written by a later layer phase or advance hosted tickets.
  */
 #include "CUDADeepSeekV4PrefillGridControl.h"
+#include "kernels/cuda/moe/CUDAPrefillCpuHandover.h"
 
 namespace llaminar2::deepseek4::cuda
 {
@@ -24,15 +25,30 @@ namespace
         post::NativePrefillPostArguments postArgs;
         unsigned ingressResident, postResident;
     };
-    static_assert(sizeof(DensePrefillGridImage) + 2u * sizeof(cudaGraphDeviceNode_t) <= 32764u);
+    static_assert(sizeof(DensePrefillGridImage) + 4u * sizeof(cudaGraphDeviceNode_t) <= 32764u);
 
 #if CUDART_VERSION >= 13000
+    /** @brief The third handle of every selector, and the grid cap behind it. Without a declared
+     * hand-over the handle stays zero and is an ordinary argument, not a role of the group. */
+    struct CpuHandoverSize
+    {
+        cudaGraphDeviceNode_t node;
+        unsigned resident;
+    };
+
+    /** @brief Size the hand-over to the CPU experts from the same live count. It never becomes empty. */
+    __device__ __forceinline__ void setCpuHandoverWork(CpuHandoverSize size, unsigned rows)
+    {
+        if (size.node) setAttentionWork(size.node, ::llaminar2::cuda_moe_packet::prefillCpuHandoverBlocks(rows, size.resident));
+    }
+
     /** @brief The original counted pre-sum and post each use their own live peak
      * and loaded occupancy. Both reads precede any writes to the shared banks. */
     __global__ void selectPortablePrefillLayer(cudaGraphDeviceNode_t pre, cudaGraphDeviceNode_t postNode,
-        const __grid_constant__ DensePrefillGridImage a)
+        cudaGraphDeviceNode_t handover, unsigned handoverResident, const __grid_constant__ DensePrefillGridImage a)
     {
         const unsigned rows = a.attention.rows.activeRows();
+        setCpuHandoverWork({handover, handoverResident}, rows);
         setAttentionWork(pre, portablePreSumBlocks(a.ingress, a.attention, a.shortlist,
             a.projection.projection, a.ingressResident));
         setAttentionWork(postNode, rows ? post::countedPostBlocks(a.postArgs, rows, a.postResident) : 0u);
@@ -44,10 +60,12 @@ namespace
      * grid at that plane's unpadded float4 work. Empty chunks submit neither compute node.
      */
     __global__ void selectJoinedPrefillLayer(cudaGraphDeviceNode_t pre, cudaGraphDeviceNode_t postNode,
+        cudaGraphDeviceNode_t handover, unsigned handoverResident,
         DeviceRowRange extent, const std::int32_t *positions, unsigned preResident, unsigned postResident,
         DenseTPPrefillGridControl::TerminalRow terminal)
     {
         const unsigned rows = extent.activeRows();
+        setCpuHandoverWork({handover, handoverResident}, rows);
         if (rows) (void)checkedStart(positions, rows);
         setAttentionWork(pre, rows ? preResident : 0u);
         unsigned behind = rows;
@@ -65,10 +83,12 @@ namespace
      * controller borrows the same immutable post geometry, not a grouped cap.
      */
     __global__ void selectJoinedExactPrefillLayer(cudaGraphDeviceNode_t pre, cudaGraphDeviceNode_t postNode,
+        cudaGraphDeviceNode_t handover, unsigned handoverResident,
         const __grid_constant__ post::NativePrefillPostArguments args, const std::int32_t *positions,
         unsigned preResident, unsigned postResident)
     {
         const unsigned rows = args.rows.activeRows();
+        setCpuHandoverWork({handover, handoverResident}, rows);
         if (rows) (void)checkedStart(positions, rows);
         setAttentionWork(pre, rows ? preResident : 0u);
         setAttentionWork(postNode, rows ? post::countedPostBlocks(args, rows, postResident) : 0u);
@@ -78,11 +98,13 @@ namespace
      * the resident grid by the largest real projection or sparse wave,
      * counting the mixer conversion only when the producer emits it. */
     __global__ void selectJoinedGeneralPrefillLayer(cudaGraphDeviceNode_t pre, cudaGraphDeviceNode_t postNode,
+        cudaGraphDeviceNode_t handover, unsigned handoverResident,
         const __grid_constant__ PrefillIngressArgs a, const __grid_constant__ AttentionRows sparse,
         const __grid_constant__ post::NativePrefillPostArguments args, unsigned resident, unsigned postResident,
         const __grid_constant__ post_attention::PrefillProjectionTiles wo)
     {
         const unsigned rows = sparse.rows.activeRows();
+        setCpuHandoverWork({handover, handoverResident}, rows);
         unsigned blocks = 0;
         if (rows)
         {
@@ -133,6 +155,9 @@ struct DenseTPPrefillGridControl::Impl
     std::uint64_t generation = 0;
     CountedRoutedArithmetic family;
     IndexQueryImage image;
+    bool handsOver = false; ///< Whether the group has the third role.
+    std::optional<::llaminar2::cuda_moe_packet::PrefillCpuHandoverProgram> handover;
+    void *handoverStream = nullptr;
 
     static constexpr bool joinedWindow(WoCut cut) noexcept
     { return cut == WoCut::JoinedWindow || cut == WoCut::JoinedTerminalWindow || cut == WoCut::JoinedExactWindow ||
@@ -285,6 +310,26 @@ void DenseTPPrefillGridControl::bind(const PackedPrefillPostAttentionProgram &p,
     impl_->attach(impl_->post, p.impl_, p.impl_->program.args.rows, stream, generation);
 }
 
+void DenseTPPrefillGridControl::declareCpuHandover()
+{
+    auto &p = *impl_;
+    if (p.handsOver || p.ingress || p.attention || p.post || p.terminal)
+        throw std::logic_error("DeepSeek-V4 CPU hand-over must join the layer's grid control before any program, and once");
+    p.handsOver = true;
+    p.group = std::make_shared<const CUDASharedDeferredKernelGroup>(CUDASharedDeferredKernelGroup{kWorkNodes + 1u});
+}
+
+void DenseTPPrefillGridControl::bind(const ::llaminar2::cuda_moe_packet::PrefillCpuHandoverProgram &program, void *stream)
+{
+    auto &p = *impl_;
+    const auto &a = program.arguments;
+    if (!p.handsOver || p.handover || reinterpret_cast<std::uintptr_t>(stream) <= 2u || !program.function || !a.resident ||
+        a.liveRows != p.rows.count || a.capacity != p.rows.physical_rows)
+        throw std::invalid_argument("DeepSeek-V4 grid roster received a duplicate or foreign CPU hand-over");
+    p.handover = program;
+    p.handoverStream = stream;
+}
+
 void DenseTPPrefillGridControl::retire(Role role) noexcept
 {
     auto &p = *impl_;
@@ -293,6 +338,7 @@ void DenseTPPrefillGridControl::retire(Role role) noexcept
     case Role::Ingress: p.ingress.reset(); break;
     case Role::Attention: p.attention.reset(); break;
     case Role::Post: p.post.reset(); break;
+    case Role::CpuHandover: p.handover.reset(); p.handoverStream = nullptr; break;
     }
     if (!p.ingress && !p.attention && !p.post)
     {
@@ -307,14 +353,34 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
     // fingerprints its own immutable operand values and verifies its leases.
     // Post must also identify which controller it shares, even without Q reads.
     // Bits [0,3) identify the role, [3,8) the projection cut and [8,11) the handle count.
-    static_assert(static_cast<unsigned>(Role::Post) < 8u);
+    static_assert(static_cast<unsigned>(Role::CpuHandover) < 8u && kWorkNodes + 1u < 8u);
     static_assert(static_cast<unsigned>(WoCut::JoinedHopperVariable) < 32u);
     const auto signature = 0x4453503454500000ull | (static_cast<unsigned>(keepsTerminalRow()) << 12u) | (static_cast<unsigned>(impl_->selected) << 11u) |
-        (kWorkNodes << 8u) |
+        ((kWorkNodes + (impl_->handsOver ? 1u : 0u)) << 8u) |
         (static_cast<unsigned>(impl_->wo) << 3u) | static_cast<unsigned>(role);
     // Direct Q changes both ends of this graph edge.
     return (role == Role::Attention || role == Role::Ingress) && impl_->selected
         ? mixIndexQueryImage(mixIndexerCaptureArithmetic(signature, indexerArithmetic()), queryImage()) : signature;
+}
+
+void DenseTPPrefillGridControl::recordCpuHandover(void *stream) const
+{
+#if CUDART_VERSION >= 13000
+    const auto &p = *impl_;
+    if (!p.handover || stream != p.handoverStream || stream != p.stream)
+        throw std::invalid_argument("DeepSeek-V4 CPU hand-over was not sealed with its layer's grid roster");
+    auto arguments = p.handover->arguments;
+    void *workArguments[]{&arguments};
+    const CUDACapturedKernelWork work{{.func = const_cast<void *>(p.handover->function), .gridDim = dim3(1),
+        .blockDim = dim3(p.handover->threads), .kernelParams = workArguments}, CUDACapturedKernelGrid::Cooperative};
+    const auto status = appendCUDASharedDeferredKernelChain(static_cast<cudaStream_t>(stream), p.group, kWorkNodes,
+        nullptr, 0, {&work, 1});
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("DeepSeek-V4 CPU hand-over recording: ") + cudaGetErrorString(status));
+#else
+    (void)stream;
+    throw std::runtime_error("DeepSeek-V4 CPU hand-over requires CUDA 13 device-updated work nodes");
+#endif
 }
 
 void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t generation) const
@@ -323,10 +389,16 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
     const auto &p = *impl_;
     if (role == Role::Ingress)
         throw std::logic_error("DeepSeek-V4 prefill ingress is recorded with the attention of its layer");
-    if (!p.ingress || !p.attention || !p.post || stream != p.stream || generation != p.generation)
+    if (role == Role::CpuHandover)
+        throw std::logic_error("DeepSeek-V4 CPU hand-over has its own recording entry");
+    if (!p.ingress || !p.attention || !p.post || stream != p.stream || generation != p.generation ||
+        (p.handsOver && (!p.handover || p.handoverStream != stream)))
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster was not completely sealed before recording");
     p.checkQueryEdge();
     const auto native = static_cast<cudaStream_t>(stream);
+    // Zero in every slot: the first group->roles of them become handles when the graph is lowered.
+    cudaGraphDeviceNode_t handles[kWorkNodes + 1u]{};
+    auto handoverResident = p.handover ? p.handover->arguments.resident : 0u;
     cudaError_t status = cudaErrorInvalidValue;
     if (p.wo == WoCut::JoinedOriginal && role != Role::Post)
     {
@@ -348,8 +420,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
         DensePrefillGridImage image{a, p.attention->rows, p.attention->indexed.value_or(CompetitiveShortlist{}),
             {a.rows, *p.attention->originalWo, p.attention->raw}, p.post->program.args,
             admission.maximumGrid(), p.post->program.admission.maximumGrid()};
-        cudaGraphDeviceNode_t handles[2]{};
-        void *selectArgs[]{&handles[0], &handles[1], &image};
+        void *selectArgs[]{&handles[0], &handles[1], &handles[2], &handoverResident, &image};
         const cudaKernelNodeParams control{.func = reinterpret_cast<void *>(selectPortablePrefillLayer),
             .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = selectArgs};
         auto sparse = s;
@@ -407,7 +478,6 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             (!linked && admission.maximumGrid() > std::uint64_t(a.mix.projections[0].columns) * a.mix.reduction / (4u * admission.threads())) ||
             hasGroupedRoutedPost(p.post->program.routedPost) == exact)
             throw std::invalid_argument("DeepSeek-V4 joined attention lost its original live operands");
-        cudaGraphDeviceNode_t handles[2]{};
         auto preBlocks = admission.maximumGrid(), postBlocks = p.post->program.admission.maximumGrid();
         auto postArgs = p.post->program.args;
         auto args = a;
@@ -423,7 +493,8 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             void *image = general ? static_cast<void *>(&std::get<ingress::HopperGeneralIngressOperands>(maps)) :
                 static_cast<void *>(&std::get<ingress::HopperIngressMaps>(maps));
             auto wo = p.attention->originalWo.value_or(post_attention::PrefillProjectionTiles{});
-            void *selectArgs[]{&handles[0], &handles[1], &args, &rows, &postArgs, &preBlocks, &postBlocks, &wo};
+            void *selectArgs[]{&handles[0], &handles[1], &handles[2], &handoverResident,
+                &args, &rows, &postArgs, &preBlocks, &postBlocks, &wo};
             const cudaKernelNodeParams control{.func = reinterpret_cast<void *>(selectJoinedGeneralPrefillLayer),
                 .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = selectArgs};
             if (nativeWo)
@@ -451,8 +522,8 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             auto extent = a.rows;
             auto positions = p.positions;
             auto terminal = p.terminal;
-            void *selectArgs[]{&handles[0], &handles[1], exact ? static_cast<void *>(&postArgs) : static_cast<void *>(&extent),
-                &positions, &preBlocks, &postBlocks, &terminal};
+            void *selectArgs[]{&handles[0], &handles[1], &handles[2], &handoverResident,
+                exact ? static_cast<void *>(&postArgs) : static_cast<void *>(&extent), &positions, &preBlocks, &postBlocks, &terminal};
             const auto selector = exact ? reinterpret_cast<void *>(selectJoinedExactPrefillLayer)
                                         : reinterpret_cast<void *>(selectJoinedPrefillLayer);
             const cudaKernelNodeParams control{.func = selector,

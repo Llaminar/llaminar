@@ -48,6 +48,10 @@
 #include "transfer/TransferEngine.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
+#include "kernels/cuda/moe/CUDAPrefillCpuHandover.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "execution/moe/MoEOverlaySharedDispatchSelection.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/gemm/CUDANativeQuantisedPrefillHostPolicy.h"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
@@ -911,6 +915,7 @@ void ensureSingleGPULocalMoERuntimeBankPrepared(
 #ifdef HAVE_CUDA
 #include "MoEIntermediateShardCUDARetainedStage.inc"
 #include "MoEIntermediateShardCUDAMappedOverlayStage.inc"
+#include "MoEIntermediateShardCUDAPrefillCpuHandoverStage.inc"
 #include "MoEIntermediateShardCUDAPrefillHCFFNStage.inc"
 #include "MoEIntermediateShardCUDAGroupedVerifierHCFFNStage.inc"
 #endif
@@ -4430,6 +4435,9 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] reject prefix=" << layer_prefix << " reason=" << reason);
         return false;
     };
+    // Counted prefill has a control node that can await the CPU, so its tickets join the transfer launch.
+    // Fixed decode and verifier widths have none: their ticket ingress stays an outside dependency.
+    const bool inline_tickets = !cohort || cohort_rows.countOwner();
     // A ticket cohort needs an envelope that owns its heterogeneous boundary. On the device timeline the
     // envelope no longer decides: every candidate member is admitted or left outside by its own contracts.
     if (cohort && !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
@@ -4711,8 +4719,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
         else if (const auto *tc = dynamic_cast<const MoEOverlayTicketConsumeStage *>(n->stage.get()))
         {
-            // The local CPU ticket ingress of a cohort stays an outside dependency of its transfer launch.
-            if (!cohort && tc->params().canonical_route_ticket_storage != nullptr &&
+            if (inline_tickets && tc->params().canonical_route_ticket_storage != nullptr &&
                 canonical_tickets.size() < cuda_return_fold_gate::kMaxInlineCanonicalTickets &&
                 (!tc->params().output || tc->params().output == rr.canonical_route_contributions))
             {
@@ -4720,6 +4727,8 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
                 upstream_members.push_back(cur);
                 for (const auto &d : n->dependencies) worklist.push_back(d);
             }
+            else if (cohort && inline_tickets)
+                return reject("unabsorbed_cohort_ticket"); // Left outside it would add three kernels per layer.
         }
     }
 
@@ -4786,11 +4795,11 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         }
     }
 
-    // The local CPU ticket ingress remains an outside dependency. Only the
-    // remote return materialization and the ordered peer reduction share a
-    // cooperative transfer launch, after the original host-service boundary.
+    // The remote return materialization and the ordered peer reduction share a
+    // cooperative transfer launch behind the original host-service boundary.
+    // In counted prefill that launch also materializes the local CPU rows.
     if (cohort && (!absorbed_return || absorbed_return->lanes.empty() ||
-        graph.getNode(layer_prefix + "moe_overlay_continuation_routes_stage_sparse") || !canonical_tickets.empty() ||
+        graph.getNode(layer_prefix + "moe_overlay_continuation_routes_stage_sparse") ||
         peeked_gate_stage || absorbed_return->model_layer_index != parseLayerIdx(layer_prefix)))
         return reject("expected_ungated_post_ticket_return");
 
@@ -5411,6 +5420,64 @@ bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph &graph, const std::strin
     return lowerCUDAIntermediateShardHCFFNImpl(graph, previous_write_node, /*prefill=*/false);
 #else
     (void)graph; (void)previous_write_node; return false;
+#endif
+}
+
+void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_prefix, const DeviceRowRange &rows,
+    std::shared_ptr<deepseek4::cuda::DenseTPPrefillGridControl> grid)
+{
+#ifdef HAVE_CUDA
+    const auto require = [&](bool condition, const char *reason) {
+        if (!condition) throw std::logic_error(layer_prefix + "prefill CPU hand-over contraction failed: " + reason);
+    };
+    require(ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()) && rows.countOwner() && grid, "authority_or_count");
+    const auto ticket_name = layer_prefix + "moe_overlay_ticket_publish";
+    // One row with one remote lane has a scalar publisher, named after its lane. All other shapes have one batch.
+    std::string packets_name;
+    for (const auto &name : graph.getExecutionOrder())
+        if (name.starts_with(layer_prefix + "moe_overlay_activation_dispatch_pack_"))
+        {
+            require(packets_name.empty(), "several_packet_publishers");
+            packets_name = name;
+        }
+    const auto *ticket_node = graph.getNode(ticket_name);
+    const auto *packets_node = packets_name.empty() ? nullptr : graph.getNode(packets_name);
+    const auto *ordered_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce");
+    const auto *ticket = ticket_node ? dynamic_cast<const MoEOverlayTicketPublishStage *>(ticket_node->stage.get()) : nullptr;
+    const auto *batch = packets_node
+        ? dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(packets_node->stage.get()) : nullptr;
+    const auto *scalar = packets_node
+        ? dynamic_cast<const MoEOverlayActivationDispatchPackStage *>(packets_node->stage.get()) : nullptr;
+    const auto *ordered = ordered_node
+        ? dynamic_cast<const MoECanonicalRouteReduceStage *>(ordered_node->stage.get()) : nullptr;
+    require(ticket && (batch || scalar) && ordered, "missing_ticket_packets_or_ledger");
+    require(ordered->params().node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort,
+        "ledger_names_no_cohort");
+    // Decode shares the one-row graph shape but has no chunk count, so a one-row bucket arrives without one.
+    const auto counted = [&](auto params) {
+        require(params.active_row_count_device == rows.countOwner() ||
+            (!params.active_row_count_device && rows.physicalRows() == 1), "foreign_row_count");
+        params.active_row_count_device = rows.countOwner();
+        return params;
+    };
+    // The unit before the CPU boundary ends at one of the two publishers. The launch takes over that cut.
+    const auto terminal = ticket_node->heterogeneous_ticket_unit_contract ? ticket_name : packets_name;
+    grid->declareCpuHandover();
+    auto replacement = std::make_unique<CUDAPrefillCpuHandoverStage>(CUDAPrefillCpuHandoverStage::Declaration{
+        .ticket = counted(ticket->params()),
+        .packets = batch ? CUDAPrefillCpuHandoverStage::Packets::of(counted(batch->getParams()))
+                         : CUDAPrefillCpuHandoverStage::Packets::of(counted(scalar->getParams())),
+        .assignment = ordered->params().domain_route_assignment, .rows = rows, .grid = std::move(grid)});
+    GraphComposer composer(graph);
+    (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+        .members = {composer.ref(ticket_name), composer.ref(packets_name)},
+        .terminal = composer.ref(terminal),
+        .replacement = std::move(replacement),
+        .capture_policy = graph.defaultLocalRegionCapturePolicy(),
+    });
+#else
+    (void)graph; (void)layer_prefix; (void)rows; (void)grid;
+    throw std::logic_error("CUDA prefill CPU hand-over requires the CUDA backend");
 #endif
 }
 

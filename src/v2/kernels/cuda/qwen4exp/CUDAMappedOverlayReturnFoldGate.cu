@@ -2169,22 +2169,73 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         }
 
 #if CUDART_VERSION >= 13000
-        /** @brief Count just enough live GPU slot tiles to fill the resident wave.
-         * CPU-only and empty batches owe one acknowledgement per lane plus peer progress. */
-        __global__ void selectCohortReturn(cudaGraphDeviceNode_t handle, const int *count,
-            int capacity, unsigned width, unsigned lanes, unsigned resident, const int *owners, unsigned topK)
+        /**
+         * @brief Acquire one colocated CPU ticket and return its live payload rows to the whole block.
+         * @param ticket Original mapped publication bound into the following work node.
+         * @return Compact rows to materialize; zero for an empty, aborted or completion-only publication.
+         * @details Accepts exactly what acknowledgeCanonicalRouteTicket() accepts. Any other record would
+         * never be acknowledged and would leave stale CPU slots in the sum, so it is fatal here.
+         */
+        __device__ __forceinline__ unsigned acquireCohortTicketRows(
+            const MoEOverlayCanonicalRouteTicketConsumeLaunch &ticket)
         {
-            const int live = *count;
-            if (live < 0 || live > capacity) __trap();
-            const unsigned slots = static_cast<unsigned>(live) * topK;
-            const unsigned tiles = 1u + (width - 1u) / kRegion2Threads;
+            if (!threadIdx.x) awaitCanonicalRouteTicket(ticket.control);
+            __syncthreads();
+            const auto control = snapshotPeerPublishedBlock(ticket.control);
+            const auto status = static_cast<MoEOverlayCanonicalRouteTicketStatus>(control.publication_status);
+            const bool returned = moeOverlayCanonicalRouteTicketStatusSucceeded(status) && control.residency_epoch;
+            const bool aborted = status == MoEOverlayCanonicalRouteTicketStatus::Aborted &&
+                !control.residency_epoch && !control.live_entry_count;
+            if (!control.valid() || !control.publicationPending() || !(returned || aborted) ||
+                control.d_model != ticket.d_model ||
+                static_cast<std::size_t>(control.route_capacity) != ticket.route_capacity ||
+                control.live_entry_count > (ticket.metadataOnly() ? 0u : ticket.route_capacity))
+                __trap();
+            return static_cast<unsigned>(control.live_entry_count);
+        }
+
+        /**
+         * @brief Await the local CPU tickets, then size the cooperative return from live work only.
+         * @param handle The cooperative work node that follows.
+         * @param inv The exact operands of that node.
+         * @param resident Largest grid that can be resident at once.
+         *
+         * The work node spreads CPU rows and GPU slot tiles over the same blocks in two phases with a grid
+         * barrier between them. The larger phase therefore sets the grid: adding both counts would submit
+         * blocks without work. CPU-only and empty batches still owe one acknowledgement per lane plus peer progress.
+         *
+         * This node really waits. A prefill graph whose CPU stages all publish mapped tickets becomes one
+         * retained parent, and submitRetainedParentWithConcurrentTicketService() launches every layer of it
+         * before the CPU service has finished the first one. The wait still cannot deadlock:
+         *  - the service runs on its own host worker, armed before the launch, so a submission that blocks on
+         *    backpressure does not stop it, and after a CPU fault it publishes an abort to every pending ticket;
+         *  - captured units are chained by full completion, so both dispatch releases of this layer precede this
+         *    node, and the service waits for no later kernel of this layer on either GPU;
+         *  - the acknowledgement behind the grid barrier only gates the next publication of this ticket, which
+         *    follows a later dispatch on this same stream.
+         * If any CPU stage declines the concurrent service, replay stays segmented and submits this unit after
+         * the CPU stage has returned; the ticket is then already published. Only this one block polls.
+         */
+        __global__ void selectCohortReturn(cudaGraphDeviceNode_t handle,
+            const __grid_constant__ MappedOverlayReturnFoldGateInvocation inv, unsigned resident)
+        {
+            const int live = *inv.live_rows;
+            if (live < 0 || live > inv.row_capacity) __trap();
+            unsigned cpuRows = 0;
+#pragma unroll 1
+            for (unsigned t = 0; t < inv.canonical_ticket_count; ++t)
+                cpuRows = max(cpuRows, acquireCohortTicketRows(inv.canonical_tickets[t]));
+            const auto *const owners = inv.route_consume.domain_assignment.participant_ids;
+            const unsigned slots = static_cast<unsigned>(live) * inv.route_consume.top_k;
+            const unsigned tiles = 1u + (static_cast<unsigned>(inv.d_model) - 1u) / kRegion2Threads;
             std::size_t work = 0;
             for (std::size_t base = 0; base < slots && work < resident; base += blockDim.x)
             {
                 const auto i = base + threadIdx.x;
                 work += static_cast<std::size_t>(__syncthreads_count(i < slots && owners[i] >= 0)) * tiles;
             }
-            const unsigned blocks = work >= resident ? resident : min(resident, max(lanes + 1u, static_cast<unsigned>(work)));
+            const unsigned owed = max(inv.return_lane_count + 1u, cpuRows);
+            const unsigned blocks = work >= resident ? resident : min(resident, max(owed, static_cast<unsigned>(work)));
             if (!threadIdx.x && cudaGraphKernelNodeSetGridDim(handle, dim3(blocks)) != cudaSuccess) __trap();
         }
 #endif
@@ -3342,6 +3393,7 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             const std::uint32_t tile_cols = aligned_vec4 ? (kRegion2Threads * 4u) : kRegion2Threads;
             const std::uint32_t tiles_per_row =
                 (static_cast<std::uint32_t>(inv.d_model) + tile_cols - 1u) / tile_cols;
+            // The barrier above joined every CPU row and remote return with this phase.
             // The raw cohort ends at the collective boundary: no dense projection,
             // route weighting or padded writes. The next cooperative consumer owns
             // those original-slot weights. Each writer first reads its local summand;
@@ -6033,11 +6085,20 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             }
             if (inv.cohort_slot_sums)
             {
-                // The ticket ingress of a cohort stays outside this launch, so none of the inline ticket paths applies.
                 // Without a device count every captured row is live: one decode row, or one fixed verifier width.
+                // Those launches have no control node to await a ticket, so their CPU ingress stays outside.
                 const auto &rc = inv.route_consume;
+                if (inv.canonical_ticket_count && (!inv.live_rows || inv.prefolded_cohort_rows)) return false;
+                for (std::uint32_t t = 0u; t < inv.canonical_ticket_count; ++t)
+                {
+                    const auto &ticket = inv.canonical_tickets[t];
+                    if (ticket.route_capacity != static_cast<std::size_t>(inv.row_capacity) * static_cast<std::size_t>(inv.top_k) ||
+                        ticket.d_model != inv.d_model || ticket.output_fixed_point_int32_bits ||
+                        (!ticket.metadataOnly() && ticket.canonical_route_contributions_fp32 != inv.cohort_slot_sums))
+                        return false;
+                }
                 return inv.has_route_fold && inv.top_k > 0 && !inv.has_shared_gate && !inv.fuse_peer_shared_reduce &&
-                    inv.canonical_ticket_count == 0u && !inv.fuse_direct_p2p_broadcast && !inv.slot_remote_tag &&
+                    !inv.fuse_direct_p2p_broadcast && !inv.slot_remote_tag &&
                     inv.return_lane_count < UINT32_MAX && rc.physical_rows == static_cast<unsigned>(inv.row_capacity) &&
                     rc.top_k == static_cast<unsigned>(inv.top_k) && rc.d_model == static_cast<unsigned>(inv.d_model) &&
                     rc.validCohortSum(inv.cohort_slot_sums);
@@ -6197,9 +6258,8 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
         {
 #if CUDART_VERSION >= 13000
             cudaGraphDeviceNode_t handle{};
-            unsigned resident = max_coop_ctas, width = inv.d_model;
-            void *control_args[]{&handle, &arg.live_rows, &arg.row_capacity, &width, &arg.return_lane_count, &resident,
-                &arg.route_consume.domain_assignment.participant_ids, &arg.route_consume.top_k};
+            unsigned resident = max_coop_ctas;
+            void *control_args[]{&handle, &arg, &resident};
             cudaKernelNodeParams control{}, work{};
             control.func = reinterpret_cast<void *>(selectCohortReturn);
             control.gridDim = dim3(1);

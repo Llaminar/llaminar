@@ -2174,6 +2174,15 @@ namespace llaminar2::moe_activation_packet_device
         packDispatchMetadataBlock(launch, smem);
     }
 
+    /** @brief One block's scratch while it publishes a compact row. */
+    struct CompactDispatchRowShared
+    {
+        std::uint32_t active;
+        std::int32_t source_row;
+        std::uint32_t use_q8_wire;
+        Q8DispatchWireScratch q8_scratch;
+    };
+
     /**
      * @brief Gather compact live hidden rows directly into the mapped packet.
      *
@@ -2185,15 +2194,19 @@ namespace llaminar2::moe_activation_packet_device
      * direct mapped access for decode-sized packets on the measured topology.
      * Shared-physical launches use the separate union writer, which publishes
      * each original row required by this channel group exactly once.
+     * @param launch Compact-row lane, whose metadata has already been published.
+     * @param compact_row Destination row. Rows behind the lane's live count remain untouched.
+     * @param smem Block scratch. Join the block before reusing it for another row.
      */
-    static __global__ void packDispatchHiddenKernel(
-        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    static __device__ __forceinline__ void packCompactDispatchRow(
+        const MoEOverlayActivationDispatchPackLaunch &launch,
+        std::size_t compact_row,
+        CompactDispatchRowShared &smem)
     {
-        __shared__ std::uint32_t block_active;
-        __shared__ std::int32_t block_source_row;
-        __shared__ std::uint32_t use_q8_wire;
-        __shared__ Q8DispatchWireScratch q8_scratch;
-        const std::size_t compact_row = static_cast<std::size_t>(blockIdx.x);
+        auto &block_active = smem.active;
+        auto &block_source_row = smem.source_row;
+        auto &use_q8_wire = smem.use_q8_wire;
+        auto &q8_scratch = smem.q8_scratch;
         if (threadIdx.x == 0u)
         {
             block_active = 0u;
@@ -2261,19 +2274,39 @@ namespace llaminar2::moe_activation_packet_device
         }
     }
 
-    /**
-     * @brief Write each needed original row once into the original shared matrix.
-     * Metadata on this same stream has already validated the complete route
-     * prefix and immutable group. Each CTA owns one original row; inactive and
-     * unrequested rows remain untouched. No capacity DMA or union scratch exists.
-     */
-    static __global__ void packSharedDispatchUnionKernel(
+    /** @brief Write every live compact row; each CTA owns one. */
+    static __global__ void packDispatchHiddenKernel(
         LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
     {
-        __shared__ std::uint32_t needed;
-        __shared__ std::uint32_t use_q8_wire;
-        __shared__ Q8DispatchWireScratch q8_scratch;
-        const auto row=static_cast<std::int32_t>(blockIdx.x);
+        __shared__ CompactDispatchRowShared smem;
+        packCompactDispatchRow(launch, static_cast<std::size_t>(blockIdx.x), smem);
+    }
+
+    /** @brief One block's scratch while it publishes a shared original row. */
+    struct SharedDispatchRowShared
+    {
+        std::uint32_t needed;
+        std::uint32_t use_q8_wire;
+        Q8DispatchWireScratch q8_scratch;
+    };
+
+    /**
+     * @brief Write one original row into the shared matrix if any consumer needs it.
+     * @param launch The group's single writer, whose metadata has already been published.
+     * @param row Original row. An inactive or unrequested row remains untouched.
+     * @param smem Block scratch. Join the block before reusing it for another row.
+     *
+     * All threads of one block must call this. Metadata has already validated the
+     * complete route prefix and immutable group. No capacity DMA or union scratch exists.
+     */
+    static __device__ __forceinline__ void packSharedDispatchRow(
+        const MoEOverlayActivationDispatchPackLaunch &launch,
+        std::int32_t row,
+        SharedDispatchRowShared &smem)
+    {
+        auto &needed = smem.needed;
+        auto &use_q8_wire = smem.use_q8_wire;
+        auto &q8_scratch = smem.q8_scratch;
         if(threadIdx.x==0u) {
             needed=0u;
             use_q8_wire=0u;
@@ -2336,6 +2369,14 @@ namespace llaminar2::moe_activation_packet_device
         if(threadIdx.x==0u)
             atomicAdd(reinterpret_cast<unsigned long long*>(&launch.grant->published_shared_hidden_bytes),
                 static_cast<unsigned long long>(wire_bytes));
+    }
+
+    /** @brief Write each needed original row once; every CTA owns one original row. */
+    static __global__ void packSharedDispatchUnionKernel(
+        LLAMINAR_MOE_PACKET_GRID_CONSTANT MoEOverlayActivationDispatchPackLaunch launch)
+    {
+        __shared__ SharedDispatchRowShared smem;
+        packSharedDispatchRow(launch, static_cast<std::int32_t>(blockIdx.x), smem);
     }
 
     /** @brief Validate the exact dispatch descriptor before follower reads. */

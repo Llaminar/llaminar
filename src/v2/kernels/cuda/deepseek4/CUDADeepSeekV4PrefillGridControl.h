@@ -13,6 +13,8 @@
 #include <memory>
 #include <optional>
 
+namespace llaminar2::cuda_moe_packet { struct PrefillCpuHandoverProgram; }
+
 namespace llaminar2::deepseek4::cuda
 {
     class PrefillIngressProgram;
@@ -107,8 +109,22 @@ namespace llaminar2::deepseek4::cuda
         void bind(const NativeAttentionProgram &, void *stream, std::uint64_t generation);
         void bind(const PackedPrefillPostAttentionProgram &, void *stream, std::uint64_t generation);
 
-        /** @brief Ingress only binds its operands; the grid of Attention runs both. */
-        enum class Role { Ingress, Attention, Post };
+        /**
+         * @brief Let the layer's only selector also size the hand-over to the CPU experts.
+         * @throws std::logic_error After any program was bound, twice, or for a layer that keeps one terminal row.
+         *
+         * The hand-over sends routes and rows of the chunk, so its grid follows from the initial live count
+         * alone, like both compute grids. A selector of its own would exceed the layer's kernel budget.
+         * Unlike them it keeps one block in an empty chunk, because the CPU services still need their releases.
+         */
+        void declareCpuHandover();
+        /** @brief Bind the declared hand-over. It owns no workspace, hence no generation. */
+        void bind(const ::llaminar2::cuda_moe_packet::PrefillCpuHandoverProgram &, void *stream);
+        /** @brief Record the declared hand-over, behind the post-attention grid on the same stream. */
+        void recordCpuHandover(void *stream) const;
+
+        /** @brief Ingress only binds its operands; the grid of Attention runs both. CpuHandover is optional. */
+        enum class Role { Ingress, Attention, Post, CpuHandover };
         /** @brief Withdraw one sealed image after the executable retires, before releasing the stage's leases. */
         void retire(Role) noexcept;
         /** @return Stable native topology and role, without hashing mutable bindings or live state. */
@@ -116,7 +132,7 @@ namespace llaminar2::deepseek4::cuda
         void record(Role, void *stream, std::uint64_t generation) const;
 
     private:
-        /** @brief One pre-sum and one post grid per layer. */
+        /** @brief One pre-sum and one post grid per layer. A declared CPU hand-over follows as one more. */
         static constexpr unsigned kWorkNodes = 2u;
         struct Impl;
         std::unique_ptr<Impl> impl_;
