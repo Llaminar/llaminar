@@ -127,7 +127,9 @@ extern "C"
         int device_ordinal,
         void *stream);
 
-    /** @brief Publish only runtime-assigned canonical routes to one mapped peer lane. */
+    /** @brief Publish only runtime-assigned canonical routes to one mapped peer lane.
+     * A device-counted launch records two kernels and needs an active CUDAGraphCapture: a control that
+     * awaits the prior epoch and sizes the grid, and a cooperative payload that releases the new epoch. */
     bool cudaMoEOverlayPublishNodeLocalCanonicalRoutes(
         const llaminar2::MoENodeLocalRoutePublishLaunch *launch,
         int device_ordinal,

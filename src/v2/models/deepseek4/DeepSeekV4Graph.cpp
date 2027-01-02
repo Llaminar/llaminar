@@ -2257,7 +2257,10 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
         // Validate and contract the original raw fragment producer first. The
         // authority alone imports mapped returns; peers retain their publication.
         if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+        {
+            if (prefill) lowerCUDAPrefillCpuHandover(graph, recorded.ffn_prefix, prefill->rows, prefill->denseGrid);
             lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, prefill ? prefill->rows : DeviceRowRange::fullyActive(1));
+        }
         else if (mapped && prefill)
         {
             auto *publisher = dynamic_cast<MoECanonicalRouteReduceStage *>(
