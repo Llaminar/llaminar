@@ -42,6 +42,18 @@ namespace llaminar2::multimodal
         }
     };
 
+    /** @brief Width and height of an encoded image. */
+    struct ImageSize
+    {
+        int width = 0, height = 0;
+    };
+
+    /**
+     * @brief Read the size of an encoded image from its header.
+     * @throws std::invalid_argument like decodeImage(), except for a payload that is broken behind its header.
+     */
+    ImageSize readImageSize(std::span<const std::uint8_t> bytes, std::uint64_t max_pixels);
+
     /**
      * @brief Decode an encoded image (PNG, JPEG, BMP, GIF, TGA) to RGB8 like Pillow's convert("RGB").
      * @param bytes Encoded file contents.

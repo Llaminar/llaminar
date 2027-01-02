@@ -78,6 +78,12 @@ namespace llaminar2::deepseek4
      */
     PreparedImage prepareImage(const multimodal::RgbImage &image, const VisionPreprocessConfig &config);
 
+    /**
+     * @brief Cut RGB8 pixels into normalized BF16-exact patches, [row-major patch][channel][ky][kx].
+     * @throws std::invalid_argument when a side is no multiple of @p patch.
+     */
+    void cutImagePatches(const multimodal::RgbImage &pixels, int patch, std::vector<float> &patches);
+
     /** @brief Pad-free block types and IMAGE-slot order for an aligner grid. */
     void buildImageBlock(int llm_h, int llm_w, std::vector<std::int32_t> &block, std::vector<std::int32_t> &perm);
 

@@ -75,6 +75,8 @@ struct PromptEmbeddingRows
 {
     int width = 0;                          ///< Row width (the model's d_model).
     std::vector<float> rows;                ///< Host source: [rowCount(), width] replacement rows (empty for Device).
+    /** Host source: hash per row that the request layer took from the images; empty to hash the FP32 bytes. */
+    std::vector<std::uint64_t> host_row_hashes;
     /** Device source: deferred rows written into the bank at admission (null for Host). */
     std::shared_ptr<const PromptEmbeddingDeviceRows> device_rows;
     /**
@@ -105,13 +107,14 @@ struct PromptEmbeddingRows
 
     /**
      * @brief Content hash of one bank row (row index, not map value).
-     * @details Host rows: FNV-1a over the exact FP32 bytes. Device rows: the
-     * request layer's hash of the producing inputs. Equal content yields equal
+     * @details Host rows: host_row_hashes, or FNV-1a over the exact FP32 bytes.
+     * Device rows: the request layer's hash of the producing inputs. Equal content yields equal
      * hashes; the caller must pass row < rowCount() of a valid() value.
      */
     std::uint64_t rowContentHash(std::size_t row) const noexcept
     {
         if (device_rows) return device_rows->row_hashes[row];
+        if (!host_row_hashes.empty()) return host_row_hashes[row];
         std::uint64_t hash = 1469598103934665603ull;
         const auto *byte = reinterpret_cast<const unsigned char *>(rows.data() + row * static_cast<std::size_t>(width));
         for (std::size_t i = 0; i < static_cast<std::size_t>(width) * sizeof(float); ++i)
@@ -123,8 +126,9 @@ struct PromptEmbeddingRows
     bool valid() const noexcept
     {
         if (width <= 0) return false;
-        if (device_rows ? (!rows.empty() || !device_rows->valid(width))
-                        : rows.size() % static_cast<std::size_t>(width) != 0)
+        if (device_rows ? (!rows.empty() || !host_row_hashes.empty() || !device_rows->valid(width))
+                        : rows.size() % static_cast<std::size_t>(width) != 0 ||
+                              (!host_row_hashes.empty() && host_row_hashes.size() != rowCount()))
             return false;
         for (const auto v : position_rows)
             if (v < 0 || static_cast<std::size_t>(v) > rowCount()) return false;

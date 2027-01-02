@@ -2474,6 +2474,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek41/DeepSeekV41BufferLayout.cpp
     models/deepseek41/DeepSeekV41AuxiliaryState.cpp
     models/deepseek41/DeepSeekV41EngramLookup.cpp
+    models/deepseek41/DeepSeekV41ImagePreprocess.cpp
+    models/deepseek41/DeepSeekV41PromptImages.cpp
     models/deepseek41/DeepSeekV41Graph.cpp
     kernels/cpu/deepseek41/CPUDeepSeekV41PreAttention.cpp
     execution/compute_stages/stages/deepseek41/DeepSeekV41StageOperands.cpp

@@ -11509,6 +11509,29 @@ target_include_directories(v2_test_deepseek4_image_preprocess PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
     ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
 target_link_libraries(v2_test_deepseek4_image_preprocess llaminar2_core GTest::gtest GTest::gtest_main)
+# DeepSeek-V4.1 images: grids, pixels, spans, limits and prefix keys against the official preprocessing.
+set(DSV41_IMAGE_GOLDEN_HEADER "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures/DeepSeekV41ImageGolden.generated.h")
+add_custom_command(OUTPUT "${DSV41_IMAGE_GOLDEN_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        -DJINJA_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/unit/models/deepseek41/fixtures/deepseek_v41_image_golden.json
+        -DHEADER_OUTPUT=${DSV41_IMAGE_GOLDEN_HEADER}
+        -DNAMESPACE=llaminar2::test::dsv41
+        -DSYMBOL=kImageGolden
+        -DSOURCE_URL=scripts/deepseek41/make_image_golden.py
+        -DLICENSE=MIT
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    DEPENDS unit/models/deepseek41/fixtures/deepseek_v41_image_golden.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedJinjaTemplate.cmake
+    VERBATIM)
+add_executable(v2_test_deepseek41_prompt_images unit/models/deepseek41/Test__DeepSeekV41PromptImages.cpp "${DSV41_IMAGE_GOLDEN_HEADER}")
+target_include_directories(v2_test_deepseek41_prompt_images PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/model-fixtures"
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor)
+target_link_libraries(v2_test_deepseek41_prompt_images llaminar2_core GTest::gtest GTest::gtest_main)
+add_v2_test(V2_Unit_DeepSeekV41PromptImages
+    COMMAND $<TARGET_FILE:v2_test_deepseek41_prompt_images>
+    LABELS "V2;Unit;DeepSeekV41;DeviceFree;Vision;Multimodal"
+    MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 # DeepSeek-V4.1: directory contract, stored records and Engram hash against the Python reference.
 add_executable(v2_test_deepseek41_config unit/models/deepseek41/Test__DeepSeekV41Config.cpp)
 target_link_libraries(v2_test_deepseek41_config llaminar2_core GTest::gtest GTest::gtest_main)

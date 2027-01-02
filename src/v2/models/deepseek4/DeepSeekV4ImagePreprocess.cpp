@@ -8,6 +8,7 @@
  */
 #include "DeepSeekV4ImagePreprocess.h"
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -122,6 +123,29 @@ namespace llaminar2::deepseek4
         block.push_back(static_cast<std::int32_t>(ImageSentinel::End));
     }
 
+    void cutImagePatches(const multimodal::RgbImage &pixels, int p, std::vector<float> &patches)
+    {
+        if (p <= 0 || pixels.width % p != 0 || pixels.height % p != 0)
+            throw std::invalid_argument("image pixels are not a whole number of patches");
+        // A patch value depends on its byte alone.
+        std::array<float, 256> value;
+        for (std::size_t byte = 0; byte < value.size(); ++byte)
+            value[byte] = bf16Round((static_cast<float>(byte) / 255.0f - 0.5f) / 0.5f);
+        const int rows = pixels.height / p, columns = pixels.width / p, pp = p * p;
+        patches.assign(static_cast<std::size_t>(rows) * columns * 3 * pp, 0.0f);
+        for (int py = 0; py < rows; ++py)
+            for (int px = 0; px < columns; ++px)
+            {
+                float *patch = &patches[(static_cast<std::size_t>(py) * columns + px) * 3 * pp];
+                for (int ky = 0; ky < p; ++ky)
+                {
+                    const std::uint8_t *line = &pixels.rgb[pixels.offset(px * p, py * p + ky)];
+                    for (int kx = 0; kx < p; ++kx)
+                        for (int ch = 0; ch < 3; ++ch) patch[ch * pp + ky * p + kx] = value[line[3 * kx + ch]];
+                }
+            }
+    }
+
     PreparedImage prepareImage(const multimodal::RgbImage &image, const VisionPreprocessConfig &c)
     {
         if (image.width <= 0 || image.height <= 0)
@@ -164,20 +188,7 @@ namespace llaminar2::deepseek4
                          ? multimodal::resizeBicubic(image, best_width, best_height)
                          : multimodal::pad(image, best_width, best_height, kGray);
 
-        const int pp = p * p;
-        out.patches.assign(static_cast<std::size_t>(out.vit_h) * out.vit_w * 3 * pp, 0.0f);
-        for (int py = 0; py < out.vit_h; ++py)
-            for (int px = 0; px < out.vit_w; ++px)
-            {
-                float *patch = &out.patches[(static_cast<std::size_t>(py) * out.vit_w + px) * 3 * pp];
-                for (int ch = 0; ch < 3; ++ch)
-                    for (int ky = 0; ky < p; ++ky)
-                        for (int kx = 0; kx < p; ++kx)
-                        {
-                            const float x = static_cast<float>(out.pixels.rgb[out.pixels.offset(px * p + kx, py * p + ky) + ch]) / 255.0f;
-                            patch[ch * pp + ky * p + kx] = bf16Round((x - 0.5f) / 0.5f);
-                        }
-            }
+        cutImagePatches(out.pixels, p, out.patches);
         buildImageBlock(out.llm_h, out.llm_w, out.block, out.perm);
         return out;
     }
