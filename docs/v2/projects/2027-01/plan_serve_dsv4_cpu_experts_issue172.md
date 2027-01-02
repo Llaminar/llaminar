@@ -1,9 +1,11 @@
 # Plan: serve DeepSeek-V4 with experts on CPUs (issue #172)
 
 - **Issue:** [#172](https://github.com/Llaminar/llaminar/issues/172)
-- **Baseline:** `master` at `acc2c2143`. Read only, nothing built or run
+- **Model:** DeepSeek-V4-Flash-Vision-Exp, UD-Q8_K_XL, text only
+- **Baseline:** `master` at `e8fa8551d`. The facts below were read there; nothing of this plan is built or run
 - **Order:** after step 1a of #171, which brings this placement back within the kernel limit
-- **Status:** plan
+- **Branch and PR:** `feat/dsv4-serve-cpu-experts`, own PR on top of #173. Worktree `~/llaminar-172`, once step 1a has left it
+- **Status:** plan, no code
 
 ## Goal
 
@@ -14,13 +16,16 @@ expert movement off and dynamic. Tokens are identical to the one-request path. D
 
 | # | Fact | Where |
 |---|---|---|
-| 1 | A session is admitted only with one rank, one tier and one domain | `planning/ResolvedRankOrchestration.cpp:918` |
+| 1 | A session is admitted only with one rank, one tier and one domain | `planning/ResolvedRankOrchestration.cpp:919` |
 | 2 | The decode kernel for hosted rows is for whole experts on one GPU. Here both GPUs split each expert, and the code rejects hosted tickets for that | `DeepSeekV4PostAttentionLowering.cpp:794`, `CUDADeepSeekV4PackedDecodePostAttention.inc:697` |
-| 3 | Several rows cannot run on a layer with this split (`flowShape()` excludes `mapped_`) | `DeepSeekV4PostAttentionLowering.cpp:1174` |
+| 3 | Several rows cannot run on a layer with this split (`flowShape()` excludes `mapped_`) | `DeepSeekV4PostAttentionLowering.cpp:1171` |
 | 4 | A serving window is one loop on the GPU, and that loop refuses work served by the host | `DeviceGraphExecutor_GraphCapture.cpp:683` |
 | 5 | The outbound ticket publishes the value 1 once per launch, so a second step in a launch would reuse an old signal | `MoEOverlaySparseCollective.cpp:436`, `:618` |
 | 6 | The other CPU rank learns about work from one ticket per launch. It has no serving command | `OrchestrationRunnerRuntime.cpp:2137` |
 | 7 | GPU sessions return before expert maintenance runs | `OrchestrationRunnerRuntime.cpp:3128` |
+
+**No fact blocks the start except the order.** #148 and #160 are open and both change `ResolvedRankOrchestration.cpp`, so expect a
+small conflict in admission. They do not change what has to be built.
 
 ## Design
 
@@ -48,14 +53,17 @@ coordinator must accept prompt chunks between decode steps.
 
 ### C. Admission
 
-Last, because decode alone cannot answer a real prompt. Until then, refuse **before** loading the model, and correct the
+Open the session for this placement last, because decode alone cannot answer a real prompt.
+
+**First change of the PR, independent of the rest:** refuse unsupported placements **before** loading the model, and correct the
 `serve` example in `DEEPSEEK_V4.md`.
 
 ## Proof
 
 - M rows equal M serial rows byte for byte, for M from 1 to 8, including steps without CPU experts.
 - An epoch change between windows, cancel, abort of one rank, and replay after reset.
-- `serve` tokens equal `benchmark` tokens for 1, 4 and 8 requests.
+- `serve` tokens equal `benchmark` tokens for 1, 4 and 8 requests, with movement off and dynamic.
+- Speed with dynamic movement is measured only on a build with the fixes of #171: today movement slows decode by 6%.
 
 ## Risks
 
