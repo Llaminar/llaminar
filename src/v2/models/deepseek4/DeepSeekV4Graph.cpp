@@ -2109,7 +2109,8 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const Participan
             if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
             {
                 const auto fixed = DeviceRowRange::fullyActive(input.seq_len);
-                lowerCUDAPrefillCpuHandover(graph, recorded.ffn_prefix, fixed, nullptr);
+                // The verifier rows of a drafter keep the separate publishers, with which that path was qualified.
+                if (serving_body_) lowerCUDAPrefillCpuHandover(graph, recorded.ffn_prefix, fixed, nullptr);
                 lowerCUDATicketCohortReturn(graph, recorded.ffn_prefix, fixed);
             }
             return;

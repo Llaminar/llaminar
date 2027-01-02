@@ -430,7 +430,7 @@ namespace llaminar2
      * @throws std::logic_error If the layer lacks one of its original publishers or its route ledger.
      *
      * Call this before lowerCUDATicketCohortReturn(), which retires the stage that owns the ledger.
-     * The decode graph of one request keeps the separate stages, which take two launches for its single row.
+     * The decode graph of one request and the verifier graph of a drafter keep the separate stages.
      */
     void lowerCUDAPrefillCpuHandover(ComputeGraph &graph, const std::string &layer_prefix, const DeviceRowRange &rows,
         std::shared_ptr<deepseek4::cuda::DenseTPPrefillGridControl> grid);
